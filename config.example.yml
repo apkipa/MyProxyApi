@@ -1,0 +1,79 @@
+server:
+  listen: 127.0.0.1:19258
+  web_dir: web/dist
+  max_request_body_bytes: 16777216
+
+# 为空时完全禁用 Web UI 和管理 API。
+management:
+  key: change-this-management-key
+
+# 客户端调用 /v1/responses 时使用的 Bearer API Key，权限完全一致。
+api_keys:
+  - change-this-client-key
+
+# 开启时逐条解析 WebSocket 内的 response.create/response.append，并按轮次路由。
+# 关闭时只选择支持 WebSocket 的提供商并透明转发连接。
+websocket:
+  managed: true
+
+session_affinity:
+  ttl_seconds: 86400
+
+# 最近请求与内存日志的最大保留数量，0 表示不保留。
+history_limit: 1000
+log_limit: 2000
+
+# 规则从上到下检查，首条命中生效；全部未命中时原样透传上游错误。
+rules:
+  - name: transient-http-or-timeout
+    when:
+      any:
+        - field: http.status
+          op: in
+          value: [408, 409, 429, 500, 502, 503, 504]
+        - field: timeout
+          value: true
+        - field: error.kind
+          op: in
+          value: [connect, network]
+    action:
+      type: short_failure
+      interval_seconds: 1
+      max_attempts: 3
+      long_failure_seconds: 300
+
+  - name: invalid-credential
+    when:
+      any:
+        - field: http.status
+          op: in
+          value: [401, 403]
+        - field: error.code
+          op: in
+          value: [invalid_api_key, account_deactivated]
+    action:
+      type: long_failure
+      duration_seconds: 300
+
+providers: []
+
+# 提供商示例：
+# providers:
+#   - id: primary
+#     name: Primary
+#     base_url: https://api.openai.com/v1
+#     api_key: sk-example
+#     priority: 100
+#     enabled: true
+#     websockets: true # 关闭后 managed WS 会改用 HTTP/SSE 上游
+#     proxy_url: "" # 支持 http://、https://、socks5://、socks5h://、direct
+#     timeout_seconds: 300
+#     test_model: gpt-5
+#     models:
+#       # mappings 非空时同时作为白名单；from 是客户端模型，to 是上游模型。
+#       mappings:
+#         - from: gpt-5
+#           to: gpt-5
+#       # 黑名单支持 * 通配符，同时检查客户端模型和映射后的上游模型。
+#       excluded:
+#         - "*-preview"

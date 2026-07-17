@@ -1,0 +1,870 @@
+use crate::config::{
+    save_atomic, save_raw_atomic, AppConfig, ModelMapping, ProviderConfig, ProviderModels,
+};
+use crate::model_catalog::{self, ModelFetchError, ProviderModelRefresh};
+use crate::rules::Rule;
+use crate::state::{
+    build_provider_client, build_provider_clients, provider_by_id, AppState, GatewayStats,
+    ProviderSnapshot,
+};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize)]
+pub struct ConfigView {
+    rules: Vec<Rule>,
+    providers: Vec<ProviderView>,
+}
+
+#[derive(Serialize)]
+struct ProviderView {
+    id: String,
+    name: String,
+    base_url: String,
+    api_key_set: bool,
+    priority: i32,
+    enabled: bool,
+    websockets: bool,
+    proxy_url: String,
+    timeout_seconds: u64,
+    test_model: String,
+    models: ProviderModels,
+}
+
+#[derive(Serialize)]
+struct ProviderExport {
+    name: String,
+    base_url: String,
+    api_key: String,
+    priority: i32,
+    enabled: bool,
+    websockets: bool,
+    proxy_url: String,
+    timeout_seconds: u64,
+    test_model: String,
+    models: ProviderModels,
+}
+
+#[derive(Deserialize)]
+pub struct ConfigInput {
+    rules: Vec<Rule>,
+    providers: Vec<ProviderInput>,
+}
+
+#[derive(Serialize)]
+pub struct SettingsView {
+    config_path: String,
+    server: crate::config::ServerConfig,
+    management_enabled: bool,
+    management_key_set: bool,
+    api_keys: Vec<ApiKeyView>,
+    websocket: crate::config::WebSocketConfig,
+    session_affinity: crate::config::SessionAffinityConfig,
+    history_limit: usize,
+    log_limit: usize,
+}
+
+#[derive(Serialize)]
+struct ApiKeyView {
+    value: String,
+}
+
+#[derive(Deserialize)]
+pub struct SettingsInput {
+    server: crate::config::ServerConfig,
+    management_enabled: bool,
+    #[serde(default)]
+    management_key: Option<String>,
+    api_keys: Vec<ApiKeyInput>,
+    #[serde(default)]
+    websocket: crate::config::WebSocketConfig,
+    session_affinity: crate::config::SessionAffinityConfig,
+    history_limit: usize,
+    log_limit: usize,
+}
+
+#[derive(Serialize)]
+pub struct RawConfigView {
+    path: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+pub struct RawConfigInput {
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct ApiKeyInput {
+    value: String,
+}
+
+#[derive(Deserialize)]
+struct ProviderInput {
+    id: String,
+    #[serde(default)]
+    name: String,
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    priority: i32,
+    enabled: bool,
+    #[serde(default = "default_true")]
+    websockets: bool,
+    #[serde(default)]
+    proxy_url: String,
+    timeout_seconds: u64,
+    #[serde(default)]
+    test_model: String,
+    #[serde(default)]
+    models: ProviderModelsInput,
+}
+
+#[derive(Default, Deserialize)]
+struct ProviderModelsInput {
+    #[serde(default)]
+    mappings: Vec<ModelMapping>,
+    #[serde(default)]
+    excluded: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ModelFetchInput {
+    #[serde(default)]
+    id: Option<String>,
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    proxy_url: String,
+    timeout_seconds: u64,
+}
+
+#[derive(Deserialize)]
+pub struct ProviderTestInput {
+    #[serde(default)]
+    id: Option<String>,
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    proxy_url: String,
+    timeout_seconds: u64,
+    model: String,
+}
+
+#[derive(Serialize)]
+pub struct StatsView {
+    gateway: GatewayStats,
+    providers: Vec<ProviderStatsView>,
+}
+
+#[derive(Serialize)]
+struct ProviderStatsView {
+    id: String,
+    name: String,
+    priority: i32,
+    enabled: bool,
+    #[serde(flatten)]
+    runtime: ProviderSnapshot,
+}
+
+pub async fn login(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match require_management(&state, &headers).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(response) => response,
+    }
+}
+
+pub async fn get_config(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    let config = state.config.read().await.clone();
+    Json(config_view(&config)).into_response()
+}
+
+pub async fn put_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ConfigInput>,
+) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    let _update_guard = state.config_update_lock.lock().await;
+    let current = state.config.read().await.clone();
+    let previous = current.clone();
+    let existing_keys: HashMap<&str, &str> = current
+        .providers
+        .iter()
+        .map(|provider| (provider.id.as_str(), provider.api_key.as_str()))
+        .collect();
+
+    let mut providers = Vec::with_capacity(input.providers.len());
+    for provider in input.providers {
+        let submitted_id = provider.id.trim();
+        let id = if submitted_id.is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            submitted_id.to_owned()
+        };
+        let api_key = provider
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned)
+            .or_else(|| existing_keys.get(submitted_id).map(|key| (*key).to_owned()));
+        let Some(api_key) = api_key else {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                format!("新提供商 {id:?} 必须填写 API Key"),
+            );
+        };
+
+        providers.push(ProviderConfig {
+            name: provider.name.trim().to_owned(),
+            id,
+            base_url: provider.base_url.trim().trim_end_matches('/').to_owned(),
+            api_key,
+            priority: provider.priority,
+            enabled: provider.enabled,
+            websockets: provider.websockets,
+            proxy_url: provider.proxy_url.trim().to_owned(),
+            timeout_seconds: provider.timeout_seconds,
+            test_model: provider.test_model.trim().to_owned(),
+            models: ProviderModels {
+                mappings: provider.models.mappings,
+                excluded: provider
+                    .models
+                    .excluded
+                    .into_iter()
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty())
+                    .collect(),
+            },
+        });
+    }
+
+    let next = AppConfig {
+        server: current.server,
+        management: current.management,
+        api_keys: current.api_keys,
+        websocket: current.websocket,
+        session_affinity: current.session_affinity,
+        history_limit: current.history_limit,
+        log_limit: current.log_limit,
+        rules: input.rules,
+        providers,
+    };
+    if let Err(error) = next.validate() {
+        return api_error(StatusCode::BAD_REQUEST, error);
+    }
+    let clients = match build_provider_clients(&next) {
+        Ok(clients) => clients,
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+    };
+    if let Err(error) = save_atomic(state.config_path.as_ref(), &next) {
+        tracing::error!(%error, "failed to save config");
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "保存配置失败".to_owned());
+    }
+
+    state
+        .runtime
+        .reconcile(next.providers.iter().map(|provider| provider.id.as_str()))
+        .await;
+    state.runtime.set_log_limit(next.log_limit);
+    *state.clients.write().await = clients;
+    *state.config.write().await = next.clone();
+    model_catalog::spawn_incremental_refresh(state.clone(), previous, next.clone());
+    Json(config_view(&next)).into_response()
+}
+
+pub async fn get_settings(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    let config = state.config.read().await.clone();
+    Json(settings_view(&state, &config)).into_response()
+}
+
+pub async fn put_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<SettingsInput>,
+) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    let _update_guard = state.config_update_lock.lock().await;
+    let current = state.config.read().await.clone();
+
+    let management_key = if input.management_enabled {
+        input
+            .management_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                (!current.management.key.is_empty()).then(|| current.management.key.clone())
+            })
+    } else {
+        Some(String::new())
+    };
+    let Some(management_key) = management_key else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "启用管理界面时必须填写管理密钥".to_owned(),
+        );
+    };
+
+    let mut api_keys = Vec::with_capacity(input.api_keys.len());
+    for entry in input.api_keys {
+        let value = entry.value.trim();
+        if value.is_empty() {
+            return api_error(StatusCode::BAD_REQUEST, "API Key 不能为空".to_owned());
+        }
+        api_keys.push(value.to_owned());
+    }
+
+    let next = AppConfig {
+        server: input.server,
+        management: crate::config::ManagementConfig {
+            key: management_key,
+        },
+        api_keys,
+        websocket: input.websocket,
+        session_affinity: input.session_affinity,
+        history_limit: input.history_limit,
+        log_limit: input.log_limit,
+        rules: current.rules,
+        providers: current.providers,
+    };
+    if let Err(error) = next.validate() {
+        return api_error(StatusCode::BAD_REQUEST, error);
+    }
+    if let Err(error) = save_atomic(state.config_path.as_ref(), &next) {
+        tracing::error!(%error, "failed to save settings");
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "保存设置失败".to_owned());
+    }
+    state.runtime.set_log_limit(next.log_limit);
+    *state.config.write().await = next.clone();
+    Json(settings_view(&state, &next)).into_response()
+}
+
+pub async fn get_raw_config(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    match tokio::fs::read_to_string(state.config_path.as_ref()).await {
+        Ok(content) => Json(RawConfigView {
+            path: state.config_path.display().to_string(),
+            content,
+        })
+        .into_response(),
+        Err(error) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("读取配置文件失败: {error}"),
+        ),
+    }
+}
+
+pub async fn put_raw_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<RawConfigInput>,
+) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    let _update_guard = state.config_update_lock.lock().await;
+    let current = state.config.read().await.clone();
+    let next = match serde_yaml::from_str::<AppConfig>(&input.content) {
+        Ok(config) => config,
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, format!("YAML 解析失败: {error}")),
+    };
+    if let Err(error) = next.validate() {
+        return api_error(StatusCode::BAD_REQUEST, error);
+    }
+    let clients = match build_provider_clients(&next) {
+        Ok(clients) => clients,
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+    };
+    if let Err(error) = save_raw_atomic(state.config_path.as_ref(), &input.content) {
+        tracing::error!(%error, "failed to save raw config");
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "保存配置文件失败".to_owned(),
+        );
+    }
+    state
+        .runtime
+        .reconcile(next.providers.iter().map(|provider| provider.id.as_str()))
+        .await;
+    state.runtime.set_log_limit(next.log_limit);
+    *state.clients.write().await = clients;
+    *state.config.write().await = next.clone();
+    model_catalog::spawn_incremental_refresh(state.clone(), current.clone(), next.clone());
+    Json(json!({
+        "ok": true,
+        "path": state.config_path.display().to_string(),
+        "management_enabled": !next.management.key.is_empty(),
+        "management_key_changed": current.management.key != next.management.key
+    }))
+    .into_response()
+}
+
+pub async fn get_stats(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    let config = state.config.read().await.clone();
+    let snapshot = state.runtime.snapshot().await;
+    let mut providers: Vec<_> = config
+        .providers
+        .iter()
+        .map(|provider| {
+            let mut runtime = snapshot
+                .providers
+                .get(&provider.id)
+                .cloned()
+                .unwrap_or_default();
+            if !provider.enabled {
+                runtime.health = "disabled";
+                runtime.blocked_until = None;
+                runtime.failure_reason = None;
+            }
+            ProviderStatsView {
+                id: provider.id.clone(),
+                name: provider.display_name().to_owned(),
+                priority: provider.priority,
+                enabled: provider.enabled,
+                runtime,
+            }
+        })
+        .collect();
+    providers.sort_by(|left, right| {
+        right
+            .priority
+            .cmp(&left.priority)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    Json(StatsView {
+        gateway: snapshot.gateway,
+        providers,
+    })
+    .into_response()
+}
+
+pub async fn get_history(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    Json(state.runtime.history().await).into_response()
+}
+
+pub async fn get_logs(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    Json(state.runtime.logs()).into_response()
+}
+
+pub async fn recover_provider(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    let exists = {
+        let config = state.config.read().await;
+        provider_by_id(&config, &id).is_some()
+    };
+    if !exists {
+        return api_error(StatusCode::NOT_FOUND, "提供商不存在".to_owned());
+    }
+    state.runtime.clear_failure(&id).await;
+    Json(json!({ "ok": true })).into_response()
+}
+
+pub async fn refresh_model_catalog(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    Json(model_catalog::refresh_all(&state).await).into_response()
+}
+
+pub async fn copy_provider(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    let _update_guard = state.config_update_lock.lock().await;
+    let current = state.config.read().await.clone();
+    let Some(index) = current
+        .providers
+        .iter()
+        .position(|provider| provider.id == id)
+    else {
+        return api_error(StatusCode::NOT_FOUND, "提供商不存在".to_owned());
+    };
+    let source = &current.providers[index];
+    let mut duplicate = source.clone();
+    duplicate.id = Uuid::new_v4().to_string();
+    duplicate.name = format!("{} 副本", source.display_name());
+
+    let mut next = current.clone();
+    next.providers.insert(index + 1, duplicate);
+    let clients = match build_provider_clients(&next) {
+        Ok(clients) => clients,
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+    };
+    if let Err(error) = save_atomic(state.config_path.as_ref(), &next) {
+        tracing::error!(%error, "failed to save copied provider");
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "保存提供商副本失败".to_owned(),
+        );
+    }
+    state
+        .runtime
+        .reconcile(next.providers.iter().map(|provider| provider.id.as_str()))
+        .await;
+    *state.clients.write().await = clients;
+    *state.config.write().await = next.clone();
+    model_catalog::spawn_incremental_refresh(state.clone(), current, next.clone());
+    Json(config_view(&next)).into_response()
+}
+
+pub async fn export_provider(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    let config = state.config.read().await;
+    let Some(provider) = provider_by_id(&config, &id) else {
+        return api_error(StatusCode::NOT_FOUND, "提供商不存在".to_owned());
+    };
+    Json(ProviderExport {
+        name: provider.name.clone(),
+        base_url: provider.base_url.clone(),
+        api_key: provider.api_key.clone(),
+        priority: provider.priority,
+        enabled: provider.enabled,
+        websockets: provider.websockets,
+        proxy_url: provider.proxy_url.clone(),
+        timeout_seconds: provider.timeout_seconds,
+        test_model: provider.test_model.clone(),
+        models: provider.models.clone(),
+    })
+    .into_response()
+}
+
+pub async fn fetch_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    let exists = state
+        .config
+        .read()
+        .await
+        .providers
+        .iter()
+        .any(|provider| provider.id == id);
+    if !exists {
+        return api_error(StatusCode::NOT_FOUND, "提供商不存在".to_owned());
+    }
+    match model_catalog::refresh_provider(&state, &id).await {
+        Ok(result) => Json(result).into_response(),
+        Err(error) => Json(ProviderModelRefresh {
+            ok: false,
+            source: "error",
+            models: Vec::new(),
+            message: error.message().to_owned(),
+        })
+        .into_response(),
+    }
+}
+
+pub async fn fetch_models_from_input(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ModelFetchInput>,
+) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    let provider = match draft_provider(
+        &state,
+        input.id,
+        input.base_url,
+        input.api_key,
+        input.proxy_url,
+        input.timeout_seconds,
+        String::new(),
+    )
+    .await
+    {
+        Ok(provider) => provider,
+        Err(response) => return response,
+    };
+    let client = match build_provider_client(&provider) {
+        Ok(client) => client,
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+    };
+    fetch_models_response(&provider, client).await
+}
+
+pub async fn test_provider(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ProviderTestInput>,
+) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    let model = input.model.trim().to_owned();
+    if model.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "请填写测试模型".to_owned());
+    }
+    let provider = match draft_provider(
+        &state,
+        input.id,
+        input.base_url,
+        input.api_key,
+        input.proxy_url,
+        input.timeout_seconds,
+        model.clone(),
+    )
+    .await
+    {
+        Ok(provider) => provider,
+        Err(response) => return response,
+    };
+    let client = match build_provider_client(&provider) {
+        Ok(client) => client,
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+    };
+    let url = match provider.responses_url() {
+        Ok(url) => url,
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+    };
+    let started = Instant::now();
+    let request_body = serde_json::to_vec(&json!({
+        "model": model,
+        "input": "Hi",
+        "stream": false
+    }))
+    .expect("provider test request is serializable");
+    let response = match tokio::time::timeout(
+        Duration::from_secs(provider.timeout_seconds),
+        client
+            .post(url)
+            .bearer_auth(&provider.api_key)
+            .header("content-type", "application/json")
+            .body(request_body)
+            .send(),
+    )
+    .await
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
+            return Json(json!({
+                "ok": false,
+                "status": null,
+                "latency_ms": started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                "message": format!("测试请求失败: {error}")
+            }))
+            .into_response();
+        }
+        Err(_) => {
+            return Json(json!({
+                "ok": false,
+                "status": null,
+                "latency_ms": started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                "message": "测试请求超时"
+            }))
+            .into_response();
+        }
+    };
+    let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    let status = response.status();
+    let body = response.bytes().await.unwrap_or_default();
+    let preview = String::from_utf8_lossy(&body)
+        .chars()
+        .take(500)
+        .collect::<String>();
+    Json(json!({
+        "ok": status.is_success(),
+        "status": status.as_u16(),
+        "latency_ms": latency_ms,
+        "message": if status.is_success() {
+            String::new()
+        } else {
+            format!("提供商返回 HTTP {}: {}", status.as_u16(), preview)
+        }
+    }))
+    .into_response()
+}
+
+async fn draft_provider(
+    state: &AppState,
+    id: Option<String>,
+    base_url: String,
+    api_key: Option<String>,
+    proxy_url: String,
+    timeout_seconds: u64,
+    test_model: String,
+) -> Result<ProviderConfig, Response> {
+    let existing = {
+        let config = state.config.read().await;
+        id.as_deref()
+            .filter(|id| !id.is_empty())
+            .and_then(|id| provider_by_id(&config, id))
+            .cloned()
+    };
+    let api_key = api_key
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| existing.as_ref().map(|provider| provider.api_key.clone()));
+    let Some(api_key) = api_key else {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "请先填写 API Key".to_owned(),
+        ));
+    };
+    if timeout_seconds == 0 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "响应头超时必须大于 0".to_owned(),
+        ));
+    }
+    Ok(ProviderConfig {
+        id: "provider-preview".to_owned(),
+        name: String::new(),
+        base_url,
+        api_key,
+        priority: 0,
+        enabled: true,
+        websockets: true,
+        proxy_url,
+        timeout_seconds,
+        test_model,
+        models: ProviderModels::default(),
+    })
+}
+
+async fn fetch_models_response(provider: &ProviderConfig, client: reqwest::Client) -> Response {
+    match model_catalog::fetch_upstream_models(provider, client).await {
+        Ok(models) => Json(json!({ "models": models })).into_response(),
+        Err(error) => model_fetch_error(error),
+    }
+}
+
+fn model_fetch_error(error: ModelFetchError) -> Response {
+    api_error(error.status(), error.message().to_owned())
+}
+
+pub async fn health() -> impl IntoResponse {
+    Json(json!({
+        "ok": true,
+        "service": "myproxyapi",
+        "version": env!("CARGO_PKG_VERSION")
+    }))
+}
+
+async fn require_management(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    let key = state.config.read().await.management.key.clone();
+    if key.is_empty() {
+        return Err(api_error(StatusCode::NOT_FOUND, "Not Found".to_owned()));
+    }
+    let bearer = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, value)| value.trim());
+    let management_key = headers
+        .get("x-management-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim);
+    if bearer.or(management_key) == Some(key.as_str()) {
+        Ok(())
+    } else {
+        Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "管理密钥无效".to_owned(),
+        ))
+    }
+}
+
+fn config_view(config: &AppConfig) -> ConfigView {
+    ConfigView {
+        rules: config.rules.clone(),
+        providers: config
+            .providers
+            .iter()
+            .map(|provider| ProviderView {
+                id: provider.id.clone(),
+                name: provider.name.clone(),
+                base_url: provider.base_url.clone(),
+                api_key_set: !provider.api_key.is_empty(),
+                priority: provider.priority,
+                enabled: provider.enabled,
+                websockets: provider.websockets,
+                proxy_url: provider.proxy_url.clone(),
+                timeout_seconds: provider.timeout_seconds,
+                test_model: provider.test_model.clone(),
+                models: provider.models.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn settings_view(state: &AppState, config: &AppConfig) -> SettingsView {
+    SettingsView {
+        config_path: state.config_path.display().to_string(),
+        server: config.server.clone(),
+        management_enabled: !config.management.key.is_empty(),
+        management_key_set: !config.management.key.is_empty(),
+        api_keys: config
+            .api_keys
+            .iter()
+            .map(|value| ApiKeyView {
+                value: value.clone(),
+            })
+            .collect(),
+        websocket: config.websocket.clone(),
+        session_affinity: config.session_affinity.clone(),
+        history_limit: config.history_limit,
+        log_limit: config.log_limit,
+    }
+}
+
+fn api_error(status: StatusCode, message: String) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
+}

@@ -1,0 +1,592 @@
+use crate::config::{AppConfig, ProviderConfig};
+use crate::model_catalog::ModelCatalogStore;
+use reqwest::redirect::Policy;
+use reqwest::Client;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Mutex, RwLock};
+
+const RECENT_REQUEST_BUCKET_SECONDS: u64 = 10 * 60;
+const RECENT_REQUEST_BUCKET_COUNT: usize = 20;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config_path: Arc<PathBuf>,
+    pub config: Arc<RwLock<AppConfig>>,
+    pub clients: Arc<RwLock<HashMap<String, Client>>>,
+    pub model_catalog: Arc<ModelCatalogStore>,
+    pub config_update_lock: Arc<Mutex<()>>,
+    pub runtime: Arc<RuntimeStore>,
+}
+
+pub fn build_provider_clients(config: &AppConfig) -> Result<HashMap<String, Client>, String> {
+    let mut clients = HashMap::new();
+    for provider in &config.providers {
+        clients.insert(provider.id.clone(), build_provider_client(provider)?);
+    }
+    Ok(clients)
+}
+
+pub fn build_provider_client(provider: &ProviderConfig) -> Result<Client, String> {
+    let mut builder = Client::builder().redirect(Policy::none()).no_proxy();
+    let proxy_url = provider.proxy_url.trim();
+    if !proxy_url.is_empty()
+        && !proxy_url.eq_ignore_ascii_case("direct")
+        && !proxy_url.eq_ignore_ascii_case("none")
+    {
+        let proxy = reqwest::Proxy::all(proxy_url)
+            .map_err(|error| format!("提供商代理配置无效: {error}"))?;
+        builder = Client::builder().redirect(Policy::none()).proxy(proxy);
+    }
+    builder
+        .http2_adaptive_window(true)
+        .build()
+        .map_err(|error| format!("创建提供商 HTTP Client 失败: {error}"))
+}
+
+#[derive(Debug)]
+pub struct RuntimeStore {
+    inner: RwLock<RuntimeData>,
+    logs: StdMutex<VecDeque<LogEntry>>,
+    log_limit: AtomicUsize,
+}
+
+#[derive(Debug)]
+struct RuntimeData {
+    gateway: GatewayStats,
+    recent: RecentStatistics,
+    providers: HashMap<String, ProviderRuntime>,
+    sessions: HashMap<String, SessionEntry>,
+    history: VecDeque<RequestRecord>,
+    next_request_id: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GatewayStats {
+    pub started_at: u64,
+    pub requests: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub in_flight: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub recent_requests: Vec<RecentRequestBucketSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RecentRequestBucketSnapshot {
+    pub start_time: u64,
+    pub end_time: u64,
+    pub success: u64,
+    pub failed: u64,
+}
+
+#[derive(Debug, Default)]
+struct RecentStatistics {
+    gateway: RecentRequestRing,
+    providers: HashMap<String, RecentRequestRing>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RecentRequestRing {
+    buckets: [RecentRequestBucket; RECENT_REQUEST_BUCKET_COUNT],
+}
+
+#[derive(Clone, Debug, Default)]
+struct RecentRequestBucket {
+    bucket_id: Option<u64>,
+    success: u64,
+    failed: u64,
+}
+
+impl RecentRequestRing {
+    fn record(&mut self, timestamp: u64, success: bool) {
+        let bucket_id = timestamp / RECENT_REQUEST_BUCKET_SECONDS;
+        let index = (bucket_id % RECENT_REQUEST_BUCKET_COUNT as u64) as usize;
+        let bucket = &mut self.buckets[index];
+        if bucket.bucket_id != Some(bucket_id) {
+            bucket.bucket_id = Some(bucket_id);
+            bucket.success = 0;
+            bucket.failed = 0;
+        }
+        if success {
+            bucket.success = bucket.success.saturating_add(1);
+        } else {
+            bucket.failed = bucket.failed.saturating_add(1);
+        }
+    }
+
+    fn snapshot(&self, timestamp: u64) -> Vec<RecentRequestBucketSnapshot> {
+        let current_bucket_id = timestamp / RECENT_REQUEST_BUCKET_SECONDS;
+        (0..RECENT_REQUEST_BUCKET_COUNT)
+            .map(|index| {
+                let distance = (RECENT_REQUEST_BUCKET_COUNT - 1 - index) as u64;
+                let bucket_id = current_bucket_id.saturating_sub(distance);
+                let stored =
+                    &self.buckets[(bucket_id % RECENT_REQUEST_BUCKET_COUNT as u64) as usize];
+                let (success, failed) = if stored.bucket_id == Some(bucket_id) {
+                    (stored.success, stored.failed)
+                } else {
+                    (0, 0)
+                };
+                let start_time = bucket_id.saturating_mul(RECENT_REQUEST_BUCKET_SECONDS);
+                RecentRequestBucketSnapshot {
+                    start_time,
+                    end_time: start_time.saturating_add(RECENT_REQUEST_BUCKET_SECONDS),
+                    success,
+                    failed,
+                }
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ProviderRuntime {
+    attempts: u64,
+    successes: u64,
+    failures: u64,
+    short_retries: u64,
+    long_failures: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    total_tokens: u64,
+    latency_total_ms: u64,
+    last_latency_ms: Option<u64>,
+    last_used_at: Option<u64>,
+    last_status: Option<u16>,
+    last_error: Option<String>,
+    long_failure: Option<LongFailure>,
+}
+
+#[derive(Clone, Debug)]
+struct LongFailure {
+    until: Instant,
+    until_unix: u64,
+    reason: String,
+}
+
+#[derive(Clone, Debug)]
+struct SessionEntry {
+    provider_id: String,
+    expires_at: Instant,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProviderSnapshot {
+    pub health: &'static str,
+    pub blocked_until: Option<u64>,
+    pub failure_reason: Option<String>,
+    pub attempts: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub short_retries: u64,
+    pub long_failures: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub average_latency_ms: Option<u64>,
+    pub last_latency_ms: Option<u64>,
+    pub last_used_at: Option<u64>,
+    pub last_status: Option<u16>,
+    pub last_error: Option<String>,
+    pub recent_requests: Vec<RecentRequestBucketSnapshot>,
+}
+
+impl Default for ProviderSnapshot {
+    fn default() -> Self {
+        Self {
+            health: "healthy",
+            blocked_until: None,
+            failure_reason: None,
+            attempts: 0,
+            successes: 0,
+            failures: 0,
+            short_retries: 0,
+            long_failures: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
+            average_latency_ms: None,
+            last_latency_ms: None,
+            last_used_at: None,
+            last_status: None,
+            last_error: None,
+            recent_requests: RecentRequestRing::default().snapshot(now_unix()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RuntimeSnapshot {
+    pub gateway: GatewayStats,
+    pub providers: HashMap<String, ProviderSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RequestRecord {
+    pub id: u64,
+    pub started_at: u64,
+    pub finished_at: u64,
+    pub model: String,
+    pub stream: bool,
+    pub provider_id: Option<String>,
+    pub status: u16,
+    pub success: bool,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub attempts: Vec<AttemptRecord>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AttemptRecord {
+    pub provider_id: String,
+    pub attempt: u32,
+    pub outcome: String,
+    pub status: Option<u16>,
+    pub error_kind: Option<String>,
+    pub latency_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LogEntry {
+    pub timestamp: u64,
+    pub level: String,
+    pub target: String,
+    pub message: String,
+    pub fields: String,
+}
+
+impl RuntimeStore {
+    pub fn new(log_limit: usize) -> Self {
+        Self {
+            inner: RwLock::new(RuntimeData {
+                gateway: GatewayStats {
+                    started_at: now_unix(),
+                    requests: 0,
+                    successes: 0,
+                    failures: 0,
+                    in_flight: 0,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    total_tokens: 0,
+                    recent_requests: Vec::new(),
+                },
+                recent: RecentStatistics::default(),
+                providers: HashMap::new(),
+                sessions: HashMap::new(),
+                history: VecDeque::new(),
+                next_request_id: 1,
+            }),
+            logs: StdMutex::new(VecDeque::new()),
+            log_limit: AtomicUsize::new(log_limit),
+        }
+    }
+
+    pub async fn reconcile<'a>(&self, provider_ids: impl IntoIterator<Item = &'a str>) {
+        let ids: HashSet<String> = provider_ids.into_iter().map(str::to_owned).collect();
+        let mut inner = self.inner.write().await;
+        inner.providers.retain(|id, _| ids.contains(id));
+        inner.recent.providers.retain(|id, _| ids.contains(id));
+        inner
+            .sessions
+            .retain(|_, entry| ids.contains(&entry.provider_id));
+        for id in ids {
+            inner.providers.entry(id).or_default();
+        }
+    }
+
+    pub async fn begin_request(&self) -> u64 {
+        let mut inner = self.inner.write().await;
+        let id = inner.next_request_id;
+        inner.next_request_id = inner.next_request_id.saturating_add(1);
+        inner.gateway.requests += 1;
+        inner.gateway.in_flight += 1;
+        id
+    }
+
+    pub async fn finish_request(&self, record: RequestRecord, history_limit: usize) {
+        let mut inner = self.inner.write().await;
+        inner.gateway.in_flight = inner.gateway.in_flight.saturating_sub(1);
+        if record.success {
+            inner.gateway.successes += 1;
+        } else {
+            inner.gateway.failures += 1;
+        }
+        inner.gateway.input_tokens = inner
+            .gateway
+            .input_tokens
+            .saturating_add(record.input_tokens);
+        inner.gateway.output_tokens = inner
+            .gateway
+            .output_tokens
+            .saturating_add(record.output_tokens);
+        inner.gateway.total_tokens = inner
+            .gateway
+            .total_tokens
+            .saturating_add(record.total_tokens);
+        let finished_at = if record.finished_at == 0 {
+            now_unix()
+        } else {
+            record.finished_at
+        };
+        inner.recent.gateway.record(finished_at, record.success);
+        for attempt in &record.attempts {
+            inner
+                .recent
+                .providers
+                .entry(attempt.provider_id.clone())
+                .or_default()
+                .record(finished_at, attempt.outcome == "success");
+        }
+        if history_limit > 0 {
+            inner.history.push_front(record);
+            while inner.history.len() > history_limit {
+                inner.history.pop_back();
+            }
+        }
+    }
+
+    pub async fn provider_available(&self, id: &str) -> bool {
+        let mut inner = self.inner.write().await;
+        let runtime = inner.providers.entry(id.to_owned()).or_default();
+        if runtime
+            .long_failure
+            .as_ref()
+            .is_some_and(|failure| failure.until > Instant::now())
+        {
+            return false;
+        }
+        runtime.long_failure = None;
+        true
+    }
+
+    pub async fn provider_attempt(&self, id: &str) {
+        let mut inner = self.inner.write().await;
+        let runtime = inner.providers.entry(id.to_owned()).or_default();
+        runtime.attempts += 1;
+        runtime.last_used_at = Some(now_unix());
+    }
+
+    pub async fn provider_succeeded(&self, id: &str, status: u16, latency_ms: u64) {
+        let mut inner = self.inner.write().await;
+        let runtime = inner.providers.entry(id.to_owned()).or_default();
+        runtime.successes += 1;
+        runtime.last_status = Some(status);
+        runtime.last_error = None;
+        runtime.last_latency_ms = Some(latency_ms);
+        runtime.latency_total_ms = runtime.latency_total_ms.saturating_add(latency_ms);
+        runtime.long_failure = None;
+    }
+
+    pub async fn provider_failed(
+        &self,
+        id: &str,
+        status: Option<u16>,
+        error: String,
+        latency_ms: u64,
+    ) {
+        let mut inner = self.inner.write().await;
+        let runtime = inner.providers.entry(id.to_owned()).or_default();
+        runtime.failures += 1;
+        runtime.last_status = status;
+        runtime.last_error = Some(error);
+        runtime.last_latency_ms = Some(latency_ms);
+        runtime.latency_total_ms = runtime.latency_total_ms.saturating_add(latency_ms);
+    }
+
+    pub async fn provider_short_retry(&self, id: &str) {
+        let mut inner = self.inner.write().await;
+        inner
+            .providers
+            .entry(id.to_owned())
+            .or_default()
+            .short_retries += 1;
+    }
+
+    pub async fn mark_long_failure(&self, id: &str, seconds: u64, reason: String) {
+        let mut inner = self.inner.write().await;
+        let runtime = inner.providers.entry(id.to_owned()).or_default();
+        runtime.long_failures += 1;
+        runtime.long_failure = Some(LongFailure {
+            until: Instant::now() + Duration::from_secs(seconds),
+            until_unix: now_unix().saturating_add(seconds),
+            reason,
+        });
+        inner.sessions.retain(|_, entry| entry.provider_id != id);
+    }
+
+    pub async fn clear_failure(&self, id: &str) -> bool {
+        let mut inner = self.inner.write().await;
+        let Some(runtime) = inner.providers.get_mut(id) else {
+            return false;
+        };
+        runtime.long_failure = None;
+        true
+    }
+
+    pub async fn record_usage(&self, id: &str, input: u64, output: u64, total: u64) {
+        let mut inner = self.inner.write().await;
+        let runtime = inner.providers.entry(id.to_owned()).or_default();
+        runtime.input_tokens = runtime.input_tokens.saturating_add(input);
+        runtime.output_tokens = runtime.output_tokens.saturating_add(output);
+        runtime.total_tokens = runtime.total_tokens.saturating_add(total);
+    }
+
+    pub async fn sticky_provider(&self, keys: &[String], ttl_seconds: u64) -> Option<String> {
+        if keys.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        let mut inner = self.inner.write().await;
+        inner.sessions.retain(|_, entry| entry.expires_at > now);
+        for key in keys {
+            if let Some(entry) = inner.sessions.get_mut(key) {
+                entry.expires_at = now + Duration::from_secs(ttl_seconds);
+                return Some(entry.provider_id.clone());
+            }
+        }
+        None
+    }
+
+    pub async fn bind_sessions(&self, keys: &[String], provider_id: &str, ttl_seconds: u64) {
+        if keys.is_empty() {
+            return;
+        }
+        let expires_at = Instant::now() + Duration::from_secs(ttl_seconds);
+        let mut inner = self.inner.write().await;
+        for key in keys {
+            inner.sessions.insert(
+                key.clone(),
+                SessionEntry {
+                    provider_id: provider_id.to_owned(),
+                    expires_at,
+                },
+            );
+        }
+    }
+
+    pub async fn bind_response(&self, response_id: &str, provider_id: &str, ttl_seconds: u64) {
+        if response_id.trim().is_empty() {
+            return;
+        }
+        self.bind_sessions(
+            &[format!("response:{}", response_id.trim())],
+            provider_id,
+            ttl_seconds,
+        )
+        .await;
+    }
+
+    pub async fn snapshot(&self) -> RuntimeSnapshot {
+        let mut inner = self.inner.write().await;
+        let now = Instant::now();
+        let snapshot_at = now_unix();
+        for runtime in inner.providers.values_mut() {
+            if runtime
+                .long_failure
+                .as_ref()
+                .is_some_and(|failure| failure.until <= now)
+            {
+                runtime.long_failure = None;
+            }
+        }
+        inner.sessions.retain(|_, entry| entry.expires_at > now);
+
+        let provider_recent = &inner.recent.providers;
+        let providers = inner
+            .providers
+            .iter()
+            .map(|(id, runtime)| {
+                let (health, blocked_until, failure_reason) = match &runtime.long_failure {
+                    Some(failure) => (
+                        "long_failed",
+                        Some(failure.until_unix),
+                        Some(failure.reason.clone()),
+                    ),
+                    None => ("healthy", None, None),
+                };
+                let completed = runtime.successes.saturating_add(runtime.failures);
+                (
+                    id.clone(),
+                    ProviderSnapshot {
+                        health,
+                        blocked_until,
+                        failure_reason,
+                        attempts: runtime.attempts,
+                        successes: runtime.successes,
+                        failures: runtime.failures,
+                        short_retries: runtime.short_retries,
+                        long_failures: runtime.long_failures,
+                        input_tokens: runtime.input_tokens,
+                        output_tokens: runtime.output_tokens,
+                        total_tokens: runtime.total_tokens,
+                        average_latency_ms: (completed > 0)
+                            .then(|| runtime.latency_total_ms / completed),
+                        last_latency_ms: runtime.last_latency_ms,
+                        last_used_at: runtime.last_used_at,
+                        last_status: runtime.last_status,
+                        last_error: runtime.last_error.clone(),
+                        recent_requests: provider_recent
+                            .get(id)
+                            .map(|recent| recent.snapshot(snapshot_at))
+                            .unwrap_or_else(|| RecentRequestRing::default().snapshot(snapshot_at)),
+                    },
+                )
+            })
+            .collect();
+        let mut gateway = inner.gateway.clone();
+        gateway.recent_requests = inner.recent.gateway.snapshot(snapshot_at);
+        RuntimeSnapshot { gateway, providers }
+    }
+
+    pub async fn history(&self) -> Vec<RequestRecord> {
+        self.inner.read().await.history.iter().cloned().collect()
+    }
+
+    pub fn set_log_limit(&self, limit: usize) {
+        self.log_limit.store(limit, Ordering::Relaxed);
+        let mut logs = self.logs.lock().unwrap_or_else(|error| error.into_inner());
+        while logs.len() > limit {
+            logs.pop_back();
+        }
+    }
+
+    pub fn push_log(&self, entry: LogEntry) {
+        let limit = self.log_limit.load(Ordering::Relaxed);
+        if limit == 0 {
+            return;
+        }
+        let mut logs = self.logs.lock().unwrap_or_else(|error| error.into_inner());
+        logs.push_front(entry);
+        while logs.len() > limit {
+            logs.pop_back();
+        }
+    }
+
+    pub fn logs(&self) -> Vec<LogEntry> {
+        self.logs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+}
+
+pub fn provider_by_id<'a>(config: &'a AppConfig, id: &str) -> Option<&'a ProviderConfig> {
+    config.providers.iter().find(|provider| provider.id == id)
+}
+
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}

@@ -1,0 +1,328 @@
+use crate::rules::Rule;
+use reqwest::header::HeaderValue;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::error::Error;
+use std::fs;
+use std::path::Path;
+
+pub type ConfigResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub server: ServerConfig,
+    pub management: ManagementConfig,
+    pub api_keys: Vec<String>,
+    pub websocket: WebSocketConfig,
+    pub session_affinity: SessionAffinityConfig,
+    pub history_limit: usize,
+    pub log_limit: usize,
+    pub rules: Vec<Rule>,
+    pub providers: Vec<ProviderConfig>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            server: ServerConfig::default(),
+            management: ManagementConfig::default(),
+            api_keys: Vec::new(),
+            websocket: WebSocketConfig::default(),
+            session_affinity: SessionAffinityConfig::default(),
+            history_limit: 1000,
+            log_limit: 2000,
+            rules: Vec::new(),
+            providers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebSocketConfig {
+    pub managed: bool,
+}
+
+impl Default for WebSocketConfig {
+    fn default() -> Self {
+        Self { managed: true }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerConfig {
+    pub listen: String,
+    pub web_dir: String,
+    pub max_request_body_bytes: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:19258".to_owned(),
+            web_dir: "web/dist".to_owned(),
+            max_request_body_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ManagementConfig {
+    pub key: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionAffinityConfig {
+    pub ttl_seconds: u64,
+}
+
+impl Default for SessionAffinityConfig {
+    fn default() -> Self {
+        Self { ttl_seconds: 86400 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub base_url: String,
+    pub api_key: String,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub websockets: bool,
+    #[serde(default)]
+    pub proxy_url: String,
+    #[serde(default = "default_timeout")]
+    pub timeout_seconds: u64,
+    #[serde(default)]
+    pub test_model: String,
+    #[serde(default)]
+    pub models: ProviderModels,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderModels {
+    pub mappings: Vec<ModelMapping>,
+    pub excluded: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelMapping {
+    pub from: String,
+    pub to: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_timeout() -> u64 {
+    300
+}
+
+impl ProviderConfig {
+    pub fn display_name(&self) -> &str {
+        if !self.name.trim().is_empty() {
+            &self.name
+        } else if !self.base_url.trim().is_empty() {
+            &self.base_url
+        } else {
+            &self.id
+        }
+    }
+
+    pub fn responses_url(&self) -> Result<reqwest::Url, String> {
+        append_endpoint(&self.base_url, "responses")
+    }
+
+    pub fn models_url(&self) -> Result<reqwest::Url, String> {
+        append_endpoint(&self.base_url, "models")
+    }
+}
+
+fn append_endpoint(base_url: &str, endpoint: &str) -> Result<reqwest::Url, String> {
+    let mut url = reqwest::Url::parse(base_url.trim()).map_err(|error| error.to_string())?;
+    let path = url.path().trim_end_matches('/');
+    if !path.ends_with(&format!("/{endpoint}")) {
+        url.set_path(&format!("{path}/{endpoint}"));
+    }
+    Ok(url)
+}
+
+impl AppConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.server.listen.trim().is_empty() {
+            return Err("server.listen 不能为空".to_owned());
+        }
+        if self.server.web_dir.trim().is_empty() {
+            return Err("server.web_dir 不能为空".to_owned());
+        }
+        if self.server.max_request_body_bytes == 0 {
+            return Err("server.max_request_body_bytes 必须大于 0".to_owned());
+        }
+        if self.session_affinity.ttl_seconds == 0 {
+            return Err("session_affinity.ttl_seconds 必须大于 0".to_owned());
+        }
+        if self.history_limit > 100_000 {
+            return Err("history_limit 不能超过 100000".to_owned());
+        }
+        if self.log_limit > 100_000 {
+            return Err("log_limit 不能超过 100000".to_owned());
+        }
+
+        let mut rule_names = HashSet::new();
+        for rule in &self.rules {
+            rule.validate()?;
+            if !rule_names.insert(rule.name.trim().to_owned()) {
+                return Err(format!("规则 name {:?} 重复", rule.name));
+            }
+        }
+
+        let mut keys = HashSet::new();
+        for key in &self.api_keys {
+            if key.trim().is_empty() {
+                return Err("api_keys 不能包含空值".to_owned());
+            }
+            if !keys.insert(key) {
+                return Err("api_keys 不能包含重复值".to_owned());
+            }
+        }
+
+        let mut ids = HashSet::new();
+        for provider in &self.providers {
+            validate_provider(provider)?;
+            if !ids.insert(provider.id.clone()) {
+                return Err(format!("提供商 id {:?} 重复", provider.id));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_provider(provider: &ProviderConfig) -> Result<(), String> {
+    if provider.id.is_empty()
+        || !provider
+            .id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(format!(
+            "提供商 id {:?} 无效，只允许字母、数字、- 和 _",
+            provider.id
+        ));
+    }
+    if provider.api_key.trim().is_empty() {
+        return Err(format!("提供商 {} 的 api_key 不能为空", provider.id));
+    }
+    HeaderValue::from_str(&format!("Bearer {}", provider.api_key.trim()))
+        .map_err(|_| format!("提供商 {} 的 api_key 不能作为 HTTP Header", provider.id))?;
+    let url = reqwest::Url::parse(provider.base_url.trim())
+        .map_err(|error| format!("提供商 {} 的 base_url 无效: {error}", provider.id))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!(
+            "提供商 {} 的 base_url 只支持 http/https",
+            provider.id
+        ));
+    }
+    if provider.timeout_seconds == 0 {
+        return Err(format!(
+            "提供商 {} 的 timeout_seconds 必须大于 0",
+            provider.id
+        ));
+    }
+    validate_proxy_url(&provider.id, &provider.proxy_url)?;
+
+    let mut aliases = HashSet::new();
+    for mapping in &provider.models.mappings {
+        if mapping.from.trim().is_empty() || mapping.to.trim().is_empty() {
+            return Err(format!("提供商 {} 的模型映射不能为空", provider.id));
+        }
+        if !aliases.insert(mapping.from.trim().to_ascii_lowercase()) {
+            return Err(format!(
+                "提供商 {} 的模型映射 from {:?} 重复",
+                provider.id, mapping.from
+            ));
+        }
+    }
+    if provider
+        .models
+        .excluded
+        .iter()
+        .any(|pattern| pattern.trim().is_empty())
+    {
+        return Err(format!("提供商 {} 的模型黑名单不能包含空值", provider.id));
+    }
+    Ok(())
+}
+
+fn validate_proxy_url(provider_id: &str, raw: &str) -> Result<(), String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("direct") || raw.eq_ignore_ascii_case("none") {
+        return Ok(());
+    }
+    let url = reqwest::Url::parse(raw)
+        .map_err(|error| format!("提供商 {provider_id} 的 proxy_url 无效: {error}"))?;
+    if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h") {
+        return Err(format!(
+            "提供商 {provider_id} 的 proxy_url 只支持 http/https/socks5/socks5h"
+        ));
+    }
+    Ok(())
+}
+
+pub fn load_or_create(path: &Path) -> ConfigResult<AppConfig> {
+    if !path.exists() {
+        let config = AppConfig::default();
+        save_atomic(path, &config)?;
+        return Ok(config);
+    }
+    let content = fs::read_to_string(path)?;
+    let config: AppConfig = serde_yaml::from_str(&content)?;
+    config.validate().map_err(config_error)?;
+    Ok(config)
+}
+
+pub fn save_atomic(path: &Path, config: &AppConfig) -> ConfigResult<()> {
+    config.validate().map_err(config_error)?;
+    let yaml = serde_yaml::to_string(config)?;
+    save_raw_atomic(path, &yaml)
+}
+
+pub fn save_raw_atomic(path: &Path, content: &str) -> ConfigResult<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config.yml");
+    let temp_path = path.with_file_name(format!(".{file_name}.tmp"));
+    fs::write(&temp_path, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(temp_path, path)?;
+    Ok(())
+}
+
+fn config_error(message: String) -> Box<dyn Error + Send + Sync> {
+    Box::new(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        message,
+    ))
+}

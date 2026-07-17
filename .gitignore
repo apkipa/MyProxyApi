@@ -1,0 +1,39 @@
+# Rust
+/target/
+*.rs.bk
+
+# Runtime configuration and release artifacts
+/config*.yml
+!/config.example.yml
+/dist/
+/.work/
+*.log
+
+# Frontend (pnpm only)
+/web/node_modules/
+/web/dist/
+/web/.svelte-kit/
+/web/.vite/
+/.pnpm-store/
+/web/.pnpm-store/
+/web/package-lock.json
+/web/yarn.lock
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Editors and operating systems
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store

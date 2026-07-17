@@ -1,0 +1,987 @@
+<script>
+  import { onMount } from 'svelte'
+  import { Activity, ArrowDown, ArrowRight, ArrowUp, Copy, Download, FileDown, LoaderCircle, Pencil, Plus, RefreshCw, RotateCcw, Upload, X } from '@lucide/svelte'
+  import { Toaster, toast } from 'svelte-sonner'
+  import ConditionEditor from './ConditionEditor.svelte'
+  import EditableCombobox from './EditableCombobox.svelte'
+  import ModelDiscoveryPanel from './ModelDiscoveryPanel.svelte'
+  import RecentStatusBar from './RecentStatusBar.svelte'
+  import SecretInput from './SecretInput.svelte'
+
+  const emptyProvider = () => ({
+    id: '',
+    name: '',
+    base_url: '',
+    api_key: '',
+    api_key_set: false,
+    priority: 0,
+    enabled: true,
+    websockets: true,
+    proxy_url: '',
+    timeout_seconds: 300,
+    test_model: '',
+    models: { mappings: [], excluded: [] }
+  })
+
+  let managementKey = ''
+  let authenticated = false
+  let loading = false
+  let activeTab = 'providers'
+  let config = { rules: [], providers: [] }
+  let stats = { gateway: {}, providers: [] }
+  let history = []
+  let logs = []
+  let settings = {
+    config_path: '',
+    server: { listen: '127.0.0.1:19258', web_dir: 'web/dist', max_request_body_bytes: 16777216 },
+    management_enabled: true,
+    management_key_set: true,
+    management_key: '',
+    api_keys: [],
+    websocket: { managed: true },
+    session_affinity: { ttl_seconds: 86400 },
+    history_limit: 1000,
+    log_limit: 2000
+  }
+  let settingsMode = 'structured'
+  let rawConfig = ''
+  let rawConfigLoaded = false
+  let rawConfigLoading = false
+  let drawerOpen = false
+  let editingIndex = -1
+  let draft = emptyProvider()
+  let excludedText = ''
+  let pulledModels = []
+  let modelsLoaded = false
+  let modelDiscoveryOpen = false
+  let modelLoading = false
+  let testModelLoading = false
+  let refreshingProvider = ''
+  let refreshingProviders = false
+  let refreshingModelCatalog = false
+  let copyingProvider = ''
+  let exportingProvider = ''
+  let providerImportInput
+  let providerJsonModalOpen = false
+  let providerJsonMode = 'import'
+  let providerJsonText = ''
+  let providerJsonFilename = 'provider.json'
+  let providerJsonDragging = false
+  let logSearch = ''
+  let pollTimer
+
+  $: displayedProviders = config.providers
+    .map((provider, index) => ({ provider, index }))
+    .sort((a, b) => b.provider.priority - a.provider.priority || a.index - b.index)
+  $: statsById = Object.fromEntries((stats.providers || []).map((provider) => [provider.id, provider]))
+  $: providerNameById = Object.fromEntries(config.providers.map((provider) => [provider.id, providerLabel(provider)]))
+  $: existingModelNames = new Set(draft.models?.mappings?.map((mapping) => mapping.from).filter(Boolean) || [])
+  $: upstreamModelOptions = [...new Set([
+    ...pulledModels,
+    ...(draft.models?.mappings || []).map((mapping) => mapping.to?.trim()).filter(Boolean)
+  ])].sort()
+  $: filteredLogs = logs.filter((entry) => {
+    const needle = logSearch.trim().toLowerCase()
+    return !needle || `${entry.level} ${entry.target} ${entry.message} ${entry.fields}`.toLowerCase().includes(needle)
+  })
+
+  onMount(() => {
+    managementKey = sessionStorage.getItem('myproxy_management_key') || ''
+    if (managementKey) login()
+    return () => clearInterval(pollTimer)
+  })
+
+  async function api(path, options = {}) {
+    const response = await fetch(path, {
+      ...options,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${managementKey}`,
+        ...(options.headers || {})
+      }
+    })
+    const text = await response.text()
+    let data = null
+    try { data = text ? JSON.parse(text) : null } catch { data = text }
+    if (!response.ok) {
+      throw new Error(data?.error?.message || data?.error || `HTTP ${response.status}`)
+    }
+    return data
+  }
+
+  async function login() {
+    loading = true
+    try {
+      await api('/api/admin/login', { method: 'POST' })
+      sessionStorage.setItem('myproxy_management_key', managementKey)
+      authenticated = true
+      await loadAll()
+      clearInterval(pollTimer)
+      pollTimer = setInterval(refreshRuntime, 3000)
+    } catch (error) {
+      authenticated = false
+      toast.error(error.message)
+    } finally {
+      loading = false
+    }
+  }
+
+  function logout() {
+    sessionStorage.removeItem('myproxy_management_key')
+    clearInterval(pollTimer)
+    authenticated = false
+    managementKey = ''
+  }
+
+  function openSettings() {
+    activeTab = 'settings'
+  }
+
+  async function loadAll() {
+    const [nextConfig, nextSettings, nextStats, nextHistory, nextLogs] = await Promise.all([
+      api('/api/config'),
+      api('/api/settings'),
+      api('/api/stats'),
+      api('/api/history'),
+      api('/api/logs')
+    ])
+    config = {
+      ...nextConfig,
+      providers: nextConfig.providers.map(normalizeProviderView)
+    }
+    settings = {
+      ...nextSettings,
+      websocket: {
+        managed: nextSettings.websocket?.managed ?? true
+      },
+      management_key: '',
+      api_keys: nextSettings.api_keys.map((entry) => ({ value: entry.value || '' }))
+    }
+    stats = nextStats
+    history = nextHistory
+    logs = nextLogs
+  }
+
+  async function refreshRuntime() {
+    if (!authenticated) return
+    try {
+      const [nextStats, nextHistory, nextLogs] = await Promise.all([
+        api('/api/stats'),
+        api('/api/history'),
+        api('/api/logs')
+      ])
+      stats = nextStats
+      history = nextHistory
+      logs = nextLogs
+    } catch (error) {
+      if (error.message.includes('管理密钥')) logout()
+    }
+  }
+
+  function openAdd() {
+    editingIndex = -1
+    draft = emptyProvider()
+    excludedText = ''
+    pulledModels = []
+    modelsLoaded = false
+    modelDiscoveryOpen = false
+    testModelLoading = false
+    drawerOpen = true
+  }
+
+  function importProvider() {
+    providerJsonMode = 'import'
+    providerJsonText = ''
+    providerJsonFilename = 'provider.json'
+    providerJsonDragging = false
+    providerJsonModalOpen = true
+  }
+
+  function chooseProviderJsonFile() {
+    providerImportInput?.click()
+  }
+
+  async function loadProviderJsonFile(file) {
+    if (!file) return
+    providerJsonText = await file.text()
+    providerJsonFilename = file.name || 'provider.json'
+  }
+
+  async function importProviderJson(event) {
+    const file = event.currentTarget.files?.[0]
+    event.currentTarget.value = ''
+    try {
+      await loadProviderJsonFile(file)
+    } catch (error) {
+      toast.error(`读取文件失败：${error.message}`)
+    }
+  }
+
+  async function dropProviderJson(event) {
+    providerJsonDragging = false
+    const file = event.dataTransfer?.files?.[0]
+    try {
+      await loadProviderJsonFile(file)
+    } catch (error) {
+      toast.error(`读取文件失败：${error.message}`)
+    }
+  }
+
+  function applyProviderJsonImport() {
+    try {
+      const parsed = JSON.parse(providerJsonText)
+      const source = parsed?.provider && typeof parsed.provider === 'object' ? parsed.provider : parsed
+      if (!source || typeof source !== 'object' || Array.isArray(source)) throw new Error('JSON 根节点必须是提供商对象')
+      const mappings = Array.isArray(source.models?.mappings)
+        ? source.models.mappings
+            .filter((mapping) => mapping && typeof mapping === 'object')
+            .map((mapping) => ({ from: String(mapping.from || ''), to: String(mapping.to || '') }))
+        : []
+      const excluded = Array.isArray(source.models?.excluded)
+        ? source.models.excluded.map((value) => String(value)).filter(Boolean)
+        : []
+      editingIndex = -1
+      draft = {
+        ...emptyProvider(),
+        name: typeof source.name === 'string' ? source.name : '',
+        base_url: typeof source.base_url === 'string' ? source.base_url : '',
+        api_key: typeof source.api_key === 'string' ? source.api_key : '',
+        priority: Number.isFinite(Number(source.priority)) ? Number(source.priority) : 0,
+        enabled: source.enabled ?? true,
+        websockets: source.websockets ?? true,
+        proxy_url: typeof source.proxy_url === 'string' ? source.proxy_url : '',
+        timeout_seconds: Number.isFinite(Number(source.timeout_seconds)) ? Number(source.timeout_seconds) : 300,
+        test_model: typeof source.test_model === 'string' ? source.test_model : '',
+        models: { mappings, excluded }
+      }
+      excludedText = excluded.join('\n')
+      pulledModels = []
+      modelsLoaded = false
+      modelDiscoveryOpen = false
+      testModelLoading = false
+      providerJsonModalOpen = false
+      drawerOpen = true
+    } catch (error) {
+      toast.error(`导入失败：${error.message}`)
+    }
+  }
+
+  function openEdit(index) {
+    editingIndex = index
+    draft = structuredClone(config.providers[index])
+    draft.api_key = ''
+    draft.models ||= { mappings: [], excluded: [] }
+    draft.models.mappings ||= []
+    draft.models.excluded ||= []
+    excludedText = draft.models.excluded.join('\n')
+    pulledModels = []
+    modelsLoaded = false
+    modelDiscoveryOpen = false
+    testModelLoading = false
+    drawerOpen = true
+  }
+
+  async function saveDrawer() {
+    draft.models.excluded = excludedText.split('\n').map((value) => value.trim()).filter(Boolean)
+    const nextProviders = [...config.providers]
+    if (editingIndex < 0) nextProviders.push(structuredClone(draft))
+    else nextProviders[editingIndex] = structuredClone(draft)
+    config = { ...config, providers: nextProviders }
+    try {
+      await saveConfig('提供商已保存')
+      drawerOpen = false
+    } catch {}
+  }
+
+  async function saveConfig(message = '配置已保存') {
+    try {
+      const next = await api('/api/config', {
+        method: 'PUT',
+        body: JSON.stringify({
+          rules: config.rules,
+          providers: config.providers.map((provider) => ({
+            ...provider,
+            api_key: provider.api_key || undefined,
+            api_key_set: undefined
+          }))
+        })
+      })
+      config = {
+        ...next,
+        providers: next.providers.map(normalizeProviderView)
+      }
+      toast.success(message)
+      await refreshRuntime()
+    } catch (error) {
+      toast.error(error.message)
+      throw error
+    }
+  }
+
+  async function toggleProvider(index) {
+    config.providers[index].enabled = !config.providers[index].enabled
+    config = { ...config }
+    try { await saveConfig(config.providers[index].enabled ? '提供商已启用' : '提供商已禁用') } catch {}
+  }
+
+  async function removeProvider() {
+    if (!confirm(`删除提供商 ${providerLabel(draft)}？`)) return
+    config.providers.splice(editingIndex, 1)
+    config = { ...config, providers: [...config.providers] }
+    try {
+      await saveConfig('提供商已删除')
+      drawerOpen = false
+    } catch {}
+  }
+
+  async function recover(id) {
+    try {
+      await api(`/api/providers/${encodeURIComponent(id)}/recover`, { method: 'POST' })
+      toast.success('长失败状态已清除')
+      await refreshRuntime()
+    } catch (error) { toast.error(error.message) }
+  }
+
+  async function refreshProvider(provider) {
+    refreshingProvider = provider.id
+    try {
+      const [catalog, nextStats, nextHistory, nextLogs] = await Promise.all([
+        api(`/api/providers/${encodeURIComponent(provider.id)}/models`, { method: 'POST' }),
+        api('/api/stats'),
+        api('/api/history'),
+        api('/api/logs')
+      ])
+      stats = nextStats
+      history = nextHistory
+      logs = nextLogs
+      if (!catalog.ok) throw new Error(catalog.message || '模型目录刷新失败')
+      toast.success(`${providerLabel(provider)} 已刷新 · ${catalog.models?.length || 0} 个模型`)
+    } catch (error) {
+      toast.error(error.message)
+    } finally {
+      refreshingProvider = ''
+    }
+  }
+
+  async function copyProvider(provider) {
+    copyingProvider = provider.id
+    try {
+      const next = await api(`/api/providers/${encodeURIComponent(provider.id)}/copy`, { method: 'POST' })
+      config = {
+        ...next,
+        providers: next.providers.map(normalizeProviderView)
+      }
+      toast.success(`${providerLabel(provider)} 副本已创建`)
+      await refreshRuntime()
+    } catch (error) {
+      toast.error(error.message)
+    } finally {
+      copyingProvider = ''
+    }
+  }
+
+  async function exportProvider(provider) {
+    exportingProvider = provider.id
+    try {
+      const exported = await api(`/api/providers/${encodeURIComponent(provider.id)}/export`)
+      const filename = providerLabel(provider).replace(/[\\/:*?"<>|]+/g, '-').trim().slice(0, 80) || 'provider'
+      providerJsonMode = 'export'
+      providerJsonText = `${JSON.stringify(exported, null, 2)}\n`
+      providerJsonFilename = `${filename}.json`
+      providerJsonDragging = false
+      providerJsonModalOpen = true
+    } catch (error) {
+      toast.error(error.message)
+    } finally {
+      exportingProvider = ''
+    }
+  }
+
+  function downloadProviderJson() {
+    const blob = new Blob([providerJsonText.endsWith('\n') ? providerJsonText : `${providerJsonText}\n`], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = providerJsonFilename || 'provider.json'
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 0)
+  }
+
+  async function refreshAllProviders() {
+    refreshingProviders = true
+    try {
+      const [nextConfig, nextStats] = await Promise.all([
+        api('/api/config'),
+        api('/api/stats')
+      ])
+      config = {
+        ...nextConfig,
+        providers: nextConfig.providers.map(normalizeProviderView)
+      }
+      stats = nextStats
+      toast.success('全部提供商已刷新')
+    } catch (error) {
+      toast.error(error.message)
+    } finally {
+      refreshingProviders = false
+    }
+  }
+
+  function draftConnectionPayload(extra = {}) {
+    const id = editingIndex >= 0 ? draft.id?.trim() : ''
+    const apiKey = draft.api_key?.trim()
+    return {
+      ...(id ? { id } : {}),
+      base_url: draft.base_url.trim(),
+      ...(apiKey ? { api_key: apiKey } : {}),
+      proxy_url: draft.proxy_url.trim(),
+      timeout_seconds: draft.timeout_seconds,
+      ...extra
+    }
+  }
+
+  function normalizePulledModels(models) {
+    if (!Array.isArray(models)) return []
+    return [...new Set(models
+      .map((model) => typeof model === 'string' ? model : model?.id || model?.name || model?.model || '')
+      .map((model) => model.trim())
+      .filter(Boolean))].sort()
+  }
+
+  async function pullModels() {
+    modelLoading = true
+    try {
+      const result = await api('/api/provider-models', {
+        method: 'POST',
+        body: JSON.stringify(draftConnectionPayload())
+      })
+      pulledModels = normalizePulledModels(result.models)
+      modelsLoaded = true
+      if (!pulledModels.length) toast.info('上游没有返回模型')
+    } catch (error) {
+      pulledModels = []
+      modelsLoaded = false
+      toast.error(`获取模型失败：${error.message}`)
+    }
+    finally { modelLoading = false }
+  }
+
+  async function openModelDiscovery() {
+    modelDiscoveryOpen = true
+    if (!modelsLoaded) await pullModels()
+  }
+
+  function applyDiscoveredModels(models) {
+    const existing = new Set(draft.models.mappings.map((mapping) => mapping.from))
+    const additions = models
+      .filter((model) => !existing.has(model))
+      .map((model) => ({ from: model, to: model }))
+    draft.models.mappings = [...draft.models.mappings, ...additions]
+    draft = { ...draft }
+  }
+
+  async function testProviderConnectivity() {
+    if (!draft.api_key?.trim() && !(editingIndex >= 0 && draft.api_key_set)) {
+      toast.error('请先填写 API Key')
+      return
+    }
+    testModelLoading = true
+    try {
+      const result = await api('/api/provider-test', {
+        method: 'POST',
+        body: JSON.stringify(draftConnectionPayload({ model: draft.test_model.trim() }))
+      })
+      if (result.ok) toast.success(`联通成功 · HTTP ${result.status} · ${result.latency_ms} ms`)
+      else toast.error(result.message || `联通失败${result.status ? ` · HTTP ${result.status}` : ''}`)
+    } catch (error) {
+      toast.error(error.message)
+    } finally {
+      testModelLoading = false
+    }
+  }
+
+  function addMapping() {
+    draft.models.mappings = [...draft.models.mappings, { from: '', to: '' }]
+    draft = { ...draft }
+  }
+
+  function removeMapping(index) {
+    draft.models.mappings.splice(index, 1)
+    draft.models.mappings = [...draft.models.mappings]
+    draft = { ...draft }
+  }
+
+  function defaultPredicate() {
+    return { field: 'http.status', op: 'in', value: [429, 500, 502, 503, 504] }
+  }
+
+  function addRule() {
+    config.rules = [...config.rules, {
+      name: `rule-${config.rules.length + 1}`,
+      when: { any: [defaultPredicate()] },
+      action: { type: 'short_failure', interval_seconds: 1, max_attempts: 3, long_failure_seconds: 300 }
+    }]
+    config = { ...config }
+  }
+
+  function removeRule(index) {
+    config.rules = config.rules.filter((_, ruleIndex) => ruleIndex !== index)
+    config = { ...config }
+  }
+
+  function moveRule(index, offset) {
+    const target = index + offset
+    if (target < 0 || target >= config.rules.length) return
+    const rules = [...config.rules]
+    ;[rules[index], rules[target]] = [rules[target], rules[index]]
+    config = { ...config, rules }
+  }
+
+  function changeRuleAction(rule, type) {
+    if (type === 'short_failure') rule.action = { type, interval_seconds: 1, max_attempts: 3, long_failure_seconds: 300 }
+    else if (type === 'long_failure') rule.action = { type, duration_seconds: 300 }
+    else rule.action = { type: 'pass_through', duration_seconds: 300 }
+    config = { ...config }
+  }
+
+  function addClientApiKey() {
+    settings.api_keys = [...settings.api_keys, { value: '' }]
+    settings = { ...settings }
+  }
+
+  function removeClientApiKey(index) {
+    settings.api_keys = settings.api_keys.filter((_, keyIndex) => keyIndex !== index)
+    settings = { ...settings }
+  }
+
+  async function saveSettings() {
+    const nextManagementKey = settings.management_key.trim()
+    try {
+      const next = await api('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          server: settings.server,
+          management_enabled: settings.management_enabled,
+          management_key: nextManagementKey || undefined,
+          api_keys: settings.api_keys.map((entry) => ({ value: entry.value })),
+          websocket: settings.websocket,
+          session_affinity: settings.session_affinity,
+          history_limit: settings.history_limit,
+          log_limit: settings.log_limit
+        })
+      })
+      if (!settings.management_enabled) {
+        logout()
+        return
+      }
+      if (nextManagementKey) {
+        managementKey = nextManagementKey
+        sessionStorage.setItem('myproxy_management_key', managementKey)
+      }
+      settings = {
+        ...next,
+        management_key: '',
+        api_keys: next.api_keys.map((entry) => ({ value: entry.value || '' }))
+      }
+      toast.success('设置已写入配置文件')
+    } catch (error) {
+      toast.error(error.message)
+    }
+  }
+
+  async function refreshFullModelCatalog() {
+    refreshingModelCatalog = true
+    try {
+      const result = await api('/api/models/refresh', { method: 'POST' })
+      if (result.failed) {
+        toast.warning(`模型目录已更新，${result.failed} 个提供商失败`)
+      } else {
+        toast.success(`模型目录已更新 · ${result.available_models} 个可用模型`)
+      }
+    } catch (error) {
+      toast.error(error.message)
+    } finally {
+      refreshingModelCatalog = false
+    }
+  }
+
+  async function selectSettingsMode(mode) {
+    settingsMode = mode
+    if (mode === 'yaml' && !rawConfigLoaded) await loadRawConfig()
+  }
+
+  async function loadRawConfig() {
+    rawConfigLoading = true
+    try {
+      const result = await api('/api/config-file')
+      rawConfig = result.content || ''
+      rawConfigLoaded = true
+    } catch (error) {
+      toast.error(error.message)
+    } finally {
+      rawConfigLoading = false
+    }
+  }
+
+  async function saveRawConfig() {
+    rawConfigLoading = true
+    try {
+      const result = await api('/api/config-file', {
+        method: 'PUT',
+        body: JSON.stringify({ content: rawConfig })
+      })
+      rawConfigLoaded = true
+      toast.success('YAML 配置文件已保存')
+      if (!result.management_enabled || result.management_key_changed) {
+        logout()
+        return
+      }
+      await loadAll()
+    } catch (error) {
+      toast.error(error.message)
+    } finally {
+      rawConfigLoading = false
+    }
+  }
+
+  function formatTime(timestamp) {
+    return timestamp ? new Date(timestamp * 1000).toLocaleString() : '—'
+  }
+
+  function providerLabel(provider) {
+    const name = provider?.name?.trim()
+    return (name && name !== provider?.id ? name : '') || provider?.base_url?.trim() || '未命名提供商'
+  }
+
+  function normalizeProviderView(provider) {
+    return {
+      ...provider,
+      name: provider.name === provider.id ? '' : provider.name,
+      websockets: provider.websockets ?? true,
+      api_key: ''
+    }
+  }
+
+  function healthLabel(health) {
+    return ({ healthy: '正常', disabled: '已禁用', long_failed: '长失败' })[health] || health || '正常'
+  }
+</script>
+
+<Toaster position="top-right" richColors closeButton />
+
+{#if !authenticated}
+  <main class="login-shell">
+    <form class="login-card" on:submit|preventDefault={login}>
+      <div class="brand-mark">M</div>
+      <h1>MyProxyApi</h1>
+      <p>输入配置文件中的管理密钥</p>
+      <SecretInput bind:value={managementKey} placeholder="Management key" nativePassword={true} autocomplete="current-password" />
+      <button class="primary" disabled={loading || !managementKey}>{loading ? '验证中…' : '进入管理页'}</button>
+    </form>
+  </main>
+{:else}
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark small">M</span><strong>MyProxyApi</strong></div>
+    <nav>
+      <button class:active={activeTab === 'providers'} on:click={() => activeTab = 'providers'}>提供商</button>
+      <button class:active={activeTab === 'rules'} on:click={() => activeTab = 'rules'}>规则</button>
+      <button class:active={activeTab === 'requests'} on:click={() => activeTab = 'requests'}>请求</button>
+      <button class:active={activeTab === 'logs'} on:click={() => activeTab = 'logs'}>日志</button>
+      <button class:active={activeTab === 'settings'} on:click={openSettings}>设置</button>
+    </nav>
+    <button class="quiet" on:click={logout}>退出</button>
+  </header>
+
+  <main class="page">
+    <section class="metrics">
+      <div><span>请求</span><strong>{stats.gateway?.requests || 0}</strong></div>
+      <div><span>成功</span><strong>{stats.gateway?.successes || 0}</strong></div>
+      <div><span>失败</span><strong>{stats.gateway?.failures || 0}</strong></div>
+      <div><span>进行中</span><strong>{stats.gateway?.in_flight || 0}</strong></div>
+      <div><span>Token</span><strong>{(stats.gateway?.total_tokens || 0).toLocaleString()}</strong></div>
+    </section>
+    <section class="gateway-recent">
+      <div><strong>最近 200 分钟</strong><span>全局请求成功率</span></div>
+      <RecentStatusBar buckets={stats.gateway?.recent_requests || []} />
+    </section>
+
+    {#if activeTab === 'providers'}
+      <input bind:this={providerImportInput} class="hidden-file-input" type="file" accept="application/json,.json" on:change={importProviderJson} />
+      <section class="section-head">
+        <div><h2>提供商</h2><p>优先级数值越大越优先，同级应用会话粘性。</p></div>
+        <div class="head-actions">
+          <button class="quiet compact refresh-all-button" disabled={refreshingProviders || !!refreshingProvider} on:click={refreshAllProviders}>
+            <span class="icon-frame" class:spin-icon={refreshingProviders}><RefreshCw size={15} /></span>刷新全部
+          </button>
+          <button class="quiet compact icon-text-button" on:click={importProvider}><Upload size={15} />导入 JSON</button>
+          <button class="primary compact icon-text-button" on:click={openAdd}><Plus size={15} />添加提供商</button>
+        </div>
+      </section>
+      <div class="provider-list">
+        {#each displayedProviders as item (item.provider.id)}
+          {@const provider = item.provider}
+          {@const runtime = statsById[provider.id] || {}}
+          <article class="provider-row">
+            <button class:checked={provider.enabled} class="switch" aria-label="启用开关" on:click={() => toggleProvider(item.index)}><span></span></button>
+            <div class="provider-main">
+              <div class="provider-title"><strong>{providerLabel(provider)}</strong></div>
+              <div class="muted truncate">{provider.base_url}</div>
+            </div>
+            <div class="priority"><span>优先级</span><strong>{provider.priority}</strong></div>
+            <div class="provider-stat"><span>请求 / Token</span><strong>{runtime.attempts || 0} / {(runtime.total_tokens || 0).toLocaleString()}</strong></div>
+            <div class="provider-recent">
+              <div class="result-counts"><span class="success-count">成功 {runtime.successes || 0}</span><span class="failure-count">失败 {runtime.failures || 0}</span></div>
+              <RecentStatusBar buckets={runtime.recent_requests || []} />
+            </div>
+            <span class:danger={runtime.health === 'long_failed'} class:off={runtime.health === 'disabled'} class="status">{healthLabel(runtime.health)}</span>
+            <div class="provider-actions">
+              {#if runtime.health === 'long_failed'}<button class="provider-icon-button" aria-label="恢复提供商" title="清除长失败状态" on:click={() => recover(provider.id)}><RotateCcw size={16} /></button>{/if}
+              <button class="provider-icon-button" aria-label="刷新提供商模型目录" title="刷新模型目录" disabled={refreshingProviders || refreshingProvider === provider.id} on:click={() => refreshProvider(provider)}><span class="icon-frame" class:spin-icon={refreshingProvider === provider.id}><RefreshCw size={16} /></span></button>
+              <button class="provider-icon-button" aria-label="复制提供商" title="复制副本" disabled={copyingProvider === provider.id} on:click={() => copyProvider(provider)}>{#if copyingProvider === provider.id}<LoaderCircle class="spin-icon" size={16} />{:else}<Copy size={16} />{/if}</button>
+              <button class="provider-icon-button" aria-label="导出提供商 JSON" title="导出 JSON" disabled={exportingProvider === provider.id} on:click={() => exportProvider(provider)}>{#if exportingProvider === provider.id}<LoaderCircle class="spin-icon" size={16} />{:else}<FileDown size={16} />{/if}</button>
+              <button class="provider-icon-button" aria-label="编辑提供商" title="编辑" on:click={() => openEdit(item.index)}><Pencil size={16} /></button>
+            </div>
+          </article>
+        {:else}
+          <div class="empty">尚未添加提供商</div>
+        {/each}
+      </div>
+    {:else if activeTab === 'rules'}
+      <section class="section-head">
+        <div><h2>有序失败规则</h2><p>从上到下首条命中生效；透传错误同时将提供商标记为长失败。</p></div>
+        <div class="head-actions"><button class="quiet compact" on:click={addRule}>添加规则</button><button class="primary compact" on:click={() => saveConfig('规则已保存')}>保存规则</button></div>
+      </section>
+      <div class="rule-list">
+        {#each config.rules as rule, index}
+          <article class="rule-card">
+            <div class="rule-head">
+              <span class="rule-order">#{index + 1}</span>
+              <input bind:value={rule.name} placeholder="规则名称" />
+              <button class="icon compact" aria-label="上移规则" disabled={index === 0} on:click={() => moveRule(index, -1)}><ArrowUp size={17} /></button>
+              <button class="icon compact" aria-label="下移规则" disabled={index === config.rules.length - 1} on:click={() => moveRule(index, 1)}><ArrowDown size={17} /></button>
+              <button class="danger-button compact" on:click={() => removeRule(index)}>删除</button>
+            </div>
+            <div class="action-editor">
+              <label>命中动作
+                <select value={rule.action.type} on:change={(event) => changeRuleAction(rule, event.currentTarget.value)}>
+                  <option value="short_failure">短失败：固定间隔重试</option>
+                  <option value="long_failure">长失败：切换下一位</option>
+                  <option value="pass_through">透传错误并标记长失败</option>
+                </select>
+              </label>
+              {#if rule.action.type === 'short_failure'}
+                <label>间隔秒数<input type="number" min="0" bind:value={rule.action.interval_seconds} /></label>
+                <label>最大尝试次数<input type="number" min="1" bind:value={rule.action.max_attempts} /></label>
+                <label>升级长失败秒数<input type="number" min="1" bind:value={rule.action.long_failure_seconds} /></label>
+              {:else if rule.action.type === 'long_failure' || rule.action.type === 'pass_through'}
+                <label>长失败秒数<input type="number" min="1" bind:value={rule.action.duration_seconds} /></label>
+              {/if}
+            </div>
+            <div class="condition-title">匹配条件</div>
+            <ConditionEditor condition={rule.when} onChange={(next) => { rule.when = next; config = { ...config } }} />
+          </article>
+        {:else}
+          <div class="empty rule-empty">没有显式规则时，错误会透传，并将当前提供商标记为长失败。</div>
+        {/each}
+      </div>
+    {:else if activeTab === 'requests'}
+      <section class="section-head"><div><h2>最近请求</h2><p>仅保存在内存中，重启后清空。</p></div></section>
+      <div class="table-wrap">
+        <table><thead><tr><th>时间</th><th>模型</th><th>提供商</th><th>状态</th><th>尝试</th><th>Token</th></tr></thead>
+          <tbody>{#each history as request (request.id)}<tr>
+            <td>{formatTime(request.finished_at)}</td><td><code>{request.model || '—'}</code></td><td>{providerNameById[request.provider_id] || '—'}</td>
+            <td><span class:danger={!request.success} class="status">{request.status}</span></td>
+            <td>{request.attempts?.length || 0}</td><td>{request.total_tokens || 0}</td>
+          </tr>{:else}<tr><td colspan="6" class="empty">暂无请求</td></tr>{/each}</tbody>
+        </table>
+      </div>
+    {:else if activeTab === 'logs'}
+      <section class="section-head">
+        <div><h2>内存日志</h2><p>不会写入磁盘，达到上限后自动淘汰最旧记录。</p></div>
+        <input class="search" bind:value={logSearch} placeholder="筛选日志" />
+      </section>
+      <div class="log-list">
+        {#each filteredLogs as entry}
+          <div class="log-row"><time>{formatTime(entry.timestamp)}</time><span class="log-level {entry.level.toLowerCase()}">{entry.level}</span><div><strong>{entry.message || entry.target}</strong><small>{entry.fields}</small></div></div>
+        {:else}<div class="empty">暂无日志</div>{/each}
+      </div>
+    {:else}
+      <section class="section-head">
+        <div><h2>设置与配置文件</h2><p>{settings.config_path}</p></div>
+        <div class="settings-head-actions">
+          <div class="segmented-control" aria-label="设置视图">
+            <button class:active={settingsMode === 'structured'} on:click={() => selectSettingsMode('structured')}>设置</button>
+            <button class:active={settingsMode === 'yaml'} on:click={() => selectSettingsMode('yaml')}>YAML</button>
+          </div>
+          {#if settingsMode === 'yaml'}
+            <button class="provider-icon-button" title="重新读取配置文件" aria-label="重新读取配置文件" disabled={rawConfigLoading} on:click={loadRawConfig}><span class="icon-frame" class:spin-icon={rawConfigLoading}><RefreshCw size={16} /></span></button>
+          {/if}
+          <button class="primary compact settings-save-button" disabled={rawConfigLoading} on:click={settingsMode === 'yaml' ? saveRawConfig : saveSettings}>{settingsMode === 'yaml' ? '保存 YAML' : '保存设置'}</button>
+        </div>
+      </section>
+      {#if settingsMode === 'structured'}
+        <div class="settings-grid">
+          <section class="settings-card">
+            <h3>服务器</h3>
+            <label>监听地址<input bind:value={settings.server.listen} /></label>
+            <label>Web 静态目录<input bind:value={settings.server.web_dir} /></label>
+            <label>最大请求体字节数<input type="number" min="1" bind:value={settings.server.max_request_body_bytes} /></label>
+            <p class="hint">监听地址、静态目录和请求体上限修改后需要重启。</p>
+          </section>
+
+          <section class="settings-card">
+            <h3>管理界面</h3>
+            <label class="inline-check"><input type="checkbox" bind:checked={settings.management_enabled} /> 启用 Web UI 和管理 API</label>
+            {#if settings.management_enabled}
+              <label>新管理密钥<SecretInput bind:value={settings.management_key} placeholder={settings.management_key_set ? '留空保持原值' : '必填'} /></label>
+            {/if}
+          </section>
+
+          <section class="settings-card wide">
+            <div class="subhead"><div><h3>客户端 API Key</h3><p>权限完全一致；密钥由前端掩码，可使用 Eye 查看。</p></div><button class="quiet compact" on:click={addClientApiKey}>添加 API Key</button></div>
+            <div class="api-key-list">
+              {#each settings.api_keys as entry, index}
+                <div class="api-key-row">
+                  <span class="api-key-index">{index + 1}</span>
+                  <SecretInput bind:value={entry.value} placeholder="输入 API Key" />
+                  <button class="danger-button compact" on:click={() => removeClientApiKey(index)}>删除</button>
+                </div>
+              {:else}<div class="empty compact-empty">没有 API Key，代理请求将无法通过鉴权。</div>{/each}
+            </div>
+          </section>
+
+          <section class="settings-card">
+            <h3>内存与会话</h3>
+            <label>会话粘性 TTL（秒）<input type="number" min="1" bind:value={settings.session_affinity.ttl_seconds} /></label>
+            <label>最近请求保留数量<input type="number" min="0" bind:value={settings.history_limit} /></label>
+            <label>内存日志保留数量<input type="number" min="0" bind:value={settings.log_limit} /></label>
+          </section>
+
+          <section class="settings-card">
+            <h3>WebSocket</h3>
+            <div class="provider-option-row">
+              <span>逐条解析与路由</span>
+              <button type="button" class:checked={settings.websocket.managed} class="switch" aria-label="逐条解析 WebSocket 消息" aria-pressed={settings.websocket.managed} on:click={() => { settings.websocket.managed = !settings.websocket.managed; settings = { ...settings } }}><span></span></button>
+            </div>
+          </section>
+
+          <section class="settings-card">
+            <h3>模型目录</h3>
+            <button class="quiet model-catalog-refresh" disabled={refreshingModelCatalog} on:click={refreshFullModelCatalog}>
+              <span class="icon-frame" class:spin-icon={refreshingModelCatalog}><RefreshCw size={16} /></span>
+              完整刷新
+            </button>
+          </section>
+        </div>
+      {:else}
+        <div class="editor-card config-editor">
+          <textarea class="code-editor" bind:value={rawConfig} disabled={rawConfigLoading && !rawConfigLoaded} spellcheck="false" autocomplete="off" placeholder={rawConfigLoading ? '正在读取配置文件…' : ''}></textarea>
+        </div>
+      {/if}
+    {/if}
+  </main>
+
+  {#if drawerOpen}
+    <button class="drawer-backdrop" aria-label="关闭编辑抽屉" on:click={() => drawerOpen = false}></button>
+    <aside class="drawer">
+      <div class="drawer-head"><h2>{editingIndex < 0 ? '添加提供商' : '编辑提供商'}</h2><button class="icon" aria-label="关闭编辑抽屉" on:click={() => drawerOpen = false}><X size={20} /></button></div>
+      <div class="drawer-body">
+        <label>显示名称<input bind:value={draft.name} placeholder="Provider" /></label>
+        <label>Base URL<input bind:value={draft.base_url} placeholder="https://api.example.com/v1" /></label>
+        <label>API Key<SecretInput bind:value={draft.api_key} placeholder={draft.api_key_set ? '已设置，留空保持' : '必填'} /></label>
+        <div class="form-grid two"><label>优先级<input type="number" bind:value={draft.priority} /></label><label>响应头超时（秒）<input type="number" min="1" bind:value={draft.timeout_seconds} /></label></div>
+        <label>提供商代理地址<input bind:value={draft.proxy_url} placeholder="http://、https://、socks5:// 或 direct" /></label>
+        <div class="test-model-field">
+          <label>测试模型
+            <div class="test-model-row">
+              <EditableCombobox bind:value={draft.test_model} options={upstreamModelOptions} placeholder="输入或选择上游模型" ariaLabel="测试模型" />
+              <button class="quiet connectivity-button" disabled={testModelLoading || !draft.base_url.trim() || !draft.test_model.trim() || (!draft.api_key.trim() && !(editingIndex >= 0 && draft.api_key_set))} on:click={testProviderConnectivity}>
+                {#if testModelLoading}<LoaderCircle class="spin-icon" size={15} />{:else}<Activity size={15} />{/if}
+                测试联通
+              </button>
+            </div>
+          </label>
+        </div>
+        <div class="provider-option-grid">
+          <div class="provider-option-row">
+            <span>启用提供商</span>
+            <button type="button" class:checked={draft.enabled} class="switch" aria-label="启用提供商" aria-pressed={draft.enabled} on:click={() => { draft.enabled = !draft.enabled; draft = { ...draft } }}><span></span></button>
+          </div>
+          <div class="provider-option-row">
+            <span>上游 WebSocket</span>
+            <button type="button" class:checked={draft.websockets} class="switch" aria-label="启用上游 WebSocket" aria-pressed={draft.websockets} on:click={() => { draft.websockets = !draft.websockets; draft = { ...draft } }}><span></span></button>
+          </div>
+        </div>
+
+        <div class="subhead">
+          <div><h3>模型映射</h3><p>为空时接受所有模型；非空时即为白名单。</p></div>
+          <button class="quiet compact model-discovery-trigger" disabled={modelLoading || !draft.base_url.trim() || (!draft.api_key.trim() && !(editingIndex >= 0 && draft.api_key_set))} on:click={openModelDiscovery}><Download size={14} />获取模型</button>
+        </div>
+        {#if modelDiscoveryOpen}
+          <ModelDiscoveryPanel
+            loading={modelLoading}
+            models={pulledModels}
+            hasFetched={modelsLoaded}
+            existingNames={existingModelNames}
+            onReload={pullModels}
+            onApply={applyDiscoveredModels}
+            onClose={() => modelDiscoveryOpen = false}
+          />
+        {/if}
+        <div class="mapping-list">
+          {#each draft.models.mappings as mapping, index}
+            <div class="mapping-row"><input bind:value={mapping.from} placeholder="客户端模型" /><ArrowRight class="mapping-arrow" size={17} /><EditableCombobox bind:value={mapping.to} options={upstreamModelOptions} placeholder="上游模型" ariaLabel="上游模型" /><button class="icon" aria-label="删除模型映射" on:click={() => removeMapping(index)}><X size={18} /></button></div>
+          {/each}
+          <button class="quiet compact" on:click={addMapping}>添加自定义映射</button>
+        </div>
+        <label>排除模型（每行一个，支持 *）<textarea class="small-area" bind:value={excludedText} placeholder={'gpt-4*\n*-preview'}></textarea></label>
+      </div>
+      <div class="drawer-foot">{#if editingIndex >= 0}<button class="danger-button drawer-action" on:click={removeProvider}>删除</button>{/if}<span></span><button class="quiet drawer-action" on:click={() => drawerOpen = false}>取消</button><button class="primary drawer-action" on:click={saveDrawer}>保存</button></div>
+    </aside>
+  {/if}
+
+  {#if providerJsonModalOpen}
+    <button class="modal-backdrop" aria-label="关闭提供商 JSON 弹窗" on:click={() => providerJsonModalOpen = false}></button>
+    <dialog open class="json-modal" aria-labelledby="provider-json-title">
+      <header class="json-modal-head">
+        <h2 id="provider-json-title">{providerJsonMode === 'import' ? '导入提供商 JSON' : '导出提供商 JSON'}</h2>
+        <button class="icon" aria-label="关闭提供商 JSON 弹窗" on:click={() => providerJsonModalOpen = false}><X size={20} /></button>
+      </header>
+      <div
+        class:dragging={providerJsonDragging}
+        class="json-drop-area"
+        role="group"
+        aria-label="提供商 JSON 编辑区"
+        on:dragenter|preventDefault={() => { if (providerJsonMode === 'import') providerJsonDragging = true }}
+        on:dragover|preventDefault={() => { if (providerJsonMode === 'import') providerJsonDragging = true }}
+        on:dragleave={() => providerJsonDragging = false}
+        on:drop|preventDefault={(event) => { if (providerJsonMode === 'import') dropProviderJson(event) }}
+      >
+        <textarea
+          class="json-editor"
+          bind:value={providerJsonText}
+          readonly={providerJsonMode === 'export'}
+          spellcheck="false"
+          autocomplete="off"
+          placeholder={providerJsonMode === 'import' ? '粘贴 JSON 或拖入文件' : ''}
+        ></textarea>
+      </div>
+      <footer class="json-modal-foot">
+        {#if providerJsonMode === 'import'}
+          <button class="quiet modal-action icon-text-button" on:click={chooseProviderJsonFile}><Upload size={15} />选择文件</button>
+        {:else}
+          <span></span>
+        {/if}
+        <span></span>
+        <button class="quiet modal-action" on:click={() => providerJsonModalOpen = false}>{providerJsonMode === 'import' ? '取消' : '关闭'}</button>
+        {#if providerJsonMode === 'import'}
+          <button class="primary modal-action" disabled={!providerJsonText.trim()} on:click={applyProviderJsonImport}>新建提供商</button>
+        {:else}
+          <button class="primary modal-action icon-text-button" disabled={!providerJsonText.trim()} on:click={downloadProviderJson}><Download size={15} />下载 JSON</button>
+        {/if}
+      </footer>
+    </dialog>
+  {/if}
+{/if}
