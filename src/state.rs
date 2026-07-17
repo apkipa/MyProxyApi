@@ -1,11 +1,12 @@
 use crate::config::{AppConfig, ProviderConfig};
+use crate::debug_capture::{DebugCapture, DebugCaptureBuilder};
 use crate::model_catalog::ModelCatalogStore;
 use reqwest::redirect::Policy;
 use reqwest::Client;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock};
@@ -53,6 +54,8 @@ pub struct RuntimeStore {
     inner: RwLock<RuntimeData>,
     logs: StdMutex<VecDeque<LogEntry>>,
     log_limit: AtomicUsize,
+    debug_capture_enabled: AtomicBool,
+    debug_capture_limit: AtomicUsize,
 }
 
 #[derive(Debug)]
@@ -62,6 +65,7 @@ struct RuntimeData {
     providers: HashMap<String, ProviderRuntime>,
     sessions: HashMap<String, SessionEntry>,
     history: VecDeque<RequestRecord>,
+    debug_captures: VecDeque<DebugCapture>,
     next_request_id: u64,
 }
 
@@ -72,8 +76,14 @@ pub struct GatewayStats {
     pub successes: u64,
     pub failures: u64,
     pub in_flight: u64,
+    pub usage_reported_requests: u64,
+    pub usage_missing_requests: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
     pub total_tokens: u64,
     pub recent_requests: Vec<RecentRequestBucketSnapshot>,
 }
@@ -153,8 +163,14 @@ struct ProviderRuntime {
     failures: u64,
     short_retries: u64,
     long_failures: u64,
+    usage_reported_requests: u64,
+    usage_missing_requests: u64,
     input_tokens: u64,
     output_tokens: u64,
+    reasoning_tokens: u64,
+    cached_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
     total_tokens: u64,
     latency_total_ms: u64,
     last_latency_ms: Option<u64>,
@@ -187,8 +203,14 @@ pub struct ProviderSnapshot {
     pub failures: u64,
     pub short_retries: u64,
     pub long_failures: u64,
+    pub usage_reported_requests: u64,
+    pub usage_missing_requests: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
     pub total_tokens: u64,
     pub average_latency_ms: Option<u64>,
     pub last_latency_ms: Option<u64>,
@@ -209,8 +231,14 @@ impl Default for ProviderSnapshot {
             failures: 0,
             short_retries: 0,
             long_failures: 0,
+            usage_reported_requests: 0,
+            usage_missing_requests: 0,
             input_tokens: 0,
             output_tokens: 0,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
             total_tokens: 0,
             average_latency_ms: None,
             last_latency_ms: None,
@@ -238,10 +266,18 @@ pub struct RequestRecord {
     pub provider_id: Option<String>,
     pub status: u16,
     pub success: bool,
+    pub debug_capture_available: bool,
+    pub usage_reported: bool,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
     pub total_tokens: u64,
     pub attempts: Vec<AttemptRecord>,
+    #[serde(skip)]
+    pub debug_capture: Option<DebugCaptureBuilder>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -264,7 +300,7 @@ pub struct LogEntry {
 }
 
 impl RuntimeStore {
-    pub fn new(log_limit: usize) -> Self {
+    pub fn new(log_limit: usize, debug_capture_enabled: bool, debug_capture_limit: usize) -> Self {
         Self {
             inner: RwLock::new(RuntimeData {
                 gateway: GatewayStats {
@@ -273,8 +309,14 @@ impl RuntimeStore {
                     successes: 0,
                     failures: 0,
                     in_flight: 0,
+                    usage_reported_requests: 0,
+                    usage_missing_requests: 0,
                     input_tokens: 0,
                     output_tokens: 0,
+                    reasoning_tokens: 0,
+                    cached_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
                     total_tokens: 0,
                     recent_requests: Vec::new(),
                 },
@@ -282,10 +324,13 @@ impl RuntimeStore {
                 providers: HashMap::new(),
                 sessions: HashMap::new(),
                 history: VecDeque::new(),
+                debug_captures: VecDeque::new(),
                 next_request_id: 1,
             }),
             logs: StdMutex::new(VecDeque::new()),
             log_limit: AtomicUsize::new(log_limit),
+            debug_capture_enabled: AtomicBool::new(debug_capture_enabled),
+            debug_capture_limit: AtomicUsize::new(debug_capture_limit),
         }
     }
 
@@ -311,13 +356,28 @@ impl RuntimeStore {
         id
     }
 
-    pub async fn finish_request(&self, record: RequestRecord, history_limit: usize) {
+    pub async fn finish_request(&self, mut record: RequestRecord, history_limit: usize) {
+        let debug_capture = if self.debug_capture_enabled.load(Ordering::Relaxed)
+            && self.debug_capture_limit.load(Ordering::Relaxed) > 0
+        {
+            record.debug_capture.take().map(DebugCaptureBuilder::finish)
+        } else {
+            None
+        };
+        record.debug_capture_available = debug_capture.is_some();
         let mut inner = self.inner.write().await;
         inner.gateway.in_flight = inner.gateway.in_flight.saturating_sub(1);
         if record.success {
             inner.gateway.successes += 1;
         } else {
             inner.gateway.failures += 1;
+        }
+        if record.usage_reported {
+            inner.gateway.usage_reported_requests =
+                inner.gateway.usage_reported_requests.saturating_add(1);
+        } else if record.success {
+            inner.gateway.usage_missing_requests =
+                inner.gateway.usage_missing_requests.saturating_add(1);
         }
         inner.gateway.input_tokens = inner
             .gateway
@@ -327,10 +387,47 @@ impl RuntimeStore {
             .gateway
             .output_tokens
             .saturating_add(record.output_tokens);
+        inner.gateway.reasoning_tokens = inner
+            .gateway
+            .reasoning_tokens
+            .saturating_add(record.reasoning_tokens);
+        inner.gateway.cached_tokens = inner
+            .gateway
+            .cached_tokens
+            .saturating_add(record.cached_tokens);
+        inner.gateway.cache_read_tokens = inner
+            .gateway
+            .cache_read_tokens
+            .saturating_add(record.cache_read_tokens);
+        inner.gateway.cache_creation_tokens = inner
+            .gateway
+            .cache_creation_tokens
+            .saturating_add(record.cache_creation_tokens);
         inner.gateway.total_tokens = inner
             .gateway
             .total_tokens
             .saturating_add(record.total_tokens);
+        if let Some(provider_id) = record.provider_id.as_deref() {
+            let runtime = inner.providers.entry(provider_id.to_owned()).or_default();
+            if record.usage_reported {
+                runtime.usage_reported_requests = runtime.usage_reported_requests.saturating_add(1);
+            } else if record.success {
+                runtime.usage_missing_requests = runtime.usage_missing_requests.saturating_add(1);
+            }
+            runtime.input_tokens = runtime.input_tokens.saturating_add(record.input_tokens);
+            runtime.output_tokens = runtime.output_tokens.saturating_add(record.output_tokens);
+            runtime.reasoning_tokens = runtime
+                .reasoning_tokens
+                .saturating_add(record.reasoning_tokens);
+            runtime.cached_tokens = runtime.cached_tokens.saturating_add(record.cached_tokens);
+            runtime.cache_read_tokens = runtime
+                .cache_read_tokens
+                .saturating_add(record.cache_read_tokens);
+            runtime.cache_creation_tokens = runtime
+                .cache_creation_tokens
+                .saturating_add(record.cache_creation_tokens);
+            runtime.total_tokens = runtime.total_tokens.saturating_add(record.total_tokens);
+        }
         let finished_at = if record.finished_at == 0 {
             now_unix()
         } else {
@@ -345,10 +442,32 @@ impl RuntimeStore {
                 .or_default()
                 .record(finished_at, attempt.outcome == "success");
         }
+        if let Some(debug_capture) = debug_capture {
+            let limit = self.debug_capture_limit.load(Ordering::Relaxed);
+            inner
+                .debug_captures
+                .retain(|capture| capture.request_id != debug_capture.request_id);
+            inner.debug_captures.push_front(debug_capture);
+            while inner.debug_captures.len() > limit {
+                if let Some(removed) = inner.debug_captures.pop_back() {
+                    if let Some(record) = inner
+                        .history
+                        .iter_mut()
+                        .find(|record| record.id == removed.request_id)
+                    {
+                        record.debug_capture_available = false;
+                    }
+                }
+            }
+        }
         if history_limit > 0 {
             inner.history.push_front(record);
             while inner.history.len() > history_limit {
-                inner.history.pop_back();
+                if let Some(removed) = inner.history.pop_back() {
+                    inner
+                        .debug_captures
+                        .retain(|capture| capture.request_id != removed.id);
+                }
             }
         }
     }
@@ -429,14 +548,6 @@ impl RuntimeStore {
         };
         runtime.long_failure = None;
         true
-    }
-
-    pub async fn record_usage(&self, id: &str, input: u64, output: u64, total: u64) {
-        let mut inner = self.inner.write().await;
-        let runtime = inner.providers.entry(id.to_owned()).or_default();
-        runtime.input_tokens = runtime.input_tokens.saturating_add(input);
-        runtime.output_tokens = runtime.output_tokens.saturating_add(output);
-        runtime.total_tokens = runtime.total_tokens.saturating_add(total);
     }
 
     pub async fn sticky_provider(&self, keys: &[String], ttl_seconds: u64) -> Option<String> {
@@ -524,8 +635,14 @@ impl RuntimeStore {
                         failures: runtime.failures,
                         short_retries: runtime.short_retries,
                         long_failures: runtime.long_failures,
+                        usage_reported_requests: runtime.usage_reported_requests,
+                        usage_missing_requests: runtime.usage_missing_requests,
                         input_tokens: runtime.input_tokens,
                         output_tokens: runtime.output_tokens,
+                        reasoning_tokens: runtime.reasoning_tokens,
+                        cached_tokens: runtime.cached_tokens,
+                        cache_read_tokens: runtime.cache_read_tokens,
+                        cache_creation_tokens: runtime.cache_creation_tokens,
                         total_tokens: runtime.total_tokens,
                         average_latency_ms: (completed > 0)
                             .then(|| runtime.latency_total_ms / completed),
@@ -548,6 +665,40 @@ impl RuntimeStore {
 
     pub async fn history(&self) -> Vec<RequestRecord> {
         self.inner.read().await.history.iter().cloned().collect()
+    }
+
+    pub async fn configure_debug_capture(&self, enabled: bool, limit: usize) {
+        self.debug_capture_enabled.store(enabled, Ordering::Relaxed);
+        self.debug_capture_limit.store(limit, Ordering::Relaxed);
+        let mut inner = self.inner.write().await;
+        if !enabled || limit == 0 {
+            inner.debug_captures.clear();
+            for record in &mut inner.history {
+                record.debug_capture_available = false;
+            }
+            return;
+        }
+        while inner.debug_captures.len() > limit {
+            if let Some(removed) = inner.debug_captures.pop_back() {
+                if let Some(record) = inner
+                    .history
+                    .iter_mut()
+                    .find(|record| record.id == removed.request_id)
+                {
+                    record.debug_capture_available = false;
+                }
+            }
+        }
+    }
+
+    pub async fn debug_capture(&self, request_id: u64) -> Option<DebugCapture> {
+        self.inner
+            .read()
+            .await
+            .debug_captures
+            .iter()
+            .find(|capture| capture.request_id == request_id)
+            .cloned()
     }
 
     pub fn set_log_limit(&self, limit: usize) {

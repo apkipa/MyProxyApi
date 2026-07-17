@@ -18,6 +18,7 @@ pub struct AppConfig {
     pub session_affinity: SessionAffinityConfig,
     pub history_limit: usize,
     pub log_limit: usize,
+    pub debug: DebugConfig,
     pub rules: Vec<Rule>,
     pub providers: Vec<ProviderConfig>,
 }
@@ -32,8 +33,27 @@ impl Default for AppConfig {
             session_affinity: SessionAffinityConfig::default(),
             history_limit: 1000,
             log_limit: 2000,
+            debug: DebugConfig::default(),
             rules: Vec::new(),
             providers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DebugConfig {
+    pub capture_messages: bool,
+    pub message_limit: usize,
+    pub max_bytes_per_request: usize,
+}
+
+impl Default for DebugConfig {
+    fn default() -> Self {
+        Self {
+            capture_messages: false,
+            message_limit: 20,
+            max_bytes_per_request: 32 * 1024 * 1024,
         }
     }
 }
@@ -178,6 +198,17 @@ impl AppConfig {
         }
         if self.log_limit > 100_000 {
             return Err("log_limit 不能超过 100000".to_owned());
+        }
+        if self.debug.capture_messages && self.debug.message_limit == 0 {
+            return Err("启用调试消息捕获时 message_limit 必须大于 0".to_owned());
+        }
+        if self.debug.message_limit > 10_000 {
+            return Err("debug.message_limit 不能超过 10000".to_owned());
+        }
+        if self.debug.max_bytes_per_request == 0
+            || self.debug.max_bytes_per_request > 256 * 1024 * 1024
+        {
+            return Err("debug.max_bytes_per_request 必须在 1 到 268435456 之间".to_owned());
         }
 
         let mut rule_names = HashSet::new();

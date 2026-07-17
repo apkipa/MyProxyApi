@@ -1,12 +1,14 @@
 <script>
   import { onMount } from 'svelte'
-  import { Activity, ArrowDown, ArrowRight, ArrowUp, Copy, Download, FileDown, LoaderCircle, Pencil, Plus, RefreshCw, RotateCcw, Upload, X } from '@lucide/svelte'
+  import { Activity, ArrowDown, ArrowRight, ArrowUp, Bug, Check, ChevronDown, Copy, Download, FileDown, LoaderCircle, Pencil, Plus, RefreshCw, RotateCcw, Upload, X } from '@lucide/svelte'
   import { Toaster, toast } from 'svelte-sonner'
   import ConditionEditor from './ConditionEditor.svelte'
   import EditableCombobox from './EditableCombobox.svelte'
   import ModelDiscoveryPanel from './ModelDiscoveryPanel.svelte'
   import RecentStatusBar from './RecentStatusBar.svelte'
   import SecretInput from './SecretInput.svelte'
+
+  const RUNTIME_REFRESH_INTERVAL_MS = 15_000
 
   const emptyProvider = () => ({
     id: '',
@@ -41,7 +43,8 @@
     websocket: { managed: true },
     session_affinity: { ttl_seconds: 86400 },
     history_limit: 1000,
-    log_limit: 2000
+    log_limit: 2000,
+    debug: { capture_messages: false, message_limit: 20, max_bytes_per_request: 33554432 }
   }
   let settingsMode = 'structured'
   let rawConfig = ''
@@ -69,6 +72,13 @@
   let providerJsonDragging = false
   let logSearch = ''
   let pollTimer
+  let lastRuntimeRefreshAt = 0
+  let refreshRuntimePromise = null
+  let expandedRequestId = null
+  let loadingDebugRequestId = null
+  let debugCaptureModalOpen = false
+  let debugCapture = null
+  let debugMessageIndex = 0
 
   $: displayedProviders = config.providers
     .map((provider, index) => ({ provider, index }))
@@ -84,11 +94,16 @@
     const needle = logSearch.trim().toLowerCase()
     return !needle || `${entry.level} ${entry.target} ${entry.message} ${entry.fields}`.toLowerCase().includes(needle)
   })
+  $: selectedDebugMessage = debugCapture?.messages?.[debugMessageIndex] || null
 
   onMount(() => {
     managementKey = sessionStorage.getItem('myproxy_management_key') || ''
+    document.addEventListener('visibilitychange', handleVisibilityChange)
     if (managementKey) login()
-    return () => clearInterval(pollTimer)
+    return () => {
+      clearTimeout(pollTimer)
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+    }
   })
 
   async function api(path, options = {}) {
@@ -116,8 +131,6 @@
       sessionStorage.setItem('myproxy_management_key', managementKey)
       authenticated = true
       await loadAll()
-      clearInterval(pollTimer)
-      pollTimer = setInterval(refreshRuntime, 3000)
     } catch (error) {
       authenticated = false
       toast.error(error.message)
@@ -128,7 +141,9 @@
 
   function logout() {
     sessionStorage.removeItem('myproxy_management_key')
-    clearInterval(pollTimer)
+    clearTimeout(pollTimer)
+    pollTimer = undefined
+    lastRuntimeRefreshAt = 0
     authenticated = false
     managementKey = ''
   }
@@ -154,28 +169,57 @@
       websocket: {
         managed: nextSettings.websocket?.managed ?? true
       },
+      debug: {
+        capture_messages: nextSettings.debug?.capture_messages ?? false,
+        message_limit: nextSettings.debug?.message_limit ?? 20,
+        max_bytes_per_request: nextSettings.debug?.max_bytes_per_request ?? 33554432
+      },
       management_key: '',
       api_keys: nextSettings.api_keys.map((entry) => ({ value: entry.value || '' }))
     }
     stats = nextStats
     history = nextHistory
     logs = nextLogs
+    lastRuntimeRefreshAt = Date.now()
+    scheduleRuntimeRefresh()
   }
 
-  async function refreshRuntime() {
-    if (!authenticated) return
-    try {
-      const [nextStats, nextHistory, nextLogs] = await Promise.all([
-        api('/api/stats'),
-        api('/api/history'),
-        api('/api/logs')
-      ])
-      stats = nextStats
-      history = nextHistory
-      logs = nextLogs
-    } catch (error) {
-      if (error.message.includes('管理密钥')) logout()
-    }
+  function scheduleRuntimeRefresh(delay = RUNTIME_REFRESH_INTERVAL_MS) {
+    clearTimeout(pollTimer)
+    if (!authenticated || document.visibilityState === 'hidden') return
+    pollTimer = setTimeout(refreshRuntime, Math.max(0, delay))
+  }
+
+  function handleVisibilityChange() {
+    clearTimeout(pollTimer)
+    if (!authenticated || document.visibilityState === 'hidden') return
+    const elapsed = Date.now() - lastRuntimeRefreshAt
+    if (!lastRuntimeRefreshAt || elapsed >= RUNTIME_REFRESH_INTERVAL_MS) refreshRuntime()
+    else scheduleRuntimeRefresh(RUNTIME_REFRESH_INTERVAL_MS - elapsed)
+  }
+
+  function refreshRuntime() {
+    if (!authenticated) return Promise.resolve()
+    if (refreshRuntimePromise) return refreshRuntimePromise
+    refreshRuntimePromise = (async () => {
+      try {
+        const [nextStats, nextHistory, nextLogs] = await Promise.all([
+          api('/api/stats'),
+          api('/api/history'),
+          api('/api/logs')
+        ])
+        stats = nextStats
+        history = nextHistory
+        logs = nextLogs
+      } catch (error) {
+        if (error.message.includes('管理密钥')) logout()
+      } finally {
+        lastRuntimeRefreshAt = Date.now()
+        refreshRuntimePromise = null
+        scheduleRuntimeRefresh()
+      }
+    })()
+    return refreshRuntimePromise
   }
 
   function openAdd() {
@@ -567,6 +611,7 @@
           management_key: nextManagementKey || undefined,
           api_keys: settings.api_keys.map((entry) => ({ value: entry.value })),
           websocket: settings.websocket,
+          debug: settings.debug,
           session_affinity: settings.session_affinity,
           history_limit: settings.history_limit,
           log_limit: settings.log_limit
@@ -583,6 +628,11 @@
       settings = {
         ...next,
         management_key: '',
+        debug: {
+          capture_messages: next.debug?.capture_messages ?? false,
+          message_limit: next.debug?.message_limit ?? 20,
+          max_bytes_per_request: next.debug?.max_bytes_per_request ?? 33554432
+        },
         api_keys: next.api_keys.map((entry) => ({ value: entry.value || '' }))
       }
       toast.success('设置已写入配置文件')
@@ -667,6 +717,71 @@
   function healthLabel(health) {
     return ({ healthy: '正常', disabled: '已禁用', long_failed: '长失败' })[health] || health || '正常'
   }
+
+  function formatTokens(value) {
+    return (value || 0).toLocaleString()
+  }
+
+  function tokenUsageTitle(usage = {}) {
+    const lines = [
+      `输入 ${formatTokens(usage.input_tokens)}`,
+      `输出 ${formatTokens(usage.output_tokens)}`,
+      `思考 ${formatTokens(usage.reasoning_tokens)}`,
+      `缓存 ${formatTokens(usage.cached_tokens)}`,
+      `读缓存 ${formatTokens(usage.cache_read_tokens)}`,
+      `写缓存 ${formatTokens(usage.cache_creation_tokens)}`,
+      `总计 ${formatTokens(usage.total_tokens)}`
+    ]
+    if (usage.usage_missing_requests) lines.push(`未上报 usage ${formatTokens(usage.usage_missing_requests)} 次`)
+    return lines.join('\n')
+  }
+
+  function formatRequestTokens(request, field) {
+    return request.usage_reported ? formatTokens(request[field]) : '—'
+  }
+
+  function attemptOutcomeLabel(outcome) {
+    return ({ success: '成功', short_retry: '短失败重试', long_failure: '长失败', pass_through: '透传' })[outcome] || outcome || '失败'
+  }
+
+  function toggleRequestDetails(requestId) {
+    expandedRequestId = expandedRequestId === requestId ? null : requestId
+  }
+
+  async function openDebugMessages(request) {
+    loadingDebugRequestId = request.id
+    try {
+      debugCapture = await api(`/api/debug/messages/${request.id}`)
+      debugMessageIndex = 0
+      debugCaptureModalOpen = true
+    } catch (error) {
+      toast.error(error.message)
+      await refreshRuntime()
+    } finally {
+      loadingDebugRequestId = null
+    }
+  }
+
+  function debugDirectionLabel(direction) {
+    return ({ client_to_proxy: '客户端请求', proxy_to_upstream: '上游请求', upstream_to_proxy: '上游响应', proxy_to_client: '客户端响应' })[direction] || direction
+  }
+
+  function formatDebugBody(message) {
+    if (!message) return ''
+    if (message.encoding !== 'utf8') return message.body || ''
+    try { return JSON.stringify(JSON.parse(message.body), null, 2) } catch { return message.body || '' }
+  }
+
+  function downloadDebugCapture() {
+    if (!debugCapture) return
+    const blob = new Blob([`${JSON.stringify(debugCapture, null, 2)}\n`], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `request-${debugCapture.request_id}-messages.json`
+    link.click()
+    URL.revokeObjectURL(url)
+  }
 </script>
 
 <Toaster position="top-right" richColors closeButton />
@@ -700,7 +815,10 @@
       <div><span>成功</span><strong>{stats.gateway?.successes || 0}</strong></div>
       <div><span>失败</span><strong>{stats.gateway?.failures || 0}</strong></div>
       <div><span>进行中</span><strong>{stats.gateway?.in_flight || 0}</strong></div>
-      <div><span>Token</span><strong>{(stats.gateway?.total_tokens || 0).toLocaleString()}</strong></div>
+      <div class="token-metric" title={tokenUsageTitle(stats.gateway)}>
+        <span>Token</span><strong>{formatTokens(stats.gateway?.total_tokens)}</strong>
+        <small>入 {formatTokens(stats.gateway?.input_tokens)} · 出 {formatTokens(stats.gateway?.output_tokens)} · 缓 {formatTokens(stats.gateway?.cached_tokens)} · 思 {formatTokens(stats.gateway?.reasoning_tokens)}{#if stats.gateway?.usage_missing_requests} · 缺 {formatTokens(stats.gateway.usage_missing_requests)}{/if}</small>
+      </div>
     </section>
     <section class="gateway-recent">
       <div><strong>最近 200 分钟</strong><span>全局请求成功率</span></div>
@@ -730,9 +848,12 @@
               <div class="muted truncate">{provider.base_url}</div>
             </div>
             <div class="priority"><span>优先级</span><strong>{provider.priority}</strong></div>
-            <div class="provider-stat"><span>请求 / Token</span><strong>{runtime.attempts || 0} / {(runtime.total_tokens || 0).toLocaleString()}</strong></div>
+            <div class="provider-stat" title={tokenUsageTitle(runtime)}><span>调用 / Token</span><strong>{runtime.attempts || 0} / {formatTokens(runtime.total_tokens)}</strong></div>
             <div class="provider-recent">
-              <div class="result-counts"><span class="success-count">成功 {runtime.successes || 0}</span><span class="failure-count">失败 {runtime.failures || 0}</span></div>
+              <div class="result-counts">
+                <span class="success-count" aria-label={`成功 ${runtime.successes || 0}`} title={`成功 ${runtime.successes || 0}`}><Check size={11} strokeWidth={2.5} />{runtime.successes || 0}</span>
+                <span class="failure-count" aria-label={`失败 ${runtime.failures || 0}`} title={`失败 ${runtime.failures || 0}`}><X size={11} strokeWidth={2.5} />{runtime.failures || 0}</span>
+              </div>
               <RecentStatusBar buckets={runtime.recent_requests || []} />
             </div>
             <span class:danger={runtime.health === 'long_failed'} class:off={runtime.health === 'disabled'} class="status">{healthLabel(runtime.health)}</span>
@@ -789,12 +910,48 @@
     {:else if activeTab === 'requests'}
       <section class="section-head"><div><h2>最近请求</h2><p>仅保存在内存中，重启后清空。</p></div></section>
       <div class="table-wrap">
-        <table><thead><tr><th>时间</th><th>模型</th><th>提供商</th><th>状态</th><th>尝试</th><th>Token</th></tr></thead>
-          <tbody>{#each history as request (request.id)}<tr>
-            <td>{formatTime(request.finished_at)}</td><td><code>{request.model || '—'}</code></td><td>{providerNameById[request.provider_id] || '—'}</td>
-            <td><span class:danger={!request.success} class="status">{request.status}</span></td>
-            <td>{request.attempts?.length || 0}</td><td>{request.total_tokens || 0}</td>
-          </tr>{:else}<tr><td colspan="6" class="empty">暂无请求</td></tr>{/each}</tbody>
+        <table class="request-table"><thead><tr><th>时间</th><th>模型</th><th>提供商</th><th>状态</th><th>上游调用</th><th>输入</th><th>输出</th><th>思考</th><th>缓存</th><th>读缓存</th><th>写缓存</th><th>总计</th><th>消息</th></tr></thead>
+          <tbody>{#each history as request (request.id)}
+            <tr>
+              <td>{formatTime(request.finished_at)}</td><td><code>{request.model || '—'}</code></td><td>{providerNameById[request.provider_id] || '—'}</td>
+              <td><span class:danger={!request.success} class="status">{request.status}</span></td>
+              <td>
+                <button class="attempt-toggle" disabled={!request.attempts?.length} aria-label="查看上游调用明细" aria-expanded={expandedRequestId === request.id} on:click={() => toggleRequestDetails(request.id)}>
+                  <span>{request.attempts?.length || 0}</span>
+                  <span class:expanded={expandedRequestId === request.id} class="attempt-chevron"><ChevronDown size={14} /></span>
+                </button>
+              </td>
+              <td>{formatRequestTokens(request, 'input_tokens')}</td>
+              <td>{formatRequestTokens(request, 'output_tokens')}</td>
+              <td>{formatRequestTokens(request, 'reasoning_tokens')}</td>
+              <td>{formatRequestTokens(request, 'cached_tokens')}</td>
+              <td>{formatRequestTokens(request, 'cache_read_tokens')}</td>
+              <td>{formatRequestTokens(request, 'cache_creation_tokens')}</td>
+              <td><strong>{formatRequestTokens(request, 'total_tokens')}</strong></td>
+              <td class="debug-message-cell">
+                {#if request.debug_capture_available}
+                  <button class="provider-icon-button" title="查看完整消息" aria-label="查看完整消息" disabled={loadingDebugRequestId === request.id} on:click={() => openDebugMessages(request)}>
+                    {#if loadingDebugRequestId === request.id}<LoaderCircle class="spin-icon" size={15} />{:else}<Bug size={15} />{/if}
+                  </button>
+                {:else}—{/if}
+              </td>
+            </tr>
+            {#if expandedRequestId === request.id}
+              <tr class="attempt-detail-row"><td colspan="13">
+                <div class="attempt-list">
+                  {#each request.attempts || [] as attempt, index}
+                    <div class="attempt-item">
+                      <span class="attempt-index">#{index + 1}</span>
+                      <strong>{providerNameById[attempt.provider_id] || '已删除提供商'}</strong>
+                      <span class:success={attempt.outcome === 'success'} class:failure={attempt.outcome !== 'success'} class="attempt-outcome">{attemptOutcomeLabel(attempt.outcome)}</span>
+                      <code>{attempt.status ? `HTTP ${attempt.status}` : attempt.error_kind || '—'}</code>
+                      <span class="muted">{attempt.latency_ms} ms</span>
+                    </div>
+                  {/each}
+                </div>
+              </td></tr>
+            {/if}
+          {:else}<tr><td colspan="13" class="empty">暂无请求</td></tr>{/each}</tbody>
         </table>
       </div>
     {:else if activeTab === 'logs'}
@@ -857,6 +1014,18 @@
             <label>会话粘性 TTL（秒）<input type="number" min="1" bind:value={settings.session_affinity.ttl_seconds} /></label>
             <label>最近请求保留数量<input type="number" min="0" bind:value={settings.history_limit} /></label>
             <label>内存日志保留数量<input type="number" min="0" bind:value={settings.log_limit} /></label>
+          </section>
+
+          <section class="settings-card">
+            <h3>调试消息</h3>
+            <div class="provider-option-row">
+              <span>记录完整消息体</span>
+              <button type="button" class:checked={settings.debug.capture_messages} class="switch" aria-label="记录完整消息体" aria-pressed={settings.debug.capture_messages} on:click={() => { settings.debug.capture_messages = !settings.debug.capture_messages; settings = { ...settings } }}><span></span></button>
+            </div>
+            {#if settings.debug.capture_messages}
+              <label>保留请求数量<input type="number" min="1" max="10000" bind:value={settings.debug.message_limit} /></label>
+              <label>单请求最大字节数<input type="number" min="1" max="268435456" bind:value={settings.debug.max_bytes_per_request} /></label>
+            {/if}
           </section>
 
           <section class="settings-card">
@@ -981,6 +1150,47 @@
         {:else}
           <button class="primary modal-action icon-text-button" disabled={!providerJsonText.trim()} on:click={downloadProviderJson}><Download size={15} />下载 JSON</button>
         {/if}
+      </footer>
+    </dialog>
+  {/if}
+
+  {#if debugCaptureModalOpen && debugCapture}
+    <button class="modal-backdrop" aria-label="关闭调试消息弹窗" on:click={() => debugCaptureModalOpen = false}></button>
+    <dialog open class="debug-modal" aria-labelledby="debug-message-title">
+      <header class="json-modal-head">
+        <h2 id="debug-message-title">请求 #{debugCapture.request_id} 完整消息</h2>
+        <button class="icon" aria-label="关闭调试消息弹窗" on:click={() => debugCaptureModalOpen = false}><X size={20} /></button>
+      </header>
+      <div class="debug-modal-body">
+        <nav class="debug-message-nav" aria-label="消息列表">
+          {#each debugCapture.messages || [] as message, index}
+            <button class:active={debugMessageIndex === index} title={`${debugDirectionLabel(message.direction)} · ${message.provider || debugCapture.transport}`} on:click={() => debugMessageIndex = index}>
+              <span>#{message.sequence}</span>
+              <strong>{debugDirectionLabel(message.direction)}</strong>
+              <small>{message.provider || message.kind}{message.status ? ` · HTTP ${message.status}` : ''}</small>
+            </button>
+          {/each}
+        </nav>
+        <section class="debug-message-view">
+          {#if selectedDebugMessage}
+            <header>
+              <strong>{debugDirectionLabel(selectedDebugMessage.direction)}</strong>
+              <span>{selectedDebugMessage.kind}</span>
+              {#if selectedDebugMessage.status}<span>HTTP {selectedDebugMessage.status}</span>{/if}
+              <span>{selectedDebugMessage.encoding}</span>
+              <span>{selectedDebugMessage.captured_bytes.toLocaleString()} / {selectedDebugMessage.original_bytes.toLocaleString()} bytes</span>
+              {#if selectedDebugMessage.truncated}<span class="danger">已截断</span>{/if}
+            </header>
+            <pre>{formatDebugBody(selectedDebugMessage)}</pre>
+          {:else}
+            <div class="empty">没有捕获到消息体</div>
+          {/if}
+        </section>
+      </div>
+      <footer class="debug-modal-foot">
+        <span>{debugCapture.captured_bytes.toLocaleString()} / {debugCapture.max_bytes.toLocaleString()} bytes{debugCapture.truncated ? ' · 已截断' : ''}</span>
+        <button class="quiet modal-action" on:click={() => debugCaptureModalOpen = false}>关闭</button>
+        <button class="primary modal-action icon-text-button" on:click={downloadDebugCapture}><Download size={15} />下载 JSON</button>
       </footer>
     </dialog>
   {/if}

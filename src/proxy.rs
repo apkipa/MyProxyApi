@@ -1,21 +1,31 @@
 use crate::config::{AppConfig, ProviderConfig};
+use crate::debug_capture::DebugCaptureBuilder;
 use crate::model::resolve_upstream_model;
 use crate::routing::extract_session_keys;
 use crate::rules::{FailureFacts, RuleAction, DEFAULT_LONG_FAILURE_SECONDS};
 use crate::state::{now_unix, AppState, AttemptRecord, RequestRecord};
+use crate::usage::TokenUsage;
+use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZlibDecoder, ZstdDecoder};
 use axum::body::Body;
 use axum::extract::{OriginalUri, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST};
+use axum::http::header::{
+    ACCEPT_ENCODING, ACCEPT_RANGES, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE, ETAG, HOST,
+};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use std::io::{Error as IoError, ErrorKind};
+use std::io::{Cursor, Error as IoError, ErrorKind};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::io::StreamReader;
+
+pub(crate) const MAX_DECODED_ERROR_BYTES: usize = 16 * 1024 * 1024;
 
 pub async fn responses(
     State(state): State<AppState>,
@@ -30,11 +40,26 @@ pub async fn responses(
 
     let request_id = state.runtime.begin_request().await;
     let started_at = now_unix();
+    let mut debug_capture = config
+        .debug
+        .capture_messages
+        .then(|| DebugCaptureBuilder::new(request_id, "http", config.debug.max_bytes_per_request));
+    if let Some(capture) = debug_capture.as_mut() {
+        let content_type = header_content_type(&headers);
+        capture.push_bytes(
+            "client_to_proxy",
+            "request",
+            None,
+            None,
+            content_type.as_deref(),
+            &body,
+        );
+    }
     let parsed = match serde_json::from_slice::<Value>(&body) {
         Ok(value) => value,
         Err(_) => {
             let response = gateway_error(StatusCode::BAD_REQUEST, "请求体必须是 JSON", None, 0);
-            let record = empty_record(request_id, started_at, "", false);
+            let record = empty_record(request_id, started_at, "", false, debug_capture);
             return finish_buffered(&state, record, response, config.history_limit).await;
         }
     };
@@ -48,7 +73,7 @@ pub async fn responses(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let session_keys = extract_session_keys(&headers, &parsed);
-    let record = empty_record(request_id, started_at, &model, stream);
+    let record = empty_record(request_id, started_at, &model, stream, debug_capture);
 
     proxy_inner(
         &state,
@@ -217,6 +242,16 @@ async fn proxy_inner(
                         }
                         Ok(Ok(_)) => unreachable!(),
                     };
+                    if let Some(capture) = record.debug_capture.as_mut() {
+                        capture.push_bytes(
+                            "upstream_to_proxy",
+                            "transport_error",
+                            Some(provider.display_name()),
+                            None,
+                            Some("text/plain"),
+                            message.as_bytes(),
+                        );
+                    }
                     state
                         .runtime
                         .provider_failed(&provider.id, None, message.clone(), latency_ms)
@@ -330,6 +365,45 @@ async fn proxy_inner(
             let status = upstream.status();
             let latency_ms = elapsed_ms(started);
             if status.is_success() {
+                let content_codings = match content_codings(upstream.headers()) {
+                    Ok(codings) => codings,
+                    Err(message) => {
+                        state
+                            .runtime
+                            .provider_failed(
+                                &provider.id,
+                                Some(status.as_u16()),
+                                message.clone(),
+                                latency_ms,
+                            )
+                            .await;
+                        record.attempts.push(attempt_record(
+                            &provider.id,
+                            provider_attempt,
+                            "long_failure",
+                            Some(status.as_u16()),
+                            Some("content_encoding"),
+                            latency_ms,
+                        ));
+                        state
+                            .runtime
+                            .mark_long_failure(
+                                &provider.id,
+                                DEFAULT_LONG_FAILURE_SECONDS,
+                                message.clone(),
+                            )
+                            .await;
+                        last_failure = Some(BufferedResponse::gateway(
+                            StatusCode::BAD_GATEWAY,
+                            format!("无法处理上游响应压缩: {message}"),
+                            provider.id.clone(),
+                            total_attempts,
+                        ));
+                        break;
+                    }
+                };
+                let preserve_content_encoding =
+                    client_accepts_content_codings(&headers, &content_codings);
                 state
                     .runtime
                     .provider_succeeded(&provider.id, status.as_u16(), latency_ms)
@@ -361,10 +435,13 @@ async fn proxy_inner(
                 return stream_response(
                     upstream,
                     state.clone(),
-                    provider.id,
+                    provider.id.clone(),
+                    provider.display_name().to_owned(),
                     total_attempts,
                     config.session_affinity.ttl_seconds,
                     config.history_limit,
+                    content_codings,
+                    preserve_content_encoding,
                     record,
                 );
             }
@@ -412,12 +489,35 @@ async fn proxy_inner(
                     .await;
                 }
             };
-            let error_info = extract_error_info(&response_body);
-            let body_text = String::from_utf8_lossy(&response_body);
-            let message = error_info
-                .message
-                .clone()
-                .unwrap_or_else(|| format!("上游返回 HTTP {}", status.as_u16()));
+            let content_codings = content_codings(&response_headers);
+            let decoded_body = match content_codings.as_ref() {
+                Ok(codings) => decode_body(response_body.clone(), codings, MAX_DECODED_ERROR_BYTES)
+                    .await
+                    .map_err(|message| format!("响应压缩解码失败: {message}")),
+                Err(message) => Err(message.clone()),
+            };
+            let inspected_body = decoded_body.as_ref().unwrap_or(&response_body);
+            let error_info = extract_error_info(inspected_body);
+            if let Some(capture) = record.debug_capture.as_mut() {
+                let content_type = header_content_type(&response_headers);
+                capture.push_bytes(
+                    "upstream_to_proxy",
+                    "response",
+                    Some(provider.display_name()),
+                    Some(status.as_u16()),
+                    content_type.as_deref(),
+                    inspected_body,
+                );
+            }
+            let body_text = String::from_utf8_lossy(inspected_body);
+            let message =
+                error_info
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| match decoded_body.as_ref() {
+                        Ok(_) => format!("上游返回 HTTP {}", status.as_u16()),
+                        Err(error) => format!("上游返回 HTTP {}，且{error}", status.as_u16()),
+                    });
             state
                 .runtime
                 .provider_failed(
@@ -443,10 +543,20 @@ async fn proxy_inner(
                 headers: Some(&response_headers),
             };
             let action = first_action(&config, &facts);
+            let (client_headers, client_body) = match (&content_codings, &decoded_body) {
+                (Ok(codings), Ok(decoded))
+                    if !client_accepts_content_codings(&headers, codings) =>
+                {
+                    let mut headers = response_headers.clone();
+                    strip_content_encoding_headers(&mut headers);
+                    (headers, decoded.clone())
+                }
+                _ => (response_headers.clone(), response_body),
+            };
             let buffered = BufferedResponse {
                 status,
-                headers: response_headers,
-                body: response_body,
+                headers: client_headers,
+                body: client_body,
                 provider_id: provider.id.clone(),
                 attempts: total_attempts,
             };
@@ -558,65 +668,151 @@ fn stream_response(
     upstream: reqwest::Response,
     state: AppState,
     provider_id: String,
+    provider_name: String,
     attempts: usize,
     session_ttl_seconds: u64,
     history_limit: usize,
+    content_codings: Vec<ContentCoding>,
+    preserve_content_encoding: bool,
     mut record: RequestRecord,
 ) -> Response {
     let status = upstream.status();
-    let headers = filtered_response_headers(upstream.headers());
+    let mut headers = filtered_response_headers(upstream.headers());
+    if !preserve_content_encoding {
+        strip_content_encoding_headers(&mut headers);
+    }
     let is_sse = upstream
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.contains("text/event-stream"));
+    let response_content_type = header_content_type(upstream.headers());
     let mut stream = upstream.bytes_stream();
     let (sender, receiver) = mpsc::channel::<Result<Bytes, IoError>>(8);
 
     let task_provider_id = provider_id.clone();
     tokio::spawn(async move {
-        let mut capture = UsageCapture::new(is_sse);
+        let debug_response_index = record.debug_capture.as_mut().and_then(|debug| {
+            debug.start_message(
+                "upstream_to_proxy",
+                "response",
+                Some(&provider_name),
+                Some(status.as_u16()),
+                response_content_type.as_deref(),
+            )
+        });
         let mut completed = true;
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(chunk) => {
-                    capture.push(&chunk);
-                    if sender.send(Ok(chunk)).await.is_err() {
+        let captured = if content_codings.is_empty() {
+            let mut capture = UsageCapture::new(is_sse);
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(chunk) => {
+                        capture.push(&chunk);
+                        if let (Some(debug), Some(index)) =
+                            (record.debug_capture.as_mut(), debug_response_index)
+                        {
+                            debug.append_bytes(index, &chunk);
+                        }
+                        if sender.send(Ok(chunk)).await.is_err() {
+                            completed = false;
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        completed = false;
+                        let _ = sender
+                            .send(Err(IoError::new(ErrorKind::Other, error.to_string())))
+                            .await;
+                        break;
+                    }
+                }
+            }
+            capture.finish()
+        } else {
+            let (encoded_sender, encoded_receiver) = mpsc::channel::<Result<Bytes, IoError>>(8);
+            let decoded_output = (!preserve_content_encoding).then(|| sender.clone());
+            let decode_task = tokio::spawn(decode_response_stream(
+                encoded_receiver,
+                content_codings,
+                decoded_output,
+                is_sse,
+                record.debug_capture.take(),
+                debug_response_index,
+            ));
+
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(chunk) => {
+                        if encoded_sender.send(Ok(chunk.clone())).await.is_err() {
+                            completed = false;
+                            break;
+                        }
+                        if preserve_content_encoding && sender.send(Ok(chunk)).await.is_err() {
+                            completed = false;
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        let _ = encoded_sender
+                            .send(Err(IoError::new(ErrorKind::Other, message.clone())))
+                            .await;
+                        if preserve_content_encoding {
+                            let _ = sender
+                                .send(Err(IoError::new(ErrorKind::Other, message)))
+                                .await;
+                        }
                         completed = false;
                         break;
                     }
                 }
+            }
+            drop(encoded_sender);
+            let source_completed = completed;
+
+            match decode_task.await {
+                Ok(outcome) => {
+                    completed &= outcome.completed;
+                    record.debug_capture = outcome.debug_capture;
+                    if let Some(message) = outcome.error.as_deref() {
+                        tracing::warn!(provider = %task_provider_id, %message, "failed to decode upstream response body");
+                    }
+                    if preserve_content_encoding && source_completed {
+                        if let Some(message) = outcome.error {
+                            let _ = sender
+                                .send(Err(IoError::new(ErrorKind::InvalidData, message)))
+                                .await;
+                        }
+                    }
+                    outcome.captured
+                }
                 Err(error) => {
                     completed = false;
+                    tracing::error!(%error, "response decoder task failed");
                     let _ = sender
                         .send(Err(IoError::new(ErrorKind::Other, error.to_string())))
                         .await;
-                    break;
+                    CapturedResponse::default()
                 }
             }
-        }
+        };
 
-        let captured = capture.finish();
         if let Some(response_id) = captured.response_id.as_deref() {
             state
                 .runtime
                 .bind_response(response_id, &task_provider_id, session_ttl_seconds)
                 .await;
         }
-        state
-            .runtime
-            .record_usage(
-                &task_provider_id,
-                captured.usage.input_tokens,
-                captured.usage.output_tokens,
-                captured.usage.total_tokens,
-            )
-            .await;
         record.finished_at = now_unix();
         record.status = status.as_u16();
         record.success = completed && status.is_success();
+        record.usage_reported = captured.usage.reported;
         record.input_tokens = captured.usage.input_tokens;
         record.output_tokens = captured.usage.output_tokens;
+        record.reasoning_tokens = captured.usage.reasoning_tokens;
+        record.cached_tokens = captured.usage.cached_tokens;
+        record.cache_read_tokens = captured.usage.cache_read_tokens;
+        record.cache_creation_tokens = captured.usage.cache_creation_tokens;
         record.total_tokens = captured.usage.total_tokens;
         state.runtime.finish_request(record, history_limit).await;
     });
@@ -633,6 +829,70 @@ fn stream_response(
         .expect("valid upstream response")
 }
 
+struct DecodedStreamOutcome {
+    captured: CapturedResponse,
+    debug_capture: Option<DebugCaptureBuilder>,
+    completed: bool,
+    error: Option<String>,
+}
+
+async fn decode_response_stream(
+    receiver: mpsc::Receiver<Result<Bytes, IoError>>,
+    content_codings: Vec<ContentCoding>,
+    mut output: Option<mpsc::Sender<Result<Bytes, IoError>>>,
+    is_sse: bool,
+    mut debug_capture: Option<DebugCaptureBuilder>,
+    debug_response_index: Option<usize>,
+) -> DecodedStreamOutcome {
+    let stream = ReceiverStream::new(receiver);
+    let reader = StreamReader::new(stream);
+    let mut reader = decoded_reader(reader, &content_codings);
+    let mut capture = UsageCapture::new(is_sse);
+    let mut buffer = BytesMut::with_capacity(16 * 1024);
+    let mut completed = true;
+    let mut failure = None;
+
+    loop {
+        if buffer.capacity() == 0 {
+            buffer.reserve(16 * 1024);
+        }
+        match reader.read_buf(&mut buffer).await {
+            Ok(0) => break,
+            Ok(_) => {
+                let chunk = buffer.split().freeze();
+                capture.push(&chunk);
+                if let (Some(debug), Some(index)) = (debug_capture.as_mut(), debug_response_index) {
+                    debug.append_bytes(index, &chunk);
+                }
+                if let Some(sender) = output.as_mut() {
+                    if sender.send(Ok(chunk)).await.is_err() {
+                        completed = false;
+                        break;
+                    }
+                }
+            }
+            Err(error) => {
+                let message = compact_error(&error.to_string());
+                if let Some(sender) = output.as_mut() {
+                    let _ = sender
+                        .send(Err(IoError::new(ErrorKind::InvalidData, message.clone())))
+                        .await;
+                }
+                completed = false;
+                failure = Some(message);
+                break;
+            }
+        }
+    }
+
+    DecodedStreamOutcome {
+        captured: capture.finish(),
+        debug_capture,
+        completed,
+        error: failure,
+    }
+}
+
 async fn finish_buffered(
     state: &AppState,
     mut record: RequestRecord,
@@ -646,7 +906,13 @@ async fn finish_buffered(
     response
 }
 
-fn empty_record(id: u64, started_at: u64, model: &str, stream: bool) -> RequestRecord {
+fn empty_record(
+    id: u64,
+    started_at: u64,
+    model: &str,
+    stream: bool,
+    debug_capture: Option<DebugCaptureBuilder>,
+) -> RequestRecord {
     RequestRecord {
         id,
         started_at,
@@ -656,10 +922,17 @@ fn empty_record(id: u64, started_at: u64, model: &str, stream: bool) -> RequestR
         provider_id: None,
         status: 0,
         success: false,
+        debug_capture_available: false,
+        usage_reported: false,
         input_tokens: 0,
         output_tokens: 0,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
         total_tokens: 0,
         attempts: Vec::new(),
+        debug_capture,
     }
 }
 
@@ -801,6 +1074,153 @@ fn copy_headers(target: &mut HeaderMap, source: &HeaderMap) {
     }
 }
 
+fn header_content_type(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ContentCoding {
+    Gzip,
+    Deflate,
+    Brotli,
+    Zstd,
+}
+
+impl ContentCoding {
+    fn matches(self, name: &str) -> bool {
+        match self {
+            Self::Gzip => name.eq_ignore_ascii_case("gzip") || name.eq_ignore_ascii_case("x-gzip"),
+            Self::Deflate => name.eq_ignore_ascii_case("deflate"),
+            Self::Brotli => name.eq_ignore_ascii_case("br"),
+            Self::Zstd => name.eq_ignore_ascii_case("zstd"),
+        }
+    }
+}
+
+pub(crate) fn content_codings(headers: &HeaderMap) -> Result<Vec<ContentCoding>, String> {
+    let mut codings = Vec::new();
+    for value in headers.get_all(CONTENT_ENCODING).iter() {
+        let value = value
+            .to_str()
+            .map_err(|_| "上游 Content-Encoding 不是有效 ASCII".to_owned())?;
+        for name in value
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            let coding = if name.eq_ignore_ascii_case("identity") {
+                continue;
+            } else if name.eq_ignore_ascii_case("gzip") || name.eq_ignore_ascii_case("x-gzip") {
+                ContentCoding::Gzip
+            } else if name.eq_ignore_ascii_case("deflate") {
+                ContentCoding::Deflate
+            } else if name.eq_ignore_ascii_case("br") {
+                ContentCoding::Brotli
+            } else if name.eq_ignore_ascii_case("zstd") {
+                ContentCoding::Zstd
+            } else {
+                return Err(format!("不支持的上游 Content-Encoding: {name}"));
+            };
+            codings.push(coding);
+        }
+    }
+    Ok(codings)
+}
+
+fn client_accepts_content_codings(headers: &HeaderMap, codings: &[ContentCoding]) -> bool {
+    if codings.is_empty() || !headers.contains_key(ACCEPT_ENCODING) {
+        return true;
+    }
+    codings
+        .iter()
+        .all(|coding| accepted_encoding_quality(headers, *coding) > 0.0)
+}
+
+fn accepted_encoding_quality(headers: &HeaderMap, coding: ContentCoding) -> f32 {
+    let mut exact: Option<f32> = None;
+    let mut wildcard: Option<f32> = None;
+    for value in headers.get_all(ACCEPT_ENCODING).iter() {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for item in value.split(',') {
+            let mut parts = item.trim().split(';');
+            let name = parts.next().unwrap_or_default().trim();
+            if name.is_empty() {
+                continue;
+            }
+            let mut quality = 1.0_f32;
+            for parameter in parts {
+                let Some((key, value)) = parameter.trim().split_once('=') else {
+                    continue;
+                };
+                if key.trim().eq_ignore_ascii_case("q") {
+                    quality = value.trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1.0);
+                }
+            }
+            if coding.matches(name) {
+                exact = Some(exact.map_or(quality, |current| current.max(quality)));
+            } else if name == "*" {
+                wildcard = Some(wildcard.map_or(quality, |current| current.max(quality)));
+            }
+        }
+    }
+    exact.or(wildcard).unwrap_or(0.0)
+}
+
+fn strip_content_encoding_headers(headers: &mut HeaderMap) {
+    headers.remove(CONTENT_ENCODING);
+    headers.remove(CONTENT_LENGTH);
+    headers.remove(CONTENT_RANGE);
+    headers.remove(ACCEPT_RANGES);
+    headers.remove(ETAG);
+    headers.remove("content-md5");
+    headers.remove("digest");
+}
+
+pub(crate) type BoxAsyncRead = Box<dyn AsyncRead + Send + Unpin>;
+
+pub(crate) fn decoded_reader<R>(reader: R, codings: &[ContentCoding]) -> BoxAsyncRead
+where
+    R: AsyncRead + Send + Unpin + 'static,
+{
+    let mut reader: BoxAsyncRead = Box::new(reader);
+    for coding in codings.iter().rev() {
+        let buffered = BufReader::with_capacity(32 * 1024, reader);
+        reader = match coding {
+            ContentCoding::Gzip => Box::new(GzipDecoder::new(buffered)),
+            ContentCoding::Deflate => Box::new(ZlibDecoder::new(buffered)),
+            ContentCoding::Brotli => Box::new(BrotliDecoder::new(buffered)),
+            ContentCoding::Zstd => Box::new(ZstdDecoder::new(buffered)),
+        };
+    }
+    reader
+}
+
+pub(crate) async fn decode_body(
+    body: Bytes,
+    codings: &[ContentCoding],
+    max_decoded_bytes: usize,
+) -> Result<Bytes, String> {
+    if codings.is_empty() {
+        return Ok(body);
+    }
+    let reader = decoded_reader(Cursor::new(body), codings);
+    let mut reader = reader.take(max_decoded_bytes.saturating_add(1) as u64);
+    let mut decoded = Vec::with_capacity(16 * 1024);
+    reader
+        .read_to_end(&mut decoded)
+        .await
+        .map_err(|error| compact_error(&error.to_string()))?;
+    if decoded.len() > max_decoded_bytes {
+        return Err(format!("解压后正文超过 {} 字节限制", max_decoded_bytes));
+    }
+    Ok(Bytes::from(decoded))
+}
+
 fn add_proxy_headers(headers: &mut HeaderMap, provider_id: &str, attempts: usize) {
     if let Ok(value) = HeaderValue::from_str(provider_id) {
         headers.insert(HeaderName::from_static("x-myproxy-provider"), value);
@@ -840,16 +1260,9 @@ fn value_as_string(value: &Value) -> Option<String> {
         .or_else(|| value.as_u64().map(|value| value.to_string()))
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct Usage {
-    input_tokens: u64,
-    output_tokens: u64,
-    total_tokens: u64,
-}
-
 #[derive(Default)]
 struct CapturedResponse {
-    usage: Usage,
+    usage: TokenUsage,
     response_id: Option<String>,
 }
 
@@ -879,29 +1292,37 @@ impl UsageCapture {
             let remaining = JSON_LIMIT - self.bytes.len();
             self.bytes
                 .extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            let prefix = self
+                .bytes
+                .iter()
+                .position(|byte| !byte.is_ascii_whitespace())
+                .map(|index| &self.bytes[index..])
+                .unwrap_or_default();
+            if prefix.starts_with(b"data:") || prefix.starts_with(b"event:") {
+                self.is_sse = true;
+                if self.bytes.len() > SSE_TAIL_LIMIT {
+                    let overflow = self.bytes.len() - SSE_TAIL_LIMIT;
+                    self.bytes.drain(..overflow);
+                }
+            }
         }
     }
 
     fn finish(self) -> CapturedResponse {
-        if self.is_sse {
-            let mut captured = CapturedResponse::default();
-            for value in String::from_utf8_lossy(&self.bytes)
-                .lines()
-                .filter_map(|line| line.strip_prefix("data:"))
-                .map(str::trim)
-                .filter(|data| !data.is_empty() && *data != "[DONE]")
-                .filter_map(|data| serde_json::from_str::<Value>(data).ok())
-            {
-                merge_capture(&mut captured, &value);
-            }
-            captured
-        } else {
-            let mut captured = CapturedResponse::default();
-            if let Ok(value) = serde_json::from_slice::<Value>(&self.bytes) {
-                merge_capture(&mut captured, &value);
-            }
-            captured
+        let mut captured = CapturedResponse::default();
+        if let Ok(value) = serde_json::from_slice::<Value>(&self.bytes) {
+            merge_capture(&mut captured, &value);
         }
+        for value in String::from_utf8_lossy(&self.bytes)
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("data:"))
+            .map(str::trim)
+            .filter(|data| !data.is_empty() && *data != "[DONE]")
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        {
+            merge_capture(&mut captured, &value);
+        }
+        captured
     }
 }
 
@@ -910,26 +1331,7 @@ fn merge_capture(captured: &mut CapturedResponse, value: &Value) {
     if let Some(id) = response.get("id").and_then(Value::as_str) {
         captured.response_id = Some(id.to_owned());
     }
-    let Some(usage) = response.get("usage").or_else(|| value.get("usage")) else {
-        return;
-    };
-    let input_tokens = usage
-        .get("input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output_tokens = usage
-        .get("output_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let total_tokens = usage
-        .get("total_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
-    captured.usage = Usage {
-        input_tokens,
-        output_tokens,
-        total_tokens,
-    };
+    captured.usage.observe_event(value);
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

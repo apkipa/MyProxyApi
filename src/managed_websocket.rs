@@ -1,17 +1,24 @@
 use crate::config::{AppConfig, ProviderConfig};
+use crate::debug_capture::DebugCaptureBuilder;
 use crate::model::resolve_upstream_model;
+use crate::proxy::{content_codings, decode_body, decoded_reader, MAX_DECODED_ERROR_BYTES};
 use crate::routing::extract_session_keys;
 use crate::rules::{FailureFacts, RuleAction};
 use crate::state::{now_unix, AppState, AttemptRecord, RequestRecord};
+use crate::usage::TokenUsage;
 use axum::extract::ws::{Message as DownstreamMessage, WebSocket};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Version};
+use bytes::BytesMut;
 use futures_util::{SinkExt, StreamExt};
 use reqwest_websocket::{
     Error as WebSocketError, HandshakeError, Message as UpstreamMessage, RequestBuilderExt,
 };
 use serde_json::{json, Value};
+use std::io::{Error as IoError, ErrorKind};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
+use tokio_util::io::StreamReader;
 
 pub async fn handle(
     mut downstream: WebSocket,
@@ -77,6 +84,7 @@ pub async fn handle(
             query.as_deref(),
             &protocols,
             &mut session,
+            raw,
             normalized,
         )
         .await
@@ -223,6 +231,7 @@ async fn process_turn(
     query: Option<&str>,
     protocols: &[String],
     session: &mut ManagedSession,
+    raw_request: Value,
     request: Value,
 ) -> bool {
     let model = request
@@ -239,6 +248,24 @@ async fn process_turn(
         .await;
     let candidates = candidates(state, &config, &model, sticky.as_deref()).await;
     let request_id = state.runtime.begin_request().await;
+    let mut debug_capture = config.debug.capture_messages.then(|| {
+        DebugCaptureBuilder::new(
+            request_id,
+            "websocket_managed",
+            config.debug.max_bytes_per_request,
+        )
+    });
+    if let Some(capture) = debug_capture.as_mut() {
+        let body = serde_json::to_vec(&raw_request).expect("managed request JSON is serializable");
+        capture.push_bytes(
+            "client_to_proxy",
+            "websocket_text",
+            None,
+            None,
+            Some("application/json"),
+            &body,
+        );
+    }
     let mut record = RequestRecord {
         id: request_id,
         started_at: now_unix(),
@@ -248,10 +275,17 @@ async fn process_turn(
         provider_id: None,
         status: 0,
         success: false,
+        debug_capture_available: false,
+        usage_reported: false,
         input_tokens: 0,
         output_tokens: 0,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
         total_tokens: 0,
         attempts: Vec::new(),
+        debug_capture,
     };
 
     if candidates.is_empty() {
@@ -279,6 +313,7 @@ async fn process_turn(
                     query,
                     protocols,
                     upstream_request,
+                    record.debug_capture.as_mut(),
                 )
                 .await
             } else {
@@ -289,6 +324,7 @@ async fn process_turn(
                     incoming_headers,
                     query,
                     upstream_request,
+                    record.debug_capture.as_mut(),
                 )
                 .await
             };
@@ -316,15 +352,6 @@ async fn process_turn(
                             )
                             .await;
                     }
-                    state
-                        .runtime
-                        .record_usage(
-                            &provider.id,
-                            success.capture.input_tokens,
-                            success.capture.output_tokens,
-                            success.capture.total_tokens,
-                        )
-                        .await;
                     record.provider_id = Some(provider.id.clone());
                     record.attempts.push(attempt_record(
                         &provider.id,
@@ -337,9 +364,14 @@ async fn process_turn(
                     record.finished_at = now_unix();
                     record.status = success.status;
                     record.success = true;
-                    record.input_tokens = success.capture.input_tokens;
-                    record.output_tokens = success.capture.output_tokens;
-                    record.total_tokens = success.capture.total_tokens;
+                    record.usage_reported = success.capture.usage.reported;
+                    record.input_tokens = success.capture.usage.input_tokens;
+                    record.output_tokens = success.capture.usage.output_tokens;
+                    record.reasoning_tokens = success.capture.usage.reasoning_tokens;
+                    record.cached_tokens = success.capture.usage.cached_tokens;
+                    record.cache_read_tokens = success.capture.usage.cache_read_tokens;
+                    record.cache_creation_tokens = success.capture.usage.cache_creation_tokens;
+                    record.total_tokens = success.capture.usage.total_tokens;
                     state
                         .runtime
                         .finish_request(record, config.history_limit)
@@ -349,6 +381,18 @@ async fn process_turn(
                 }
                 Err(failure) => {
                     last_error = failure.message.clone();
+                    if failure.body.is_empty() {
+                        if let Some(capture) = record.debug_capture.as_mut() {
+                            capture.push_bytes(
+                                "upstream_to_proxy",
+                                "transport_error",
+                                Some(provider.display_name()),
+                                failure.status,
+                                Some("text/plain"),
+                                failure.message.as_bytes(),
+                            );
+                        }
+                    }
                     state
                         .runtime
                         .provider_failed(
@@ -549,6 +593,7 @@ async fn execute_websocket_turn(
     query: Option<&str>,
     protocols: &[String],
     mut request: Value,
+    mut debug_capture: Option<&mut DebugCaptureBuilder>,
 ) -> Result<TurnSuccess, TurnFailure> {
     let started = Instant::now();
     let mut upstream = connect_upstream(state, provider, query, incoming_headers, protocols)
@@ -595,6 +640,16 @@ async fn execute_websocket_turn(
         };
         match message {
             UpstreamMessage::Text(text) => {
+                if let Some(capture) = debug_capture.as_mut() {
+                    capture.push_bytes(
+                        "upstream_to_proxy",
+                        "websocket_text",
+                        Some(provider.display_name()),
+                        Some(101),
+                        None,
+                        text.as_bytes(),
+                    );
+                }
                 let value = serde_json::from_str::<Value>(&text).ok();
                 if value.as_ref().is_some_and(is_error_event) {
                     return Err(TurnFailure::event(
@@ -623,6 +678,16 @@ async fn execute_websocket_turn(
                 }
             }
             UpstreamMessage::Binary(bytes) => {
+                if let Some(capture) = debug_capture.as_mut() {
+                    capture.push_bytes(
+                        "upstream_to_proxy",
+                        "websocket_binary",
+                        Some(provider.display_name()),
+                        Some(101),
+                        None,
+                        &bytes,
+                    );
+                }
                 let value = serde_json::from_slice::<Value>(&bytes).ok();
                 if value.as_ref().is_some_and(is_error_event) {
                     return Err(TurnFailure::event(
@@ -680,6 +745,7 @@ async fn execute_http_turn(
     incoming_headers: &HeaderMap,
     query: Option<&str>,
     request: Value,
+    mut debug_capture: Option<&mut DebugCaptureBuilder>,
 ) -> Result<TurnSuccess, TurnFailure> {
     let started = Instant::now();
     let client = state
@@ -736,9 +802,51 @@ async fn execute_http_turn(
         }
     };
     let status = response.status();
+    let response_content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let response_headers = response.headers().clone();
+    let response_codings = match content_codings(&response_headers) {
+        Ok(codings) => codings,
+        Err(message) => {
+            return Err(TurnFailure {
+                kind: "body",
+                status: Some(status.as_u16()),
+                message,
+                body: String::new(),
+                headers: Some(response_headers),
+                emitted: false,
+                downstream_closed: false,
+                latency_ms: elapsed_ms(started),
+            })
+        }
+    };
     if !status.is_success() {
-        let headers = response.headers().clone();
         let body = response.bytes().await.unwrap_or_default();
+        let body = decode_body(body, &response_codings, MAX_DECODED_ERROR_BYTES)
+            .await
+            .map_err(|message| TurnFailure {
+                kind: "body",
+                status: Some(status.as_u16()),
+                message: format!("上游错误响应压缩解码失败: {message}"),
+                body: String::new(),
+                headers: Some(response_headers.clone()),
+                emitted: false,
+                downstream_closed: false,
+                latency_ms: elapsed_ms(started),
+            })?;
+        if let Some(capture) = debug_capture.as_mut() {
+            capture.push_bytes(
+                "upstream_to_proxy",
+                "response",
+                Some(provider.display_name()),
+                Some(status.as_u16()),
+                response_content_type.as_deref(),
+                &body,
+            );
+        }
         let body_text = String::from_utf8_lossy(&body).to_string();
         let info = extract_error_info(&body_text);
         return Err(TurnFailure {
@@ -748,7 +856,7 @@ async fn execute_http_turn(
                 .message
                 .unwrap_or_else(|| format!("上游返回 HTTP {}", status.as_u16())),
             body: body_text,
-            headers: Some(headers),
+            headers: Some(response_headers),
             emitted: false,
             downstream_closed: false,
             latency_ms: elapsed_ms(started),
@@ -763,6 +871,25 @@ async fn execute_http_turn(
         let body = response.bytes().await.map_err(|error| {
             TurnFailure::network("network", error.to_string(), elapsed_ms(started))
         })?;
+        let body = decode_body(body, &response_codings, MAX_DECODED_ERROR_BYTES)
+            .await
+            .map_err(|message| {
+                TurnFailure::network(
+                    "body",
+                    format!("上游响应压缩解码失败: {message}"),
+                    elapsed_ms(started),
+                )
+            })?;
+        if let Some(capture) = debug_capture.as_mut() {
+            capture.push_bytes(
+                "upstream_to_proxy",
+                "response",
+                Some(provider.display_name()),
+                Some(status.as_u16()),
+                response_content_type.as_deref(),
+                &body,
+            );
+        }
         let response_value = serde_json::from_slice::<Value>(&body).map_err(|error| {
             TurnFailure::network(
                 "body",
@@ -792,13 +919,37 @@ async fn execute_http_turn(
     }
 
     let mut decoder = SseDecoder::default();
-    let mut stream = response.bytes_stream();
+    let stream = response
+        .bytes_stream()
+        .map(|item| item.map_err(|error| IoError::new(ErrorKind::Other, error.to_string())));
+    let reader = StreamReader::new(stream);
+    let mut reader = decoded_reader(reader, &response_codings);
+    let mut read_buffer = BytesMut::with_capacity(16 * 1024);
+    let debug_response_index = debug_capture.as_mut().and_then(|capture| {
+        capture.start_message(
+            "upstream_to_proxy",
+            "response",
+            Some(provider.display_name()),
+            Some(status.as_u16()),
+            response_content_type.as_deref(),
+        )
+    });
     let mut capture = TurnCapture::default();
     let mut emitted = false;
-    while let Some(item) = stream.next().await {
-        let chunk = item.map_err(|error| {
-            TurnFailure::stream("network", error.to_string(), emitted, elapsed_ms(started))
+    loop {
+        if read_buffer.capacity() == 0 {
+            read_buffer.reserve(16 * 1024);
+        }
+        let read = reader.read_buf(&mut read_buffer).await.map_err(|error| {
+            TurnFailure::stream("body", error.to_string(), emitted, elapsed_ms(started))
         })?;
+        if read == 0 {
+            break;
+        }
+        let chunk = read_buffer.split().freeze();
+        if let (Some(capture), Some(index)) = (debug_capture.as_mut(), debug_response_index) {
+            capture.append_bytes(index, &chunk);
+        }
         for data in decoder.push(&chunk) {
             if data == "[DONE]" {
                 continue;
@@ -971,9 +1122,7 @@ fn websocket_failure(error: WebSocketError) -> ConnectFailure {
 
 #[derive(Default)]
 struct TurnCapture {
-    input_tokens: u64,
-    output_tokens: u64,
-    total_tokens: u64,
+    usage: TokenUsage,
     response_id: Option<String>,
     output: Vec<Value>,
     terminal: bool,
@@ -989,20 +1138,7 @@ impl TurnCapture {
         if let Some(id) = response.get("id").and_then(Value::as_str) {
             self.response_id = Some(id.to_owned());
         }
-        if let Some(usage) = response.get("usage").or_else(|| value.get("usage")) {
-            self.input_tokens = usage
-                .get("input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(self.input_tokens);
-            self.output_tokens = usage
-                .get("output_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(self.output_tokens);
-            self.total_tokens = usage
-                .get("total_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| self.input_tokens.saturating_add(self.output_tokens));
-        }
+        self.usage.observe_event(value);
         if let Some(output) = response.get("output").and_then(Value::as_array) {
             self.output = output.clone();
         } else if event_type == "response.output_item.done" {

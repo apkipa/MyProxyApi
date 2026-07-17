@@ -1,5 +1,6 @@
 mod admin;
 mod config;
+mod debug_capture;
 mod managed_websocket;
 mod memory_log;
 mod model;
@@ -8,10 +9,12 @@ mod proxy;
 mod routing;
 mod rules;
 mod state;
+mod usage;
 mod watcher;
 mod websocket;
 
 use axum::extract::DefaultBodyLimit;
+use axum::http::{Extensions, HeaderMap, StatusCode, Version};
 use axum::routing::{get, post};
 use axum::Router;
 use config::load_or_create;
@@ -22,6 +25,9 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
+use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
+use tower_http::compression::{CompressionLayer, CompressionLevel};
+use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::services::ServeDir;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
@@ -35,7 +41,11 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let max_request_body_bytes = config.server.max_request_body_bytes;
     let management_enabled = !config.management.key.is_empty();
 
-    let runtime = Arc::new(RuntimeStore::new(config.log_limit));
+    let runtime = Arc::new(RuntimeStore::new(
+        config.log_limit,
+        config.debug.capture_messages,
+        config.debug.message_limit,
+    ));
     tracing_subscriber::registry()
         .with(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("myproxyapi=info")),
@@ -60,17 +70,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     watcher::spawn(state.clone())?;
     model_catalog::spawn_full_refresh(state.clone());
 
-    let mut app = Router::new()
-        .route("/health", get(admin::health))
-        .route("/v1/models", get(model_catalog::list_models))
-        .route(
-            "/v1/responses",
-            get(websocket::responses).post(proxy::responses),
-        )
-        .route(
-            "/responses",
-            get(websocket::responses).post(proxy::responses),
-        );
+    let mut api = Router::new().route("/health", get(admin::health));
 
     if management_enabled {
         if !PathBuf::from(&web_dir).exists() {
@@ -79,31 +79,52 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 "web directory does not exist; build the Svelte app first"
             );
         }
-        app = app
-            .route("/api/admin/login", post(admin::login))
-            .route("/api/config", get(admin::get_config).put(admin::put_config))
+        api = api
+            .route("/admin/login", post(admin::login))
+            .route("/config", get(admin::get_config).put(admin::put_config))
             .route(
-                "/api/settings",
+                "/settings",
                 get(admin::get_settings).put(admin::put_settings),
             )
             .route(
-                "/api/config-file",
+                "/config-file",
                 get(admin::get_raw_config).put(admin::put_raw_config),
             )
-            .route("/api/stats", get(admin::get_stats))
-            .route("/api/history", get(admin::get_history))
-            .route("/api/logs", get(admin::get_logs))
-            .route("/api/provider-models", post(admin::fetch_models_from_input))
-            .route("/api/provider-test", post(admin::test_provider))
-            .route("/api/models/refresh", post(admin::refresh_model_catalog))
-            .route("/api/providers/{id}/recover", post(admin::recover_provider))
-            .route("/api/providers/{id}/models", post(admin::fetch_models))
-            .route("/api/providers/{id}/copy", post(admin::copy_provider))
-            .route("/api/providers/{id}/export", get(admin::export_provider))
-            .fallback_service(ServeDir::new(&web_dir).append_index_html_on_directories(true));
+            .route("/stats", get(admin::get_stats))
+            .route("/history", get(admin::get_history))
+            .route("/debug/messages/{id}", get(admin::get_debug_messages))
+            .route("/logs", get(admin::get_logs))
+            .route("/provider-models", post(admin::fetch_models_from_input))
+            .route("/provider-test", post(admin::test_provider))
+            .route("/models/refresh", post(admin::refresh_model_catalog))
+            .route("/providers/{id}/recover", post(admin::recover_provider))
+            .route("/providers/{id}/models", post(admin::fetch_models))
+            .route("/providers/{id}/copy", post(admin::copy_provider))
+            .route("/providers/{id}/export", get(admin::export_provider));
     }
 
+    let mut app = Router::new()
+        .route("/v1/models", get(model_catalog::list_models))
+        .route(
+            "/v1/responses",
+            get(websocket::responses).post(proxy::responses),
+        )
+        .nest("/api", api);
+    if management_enabled {
+        app = app.fallback_service(ServeDir::new(&web_dir).append_index_html_on_directories(true));
+    }
+
+    let compression_predicate = SizeAbove::new(256)
+        .and(NotForContentType::GRPC)
+        .and(NotForContentType::IMAGES)
+        .and(compressible_status as fn(StatusCode, Version, &HeaderMap, &Extensions) -> bool);
     let app = app
+        .layer(
+            CompressionLayer::new()
+                .quality(CompressionLevel::Fastest)
+                .compress_when(compression_predicate),
+        )
+        .layer(RequestDecompressionLayer::new())
         .layer(DefaultBodyLimit::max(max_request_body_bytes))
         .with_state(state);
     tracing::info!(
@@ -116,6 +137,15 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+fn compressible_status(
+    status: StatusCode,
+    _version: Version,
+    _headers: &HeaderMap,
+    _extensions: &Extensions,
+) -> bool {
+    status != StatusCode::SWITCHING_PROTOCOLS
 }
 
 fn config_path() -> PathBuf {

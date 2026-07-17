@@ -23,6 +23,12 @@ session_affinity:
 history_limit: 1000
 log_limit: 2000
 
+# 完整消息仅保存在内存，并且只能通过管理 API 读取。
+debug:
+  capture_messages: false
+  message_limit: 20
+  max_bytes_per_request: 33554432
+
 # 规则从上到下检查，首条命中生效；全部未命中时原样透传上游错误。
 rules:
   - name: transient-http-or-timeout

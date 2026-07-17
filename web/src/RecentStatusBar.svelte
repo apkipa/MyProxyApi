@@ -1,4 +1,6 @@
 <script>
+  import { Check, X } from '@lucide/svelte'
+
   export let buckets = []
 
   const BLOCK_COUNT = 20
@@ -94,8 +96,8 @@
           <span class="recent-tooltip-time">{formatClock(bucket.start_time)} – {formatClock(bucket.end_time)}</span>
           {#if count > 0}
             <span class="recent-tooltip-stats">
-              <span class="tooltip-success">成功 {bucket.success}</span>
-              <span class="tooltip-failure">失败 {bucket.failed}</span>
+              <span class="tooltip-success"><Check size={11} strokeWidth={2.5} />{bucket.success}</span>
+              <span class="tooltip-failure"><X size={11} strokeWidth={2.5} />{bucket.failed}</span>
               <span>({formatPercent(rate)})</span>
             </span>
           {:else}
@@ -121,6 +123,8 @@
   .recent-block-wrap.edge-right .recent-tooltip { left: auto; right: 0; transform: none; }
   .recent-tooltip-time { display: block; margin-bottom: 2px; color: #888; }
   .recent-tooltip-stats { display: flex; align-items: center; gap: 8px; }
+  .recent-tooltip-stats > span { display: inline-flex; align-items: center; gap: 2px; }
+  .recent-tooltip-stats :global(svg) { display: block; flex: none; }
   .tooltip-success { color: #278050; }
   .tooltip-failure { color: #bc4242; }
   .recent-rate { min-width: 47px; padding: 2px 6px; border-radius: 5px; background: #f1f1ee; color: #777; font-size: 11px; font-weight: 650; text-align: center; font-variant-numeric: tabular-nums; }

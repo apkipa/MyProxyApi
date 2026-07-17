@@ -73,6 +73,7 @@ pub struct SettingsView {
     session_affinity: crate::config::SessionAffinityConfig,
     history_limit: usize,
     log_limit: usize,
+    debug: crate::config::DebugConfig,
 }
 
 #[derive(Serialize)]
@@ -92,6 +93,8 @@ pub struct SettingsInput {
     session_affinity: crate::config::SessionAffinityConfig,
     history_limit: usize,
     log_limit: usize,
+    #[serde(default)]
+    debug: crate::config::DebugConfig,
 }
 
 #[derive(Serialize)]
@@ -266,6 +269,7 @@ pub async fn put_config(
         session_affinity: current.session_affinity,
         history_limit: current.history_limit,
         log_limit: current.log_limit,
+        debug: current.debug,
         rules: input.rules,
         providers,
     };
@@ -350,6 +354,7 @@ pub async fn put_settings(
         session_affinity: input.session_affinity,
         history_limit: input.history_limit,
         log_limit: input.log_limit,
+        debug: input.debug,
         rules: current.rules,
         providers: current.providers,
     };
@@ -361,6 +366,10 @@ pub async fn put_settings(
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "保存设置失败".to_owned());
     }
     state.runtime.set_log_limit(next.log_limit);
+    state
+        .runtime
+        .configure_debug_capture(next.debug.capture_messages, next.debug.message_limit)
+        .await;
     *state.config.write().await = next.clone();
     Json(settings_view(&state, &next)).into_response()
 }
@@ -415,6 +424,10 @@ pub async fn put_raw_config(
         .reconcile(next.providers.iter().map(|provider| provider.id.as_str()))
         .await;
     state.runtime.set_log_limit(next.log_limit);
+    state
+        .runtime
+        .configure_debug_capture(next.debug.capture_messages, next.debug.message_limit)
+        .await;
     *state.clients.write().await = clients;
     *state.config.write().await = next.clone();
     model_catalog::spawn_incremental_refresh(state.clone(), current.clone(), next.clone());
@@ -474,6 +487,20 @@ pub async fn get_history(State(state): State<AppState>, headers: HeaderMap) -> R
         return response;
     }
     Json(state.runtime.history().await).into_response()
+}
+
+pub async fn get_debug_messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    match state.runtime.debug_capture(id).await {
+        Some(capture) => Json(capture).into_response(),
+        None => api_error(StatusCode::NOT_FOUND, "该请求没有可用的调试消息".to_owned()),
+    }
 }
 
 pub async fn get_logs(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -862,6 +889,7 @@ fn settings_view(state: &AppState, config: &AppConfig) -> SettingsView {
         session_affinity: config.session_affinity.clone(),
         history_limit: config.history_limit,
         log_limit: config.log_limit,
+        debug: config.debug.clone(),
     }
 }
 

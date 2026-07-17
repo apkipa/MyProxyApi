@@ -4,11 +4,12 @@
 
 ## 当前能力
 
-- `POST /v1/responses` 与 `POST /responses`，支持普通 JSON 和 SSE 流式响应。
-- `GET /v1/responses` 与 `GET /responses`，支持 Responses WebSocket 托管调度或透明双向转发。
+- `POST /v1/responses` 支持普通 JSON 和 SSE 流式响应。
+- `GET /v1/responses` 支持 Responses WebSocket 托管调度或透明双向转发。
 - `GET /v1/models` 返回当前至少有一个可用提供商支持的客户端模型目录。
 - 服务端同时启用 HTTP/1.1 和 HTTP/2，明文连接支持 h2c；Axum 同时开启 HTTP/2 CONNECT。
 - 上游 HTTPS 请求自动通过 ALPN 使用 HTTP/2，上游 WebSocket 使用标准 HTTP/1.1 Upgrade。
+- 支持 gzip、deflate、Brotli 和 Zstandard 请求解压及响应压缩协商；上游编码可直接供客户端使用时保持原流，否则只进行必要的解码或转码。
 - 有符号整数优先级，数值越大越优先。
 - 同优先级提供商支持 24 小时会话粘性。
 - 短失败按固定间隔重试当前提供商；达到次数上限后转为长失败并切换下一提供商。
@@ -17,6 +18,7 @@
 - 管理密钥为空时不注册 Web UI 和管理 API。
 - 多个客户端 API Key，权限完全一致。
 - Web UI 可查看提供商状态、token 统计、最近请求和内存日志。
+- 可选调试开关在内存中保留最近请求的完整 HTTP/SSE/WebSocket 消息，并从请求页按需查看或下载。
 - Web UI 支持复制提供商、导入或导出单个提供商 JSON，以及完整刷新模型目录。
 - 使用操作系统文件事件监听 YAML；外部编辑或 Web UI 原子写入后自动热重载，不进行定时轮询。
 
@@ -42,7 +44,7 @@ cargo run -- --config config.yml
 pnpm --dir web dev
 ```
 
-Vite 会把 `/api` 和 `/health` 转发至 `127.0.0.1:19258`。
+Vite 会把 `/api` 转发至 `127.0.0.1:19258`。
 
 ## 调用代理
 
@@ -56,10 +58,18 @@ curl http://127.0.0.1:19258/v1/responses \
 HTTP/2 明文直连可使用：
 
 ```bash
-curl --http2-prior-knowledge http://127.0.0.1:19258/health
+curl --http2-prior-knowledge http://127.0.0.1:19258/api/health
 ```
 
 如需公网 HTTPS HTTP/2，建议在前面放置只负责 TLS 的 Caddy、Nginx 或 HAProxy，后端连接仍可使用 h2c。
+
+## 内容编码
+
+客户端请求体使用 `Content-Encoding: gzip`、`deflate`、`br` 或 `zstd` 时，服务端会先流式解压，再应用请求体上限、JSON 解析、模型映射和路由；不支持的编码返回 `415`。
+
+响应根据客户端 `Accept-Encoding` 协商。上游已经使用客户端可接受的编码时，压缩字节直接转发，内部统计和调试捕获从同一数据流增量解码，不重新压缩也不再次请求上游。上游编码不被客户端接受时才解码，并按客户端能力选择新的编码；上游未压缩的 JSON、SSE 和静态资源会按需使用最快压缩档。
+
+WebSocket 消息压缩使用独立的 `permessage-deflate` 扩展，不使用 HTTP `Content-Encoding`。当前 Axum 和 reqwest-websocket 所用的 Tungstenite 栈未实现该扩展，因此代理不会协商 `Sec-WebSocket-Extensions`，也不会宣称 WS 消息压缩已启用。
 
 ## WebSocket
 
@@ -97,6 +107,12 @@ Authorization: Bearer change-this-client-key
 - 最后使用首段 `input` 的内存哈希作为兜底
 
 成功响应中的 response ID 也会与提供商绑定，供后续 `previous_response_id` 使用。粘性 TTL 在命中时刷新。
+
+## 调试消息捕获
+
+`debug.capture_messages` 默认关闭。开启后，程序按 `message_limit` 保留最近请求的客户端请求与上游响应，单请求最多保存 `max_bytes_per_request` 字节；超过上限时接口会明确返回截断标记。
+
+完整消息只保存在内存，不进入普通 history 响应，也不会写入磁盘。内容可能包含提示词和模型输出，只能通过管理密钥保护的 Web UI 或 `/api/debug/messages/{request_id}` 读取。关闭开关会立即清空已捕获内容。
 
 ## 规则
 

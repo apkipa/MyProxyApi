@@ -73,6 +73,10 @@ async fn reload(state: &AppState) {
         .reconcile(next.providers.iter().map(|provider| provider.id.as_str()))
         .await;
     state.runtime.set_log_limit(next.log_limit);
+    state
+        .runtime
+        .configure_debug_capture(next.debug.capture_messages, next.debug.message_limit)
+        .await;
     *state.clients.write().await = clients;
     *state.config.write().await = next.clone();
     crate::model_catalog::spawn_incremental_refresh(state.clone(), previous.clone(), next.clone());

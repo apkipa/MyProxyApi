@@ -1,9 +1,11 @@
 use crate::config::{AppConfig, ProviderConfig};
+use crate::debug_capture::DebugCaptureBuilder;
 use crate::model::resolve_upstream_model;
 use crate::proxy::authorized;
 use crate::routing::extract_session_keys;
 use crate::rules::{FailureFacts, RuleAction};
 use crate::state::{now_unix, AppState, AttemptRecord, RequestRecord};
+use crate::usage::TokenUsage;
 use axum::extract::ws::{CloseFrame, Message as DownstreamMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{OriginalUri, State};
 use axum::http::{HeaderMap, HeaderName, StatusCode, Version};
@@ -139,6 +141,23 @@ async fn handle_passthrough_socket(
     }
 
     let request_id = state.runtime.begin_request().await;
+    let mut debug_capture = config.debug.capture_messages.then(|| {
+        DebugCaptureBuilder::new(
+            request_id,
+            "websocket_passthrough",
+            config.debug.max_bytes_per_request,
+        )
+    });
+    if let Some(capture) = debug_capture.as_mut() {
+        capture.push_bytes(
+            "client_to_proxy",
+            websocket_message_kind(&first_message),
+            None,
+            None,
+            Some("application/json"),
+            first_bytes,
+        );
+    }
     let mut record = RequestRecord {
         id: request_id,
         started_at: now_unix(),
@@ -148,10 +167,17 @@ async fn handle_passthrough_socket(
         provider_id: None,
         status: 0,
         success: false,
+        debug_capture_available: false,
+        usage_reported: false,
         input_tokens: 0,
         output_tokens: 0,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
         total_tokens: 0,
         attempts: Vec::new(),
+        debug_capture,
     };
     let mut total_attempts = 0usize;
     let mut last_error = "WebSocket 上游连接失败".to_owned();
@@ -216,6 +242,7 @@ async fn handle_passthrough_socket(
                         &mut upstream,
                         &state,
                         &provider.id,
+                        provider.display_name(),
                         config.session_affinity.ttl_seconds,
                         config.history_limit,
                         record,
@@ -226,6 +253,16 @@ async fn handle_passthrough_socket(
                 Err(failure) => {
                     let latency_ms = elapsed_ms(started);
                     last_error = failure.message.clone();
+                    if let Some(capture) = record.debug_capture.as_mut() {
+                        capture.push_bytes(
+                            "upstream_to_proxy",
+                            "transport_error",
+                            Some(provider.display_name()),
+                            failure.status,
+                            Some("text/plain"),
+                            failure.message.as_bytes(),
+                        );
+                    }
                     state
                         .runtime
                         .provider_failed(
@@ -413,6 +450,7 @@ async fn relay(
     upstream: &mut reqwest_websocket::WebSocket,
     state: &AppState,
     provider_id: &str,
+    provider_name: &str,
     session_ttl_seconds: u64,
     history_limit: usize,
     mut record: RequestRecord,
@@ -425,6 +463,11 @@ async fn relay(
             downstream_message = downstream.next() => {
                 match downstream_message {
                     Some(Ok(message)) => {
+                        capture_downstream_message(
+                            record.debug_capture.as_mut(),
+                            provider_name,
+                            &message,
+                        );
                         let closing = matches!(message, DownstreamMessage::Close(_));
                         if let Some(message) = to_upstream(message) {
                             if upstream.send(message).await.is_err() {
@@ -441,6 +484,11 @@ async fn relay(
             upstream_message = upstream.next() => {
                 match upstream_message {
                     Some(Ok(message)) => {
+                        capture_upstream_message(
+                            record.debug_capture.as_mut(),
+                            provider_name,
+                            &message,
+                        );
                         capture.observe(&message);
                         let closing = matches!(message, UpstreamMessage::Close { .. });
                         if downstream.send(to_downstream(message)).await.is_err() {
@@ -462,21 +510,17 @@ async fn relay(
             .bind_response(response_id, provider_id, session_ttl_seconds)
             .await;
     }
-    state
-        .runtime
-        .record_usage(
-            provider_id,
-            capture.input_tokens,
-            capture.output_tokens,
-            capture.total_tokens,
-        )
-        .await;
     record.finished_at = now_unix();
     record.status = 101;
     record.success = success;
-    record.input_tokens = capture.input_tokens;
-    record.output_tokens = capture.output_tokens;
-    record.total_tokens = capture.total_tokens;
+    record.usage_reported = capture.usage.reported;
+    record.input_tokens = capture.usage.input_tokens;
+    record.output_tokens = capture.usage.output_tokens;
+    record.reasoning_tokens = capture.usage.reasoning_tokens;
+    record.cached_tokens = capture.usage.cached_tokens;
+    record.cache_read_tokens = capture.usage.cache_read_tokens;
+    record.cache_creation_tokens = capture.usage.cache_creation_tokens;
+    record.total_tokens = capture.usage.total_tokens;
     state.runtime.finish_request(record, history_limit).await;
     tracing::info!(
         provider = provider_id,
@@ -602,11 +646,63 @@ fn to_downstream(message: UpstreamMessage) -> DownstreamMessage {
     }
 }
 
+fn capture_downstream_message(
+    capture: Option<&mut DebugCaptureBuilder>,
+    provider_name: &str,
+    message: &DownstreamMessage,
+) {
+    let Some(capture) = capture else {
+        return;
+    };
+    let body = match message {
+        DownstreamMessage::Text(text) => text.as_str().as_bytes(),
+        DownstreamMessage::Binary(bytes) => bytes.as_ref(),
+        _ => return,
+    };
+    capture.push_bytes(
+        "client_to_proxy",
+        websocket_message_kind(message),
+        Some(provider_name),
+        None,
+        None,
+        body,
+    );
+}
+
+fn capture_upstream_message(
+    capture: Option<&mut DebugCaptureBuilder>,
+    provider_name: &str,
+    message: &UpstreamMessage,
+) {
+    let Some(capture) = capture else {
+        return;
+    };
+    let (kind, body) = match message {
+        UpstreamMessage::Text(text) => ("websocket_text", text.as_bytes()),
+        UpstreamMessage::Binary(bytes) => ("websocket_binary", bytes.as_ref()),
+        _ => return,
+    };
+    capture.push_bytes(
+        "upstream_to_proxy",
+        kind,
+        Some(provider_name),
+        Some(101),
+        None,
+        body,
+    );
+}
+
+fn websocket_message_kind(message: &DownstreamMessage) -> &'static str {
+    match message {
+        DownstreamMessage::Text(_) => "websocket_text",
+        DownstreamMessage::Binary(_) => "websocket_binary",
+        _ => "websocket_control",
+    }
+}
+
 #[derive(Default)]
 struct WebSocketCapture {
-    input_tokens: u64,
-    output_tokens: u64,
-    total_tokens: u64,
+    usage: TokenUsage,
     response_id: Option<String>,
 }
 
@@ -624,20 +720,7 @@ impl WebSocketCapture {
         if let Some(id) = response.get("id").and_then(Value::as_str) {
             self.response_id = Some(id.to_owned());
         }
-        if let Some(usage) = response.get("usage").or_else(|| value.get("usage")) {
-            self.input_tokens = usage
-                .get("input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(self.input_tokens);
-            self.output_tokens = usage
-                .get("output_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(self.output_tokens);
-            self.total_tokens = usage
-                .get("total_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| self.input_tokens.saturating_add(self.output_tokens));
-        }
+        self.usage.observe_event(&value);
     }
 }
 
