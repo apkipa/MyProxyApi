@@ -145,6 +145,7 @@ tr:last-child td { border: 0; }
 .attempt-index { color: #999; font-size: 11px; font-variant-numeric: tabular-nums; }
 .attempt-outcome { font-size: 11px; }
 .attempt-outcome.success { color: #27764b; }
+.attempt-outcome.neutral { color: #777; }
 .attempt-outcome.failure { color: #a83a3a; }
 .attempt-item code, .attempt-item .muted { font-size: 11px; text-align: right; }
 
@@ -171,6 +172,7 @@ tr:last-child td { border: 0; }
 .inline-check { display: flex; align-items: center; gap: 8px; }
 .inline-check input { width: auto; margin: 0; }
 .provider-option-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.provider-option-wide { grid-column: 1 / -1; }
 .provider-option-row { min-height: 44px; padding: 9px 11px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid #e2e2dd; border-radius: 8px; background: white; color: #555; font-size: 13px; }
 .subhead { display: flex; align-items: start; justify-content: space-between; padding-top: 8px; }
 .subhead h3 { margin-bottom: 4px; font-size: 15px; }

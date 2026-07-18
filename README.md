@@ -7,7 +7,7 @@
 - `POST /v1/responses` 支持普通 JSON 和 SSE 流式响应。
 - `GET /v1/responses` 支持 Responses WebSocket 托管调度或透明双向转发。
 - `GET /v1/models` 返回当前至少有一个可用提供商支持的客户端模型目录。
-- 服务端同时启用 HTTP/1.1 和 HTTP/2，明文连接支持 h2c；Axum 同时开启 HTTP/2 CONNECT。
+- HTTP API 同时支持 HTTP/1.1、HTTP/2 和明文 h2c；WebSocket 使用标准 HTTP/1.1 Upgrade。
 - 上游 HTTPS 请求自动通过 ALPN 使用 HTTP/2，上游 WebSocket 使用标准 HTTP/1.1 Upgrade。
 - 支持 gzip、deflate、Brotli 和 Zstandard 请求解压及响应压缩协商；上游编码可直接供客户端使用时保持原流，否则只进行必要的解码或转码。
 - 有符号整数优先级，数值越大越优先。
@@ -69,7 +69,7 @@ curl --http2-prior-knowledge http://127.0.0.1:19258/api/health
 
 响应根据客户端 `Accept-Encoding` 协商。上游已经使用客户端可接受的编码时，压缩字节直接转发，内部统计和调试捕获从同一数据流增量解码，不重新压缩也不再次请求上游。上游编码不被客户端接受时才解码，并按客户端能力选择新的编码；上游未压缩的 JSON、SSE 和静态资源会按需使用最快压缩档。
 
-WebSocket 消息压缩使用独立的 `permessage-deflate` 扩展，不使用 HTTP `Content-Encoding`。当前 Axum 和 reqwest-websocket 所用的 Tungstenite 栈未实现该扩展，因此代理不会协商 `Sec-WebSocket-Extensions`，也不会宣称 WS 消息压缩已启用。
+WebSocket 消息压缩使用独立的 `permessage-deflate` 扩展，不使用 HTTP `Content-Encoding`。下游客户端与代理、代理与上游会分别协商压缩；业务层始终读取解压后的 Text/Binary 消息，并由另一侧连接按自身协商结果重新编码。压缩使用 fast 级别、流式 partial flush 和有界背压，不支持扩展的一侧会自动退回未压缩消息。
 
 ## WebSocket
 
@@ -82,9 +82,23 @@ Authorization: Bearer change-this-client-key
 
 `websocket.managed` 默认为 `true`。托管模式接受 `response.create` 和 `response.append`，逐条解析下游消息；每一轮都会重新应用模型映射、优先级、会话粘性、失败规则和故障切换，并单独计入请求统计。提供商的 `websockets` 为 `true` 时使用上游 WebSocket，为 `false` 时通过 HTTP/SSE `/responses` 执行该轮，再把事件写回下游 WebSocket。
 
-`websocket.managed: false` 时不解析后续业务消息。代理只从首个 JSON 帧选择 `websockets: true` 的提供商并应用模型映射，随后透明双向转发整个 WebSocket 连接。
+同一托管会话继续使用同一 WebSocket 提供商且上游连接仍存活时，下游 `response.append` 以及携带 `previous_response_id` 的 `response.create` 会保留原始业务内容，只补齐 `model` 和 `stream` 后直接发到该连接；工具调用及其 output 由上游协议自行校验，代理不推演工具状态。连接丢失、提供商切换或使用 HTTP/SSE 上游时，代理才使用本地保存的完整 transcript 发起 `response.create`。增量请求失败与其他上游失败完全一致地进入规则系统，不存在额外的隐藏重试或能力探测。
+
+提供商的 `compaction_replay` 默认为 `false`。开启后，显式的 `compaction` / `compaction_summary` input item 会作为完整压缩 transcript 发送给该提供商；关闭时代理会移除这些提供商专属 item，并使用普通完整 transcript。Codex 本地生成的 user-message compaction summary 不受此开关影响。
+
+托管模式的 `timeout_seconds` 覆盖一整轮处理，从连接上游直到收到终止事件；超时会作为 `timeout` 进入失败规则。等待上游期间仍会检测客户端断开，提前到达的后续业务消息会按顺序放入有界内存队列。
+
+`websocket.managed: false` 时业务帧保持透明转发，不做内容改写；代理会观察 `response.create` / `response.append` 及终止、错误事件，为每轮请求单独执行超时、usage 和统计结算。首次请求在尚未向客户端输出任何上游业务事件时仍可按规则重试或切换提供商；连接一旦产生输出，后续轮次不会跨提供商重放。
 
 上游已经向客户端发出业务事件后若中途失败，该轮不会跨提供商重放，以免客户端收到重复事件；提供商仍会按规则进入长失败状态。
+
+WebSocket 协议栈使用 yawc，并启用 RFC 7692 `permessage-deflate`。Ping/Pong 在两侧连接本地处理；Close、Text 和 Binary 保持现有代理语义。当前 WebSocket 入口仅使用 HTTP/1.1 Upgrade，不提供 RFC 8441 HTTP/2 extended CONNECT。
+
+客户端既可通过 `Authorization: Bearer ...` / `X-API-Key` 鉴权，也可使用浏览器 WebSocket 常见的 `openai-insecure-api-key.<key>` 子协议项；转发上游前会将其中的客户端密钥替换为当前提供商密钥。由于当前 yawc 客户端接口不暴露上游最终选择的子协议，代理不会在下游握手中声称某个业务子协议已被上游确认。
+
+## Alpha Search
+
+`POST /v1/alpha/search` 是 Codex Responses 业务的一部分；同时提供 CPA 兼容别名 `POST /backend-api/codex/alpha/search`。Responses 一旦选定某次尝试的提供商就立即记录该路由，不需要等待整条响应成功结束；Alpha Search 使用请求体中的 `id` 或会话头找到这条路由，并只向同一提供商发送一次。Alpha Search 自身不执行失败规则、短重试、长失败标记或提供商切换，上游 HTTP 错误直接透传。未找到对应的 Responses 路由，或提供商已删除、禁用、不支持请求模型时会明确报错。Alpha Search 不会自行创建或扩展路由绑定。请求中的 `model` 仍应用该提供商的模型映射，代理地址照常生效。转发前会移除仅属于 Responses 的 `prompt_cache_key` 与 `prompt_cache_retention` 字段，上游目标为提供商 `base_url` 下的 `alpha/search`。
 
 ## 路由与会话粘性
 
@@ -92,8 +106,8 @@ Authorization: Bearer change-this-client-key
 
 1. 排除手动禁用、处于长失败、模型不匹配或命中黑名单的提供商。
 2. 按 `priority` 降序排列。
-3. 仅在优先级相同时，把会话上次成功使用的提供商放在前面。
-4. 长失败时清除指向该提供商的粘性记录，并继续下一候选。
+3. 仅在优先级相同时，把会话上次由 Responses 选中的提供商放在前面。
+4. 长失败期间普通 Responses 路由忽略该提供商并继续下一候选；绑定由 Responses 的下一次实际选路覆盖，Alpha Search 只跟随该结果，不自行切换。
 
 会话键依次从这些位置提取：
 
@@ -119,7 +133,7 @@ Authorization: Bearer change-this-client-key
 支持字段：
 
 - `http.status`、`http.body`、`http.header.<name>`
-- `provider.id`、`provider.name`、`provider.priority`
+- `provider.id`、`provider.name`、`provider.base_url`、`provider.priority`
 - `request.model`、`request.stream`
 - `attempt`、`timeout`
 - `error.kind`、`error.code`、`error.type`、`error.message`
@@ -128,7 +142,7 @@ Authorization: Bearer change-this-client-key
 
 动作：
 
-- `short_failure`：固定等待 `interval_seconds` 后重试同一提供商；总尝试达到 `max_attempts` 后标记长失败 `long_failure_seconds`。
+- `short_failure`：固定等待 `interval_seconds` 后重试同一提供商，支持精确到毫秒的小数秒（例如 `0.25`）；总尝试达到 `max_attempts` 后标记长失败 `long_failure_seconds`。
 - `long_failure`：立即标记提供商长失败 `duration_seconds` 并切换下一候选。
 - `pass_through`：立即透传错误，可用于提前终止后续规则。
 

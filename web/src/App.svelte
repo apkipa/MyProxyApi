@@ -19,6 +19,7 @@
     priority: 0,
     enabled: true,
     websockets: true,
+    compaction_replay: false,
     proxy_url: '',
     timeout_seconds: 300,
     test_model: '',
@@ -293,6 +294,7 @@
         priority: Number.isFinite(Number(source.priority)) ? Number(source.priority) : 0,
         enabled: source.enabled ?? true,
         websockets: source.websockets ?? true,
+        compaction_replay: source.compaction_replay ?? false,
         proxy_url: typeof source.proxy_url === 'string' ? source.proxy_url : '',
         timeout_seconds: Number.isFinite(Number(source.timeout_seconds)) ? Number(source.timeout_seconds) : 300,
         test_model: typeof source.test_model === 'string' ? source.test_model : '',
@@ -389,17 +391,8 @@
   async function refreshProvider(provider) {
     refreshingProvider = provider.id
     try {
-      const [catalog, nextStats, nextHistory, nextLogs] = await Promise.all([
-        api(`/api/providers/${encodeURIComponent(provider.id)}/models`, { method: 'POST' }),
-        api('/api/stats'),
-        api('/api/history'),
-        api('/api/logs')
-      ])
-      stats = nextStats
-      history = nextHistory
-      logs = nextLogs
-      if (!catalog.ok) throw new Error(catalog.message || '模型目录刷新失败')
-      toast.success(`${providerLabel(provider)} 已刷新 · ${catalog.models?.length || 0} 个模型`)
+      stats = await api('/api/stats')
+      toast.success(`${providerLabel(provider)} 状态已刷新`)
     } catch (error) {
       toast.error(error.message)
     } finally {
@@ -465,7 +458,7 @@
         providers: nextConfig.providers.map(normalizeProviderView)
       }
       stats = nextStats
-      toast.success('全部提供商已刷新')
+      toast.success('全部提供商状态已刷新')
     } catch (error) {
       toast.error(error.message)
     } finally {
@@ -710,6 +703,7 @@
       ...provider,
       name: provider.name === provider.id ? '' : provider.name,
       websockets: provider.websockets ?? true,
+      compaction_replay: provider.compaction_replay ?? false,
       api_key: ''
     }
   }
@@ -741,7 +735,7 @@
   }
 
   function attemptOutcomeLabel(outcome) {
-    return ({ success: '成功', short_retry: '短失败重试', long_failure: '长失败', pass_through: '透传' })[outcome] || outcome || '失败'
+    return ({ success: '成功', client_closed: '客户端断开', short_retry: '短失败重试', long_failure: '长失败', pass_through: '透传' })[outcome] || outcome || '失败'
   }
 
   function toggleRequestDetails(requestId) {
@@ -764,6 +758,22 @@
 
   function debugDirectionLabel(direction) {
     return ({ client_to_proxy: '客户端请求', proxy_to_upstream: '上游请求', upstream_to_proxy: '上游响应', proxy_to_client: '客户端响应' })[direction] || direction
+  }
+
+  function debugKindLabel(kind) {
+    return ({
+      websocket_append_reused: 'WS Append · 复用连接',
+      websocket_create_incremental_reused: 'WS Create 增量 · 复用连接',
+      websocket_create_replay_reused: 'WS Create 完整重放 · 复用连接',
+      websocket_create_replay_new: 'WS Create 完整重放 · 新连接',
+      http_create_replay: 'HTTP Create 完整重放',
+      http_responses_request: 'HTTP Responses 上游请求',
+      http_alpha_search_request: 'HTTP Alpha Search 上游请求',
+      websocket_text: 'WebSocket Text',
+      websocket_binary: 'WebSocket Binary',
+      response: 'HTTP 响应',
+      transport_error: '传输错误'
+    })[kind] || kind
   }
 
   function formatDebugBody(message) {
@@ -831,7 +841,7 @@
         <div><h2>提供商</h2><p>优先级数值越大越优先，同级应用会话粘性。</p></div>
         <div class="head-actions">
           <button class="quiet compact refresh-all-button" disabled={refreshingProviders || !!refreshingProvider} on:click={refreshAllProviders}>
-            <span class="icon-frame" class:spin-icon={refreshingProviders}><RefreshCw size={15} /></span>刷新全部
+            <span class="icon-frame" class:spin-icon={refreshingProviders}><RefreshCw size={15} /></span>刷新全部状态
           </button>
           <button class="quiet compact icon-text-button" on:click={importProvider}><Upload size={15} />导入 JSON</button>
           <button class="primary compact icon-text-button" on:click={openAdd}><Plus size={15} />添加提供商</button>
@@ -859,7 +869,7 @@
             <span class:danger={runtime.health === 'long_failed'} class:off={runtime.health === 'disabled'} class="status">{healthLabel(runtime.health)}</span>
             <div class="provider-actions">
               {#if runtime.health === 'long_failed'}<button class="provider-icon-button" aria-label="恢复提供商" title="清除长失败状态" on:click={() => recover(provider.id)}><RotateCcw size={16} /></button>{/if}
-              <button class="provider-icon-button" aria-label="刷新提供商模型目录" title="刷新模型目录" disabled={refreshingProviders || refreshingProvider === provider.id} on:click={() => refreshProvider(provider)}><span class="icon-frame" class:spin-icon={refreshingProvider === provider.id}><RefreshCw size={16} /></span></button>
+              <button class="provider-icon-button" aria-label="刷新提供商状态" title="刷新提供商状态" disabled={refreshingProviders || refreshingProvider === provider.id} on:click={() => refreshProvider(provider)}><span class="icon-frame" class:spin-icon={refreshingProvider === provider.id}><RefreshCw size={16} /></span></button>
               <button class="provider-icon-button" aria-label="复制提供商" title="复制副本" disabled={copyingProvider === provider.id} on:click={() => copyProvider(provider)}>{#if copyingProvider === provider.id}<LoaderCircle class="spin-icon" size={16} />{:else}<Copy size={16} />{/if}</button>
               <button class="provider-icon-button" aria-label="导出提供商 JSON" title="导出 JSON" disabled={exportingProvider === provider.id} on:click={() => exportProvider(provider)}>{#if exportingProvider === provider.id}<LoaderCircle class="spin-icon" size={16} />{:else}<FileDown size={16} />{/if}</button>
               <button class="provider-icon-button" aria-label="编辑提供商" title="编辑" on:click={() => openEdit(item.index)}><Pencil size={16} /></button>
@@ -893,7 +903,7 @@
                 </select>
               </label>
               {#if rule.action.type === 'short_failure'}
-                <label>间隔秒数<input type="number" min="0" bind:value={rule.action.interval_seconds} /></label>
+                <label>间隔秒数<input type="number" min="0.001" step="1" bind:value={rule.action.interval_seconds} /></label>
                 <label>最大尝试次数<input type="number" min="1" bind:value={rule.action.max_attempts} /></label>
                 <label>升级长失败秒数<input type="number" min="1" bind:value={rule.action.long_failure_seconds} /></label>
               {:else if rule.action.type === 'long_failure' || rule.action.type === 'pass_through'}
@@ -943,7 +953,7 @@
                     <div class="attempt-item">
                       <span class="attempt-index">#{index + 1}</span>
                       <strong>{providerNameById[attempt.provider_id] || '已删除提供商'}</strong>
-                      <span class:success={attempt.outcome === 'success'} class:failure={attempt.outcome !== 'success'} class="attempt-outcome">{attemptOutcomeLabel(attempt.outcome)}</span>
+                      <span class:success={attempt.outcome === 'success'} class:neutral={attempt.outcome === 'client_closed'} class:failure={!['success', 'client_closed'].includes(attempt.outcome)} class="attempt-outcome">{attemptOutcomeLabel(attempt.outcome)}</span>
                       <code>{attempt.status ? `HTTP ${attempt.status}` : attempt.error_kind || '—'}</code>
                       <span class="muted">{attempt.latency_ms} ms</span>
                     </div>
@@ -1082,6 +1092,10 @@
             <span>上游 WebSocket</span>
             <button type="button" class:checked={draft.websockets} class="switch" aria-label="启用上游 WebSocket" aria-pressed={draft.websockets} on:click={() => { draft.websockets = !draft.websockets; draft = { ...draft } }}><span></span></button>
           </div>
+          <div class="provider-option-row provider-option-wide">
+            <span>Compaction Replay</span>
+            <button type="button" class:checked={draft.compaction_replay} class="switch" aria-label="允许显式 Compaction Replay" aria-pressed={draft.compaction_replay} on:click={() => { draft.compaction_replay = !draft.compaction_replay; draft = { ...draft } }}><span></span></button>
+          </div>
         </div>
 
         <div class="subhead">
@@ -1167,7 +1181,7 @@
             <button class:active={debugMessageIndex === index} title={`${debugDirectionLabel(message.direction)} · ${message.provider || debugCapture.transport}`} on:click={() => debugMessageIndex = index}>
               <span>#{message.sequence}</span>
               <strong>{debugDirectionLabel(message.direction)}</strong>
-              <small>{message.provider || message.kind}{message.status ? ` · HTTP ${message.status}` : ''}</small>
+              <small>{message.provider ? `${message.provider} · ` : ''}{debugKindLabel(message.kind)}{message.status ? ` · HTTP ${message.status}` : ''}</small>
             </button>
           {/each}
         </nav>
@@ -1175,7 +1189,7 @@
           {#if selectedDebugMessage}
             <header>
               <strong>{debugDirectionLabel(selectedDebugMessage.direction)}</strong>
-              <span>{selectedDebugMessage.kind}</span>
+              <span>{debugKindLabel(selectedDebugMessage.kind)}</span>
               {#if selectedDebugMessage.status}<span>HTTP {selectedDebugMessage.status}</span>{/if}
               <span>{selectedDebugMessage.encoding}</span>
               <span>{selectedDebugMessage.captured_bytes.toLocaleString()} / {selectedDebugMessage.original_bytes.toLocaleString()} bytes</span>

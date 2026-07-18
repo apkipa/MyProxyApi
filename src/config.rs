@@ -120,6 +120,8 @@ pub struct ProviderConfig {
     #[serde(default = "default_true")]
     pub websockets: bool,
     #[serde(default)]
+    pub compaction_replay: bool,
+    #[serde(default)]
     pub proxy_url: String,
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u64,
@@ -163,6 +165,10 @@ impl ProviderConfig {
 
     pub fn responses_url(&self) -> Result<reqwest::Url, String> {
         append_endpoint(&self.base_url, "responses")
+    }
+
+    pub fn alpha_search_url(&self) -> Result<reqwest::Url, String> {
+        append_endpoint(&self.base_url, "alpha/search")
     }
 
     pub fn models_url(&self) -> Result<reqwest::Url, String> {

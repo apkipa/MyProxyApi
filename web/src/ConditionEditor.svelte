@@ -10,6 +10,7 @@
     ['http.body', 'HTTP 响应体'],
     ['http.header.', 'HTTP Header'],
     ['provider.name', '提供商名称'],
+    ['provider.base_url', '提供商 Base URL'],
     ['provider.priority', '提供商优先级'],
     ['request.model', '请求模型'],
     ['request.stream', '是否流式'],

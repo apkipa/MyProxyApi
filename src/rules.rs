@@ -1,6 +1,7 @@
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
+use std::time::Duration;
 
 pub const DEFAULT_LONG_FAILURE_SECONDS: u64 = 300;
 
@@ -52,7 +53,7 @@ pub enum Operator {
 pub enum RuleAction {
     ShortFailure {
         #[serde(default = "default_retry_interval")]
-        interval_seconds: u64,
+        interval_seconds: f64,
         #[serde(default = "default_max_attempts")]
         max_attempts: u32,
         #[serde(default = "default_long_failure")]
@@ -68,8 +69,8 @@ pub enum RuleAction {
     },
 }
 
-fn default_retry_interval() -> u64 {
-    1
+fn default_retry_interval() -> f64 {
+    1.0
 }
 
 fn default_max_attempts() -> u32 {
@@ -83,6 +84,7 @@ fn default_long_failure() -> u64 {
 pub struct FailureFacts<'a> {
     pub provider_id: &'a str,
     pub provider_name: &'a str,
+    pub provider_base_url: &'a str,
     pub provider_priority: i32,
     pub model: &'a str,
     pub stream: bool,
@@ -114,10 +116,16 @@ impl Rule {
         self.when.validate()?;
         match self.action {
             RuleAction::ShortFailure {
+                interval_seconds,
                 max_attempts,
                 long_failure_seconds,
-                ..
             } => {
+                if !interval_seconds.is_finite() || interval_seconds < 0.001 {
+                    return Err(format!(
+                        "规则 {} 的 interval_seconds 必须至少为 0.001 秒",
+                        self.name
+                    ));
+                }
                 if max_attempts == 0 {
                     return Err(format!("规则 {} 的 max_attempts 必须大于 0", self.name));
                 }
@@ -138,6 +146,10 @@ impl Rule {
         }
         Ok(())
     }
+}
+
+pub fn retry_interval_duration(seconds: f64) -> Duration {
+    Duration::from_millis((seconds * 1000.0).round() as u64)
 }
 
 impl RuleAction {
@@ -261,6 +273,7 @@ fn valid_field(field: &str) -> bool {
             | "http.body"
             | "provider.id"
             | "provider.name"
+            | "provider.base_url"
             | "provider.priority"
             | "request.model"
             | "request.stream"
@@ -281,6 +294,7 @@ fn fact_value<'a>(field: &str, facts: &'a FailureFacts<'a>) -> Option<FactValue<
         "http.body" => facts.http_body.map(FactValue::Text),
         "provider.id" => Some(FactValue::Text(facts.provider_id)),
         "provider.name" => Some(FactValue::Text(facts.provider_name)),
+        "provider.base_url" => Some(FactValue::Text(facts.provider_base_url)),
         "provider.priority" => Some(FactValue::Number(i64::from(facts.provider_priority))),
         "request.model" => Some(FactValue::Text(facts.model)),
         "request.stream" => Some(FactValue::Bool(facts.stream)),

@@ -1,8 +1,9 @@
 use crate::config::{AppConfig, ProviderConfig};
 use crate::debug_capture::{DebugCapture, DebugCaptureBuilder};
 use crate::model_catalog::ModelCatalogStore;
+use reqwest::header::HeaderMap;
 use reqwest::redirect::Policy;
-use reqwest::Client;
+use reqwest::{Client, ClientBuilder};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -33,6 +34,24 @@ pub fn build_provider_clients(config: &AppConfig) -> Result<HashMap<String, Clie
 }
 
 pub fn build_provider_client(provider: &ProviderConfig) -> Result<Client, String> {
+    provider_client_builder(provider)?
+        .http2_adaptive_window(true)
+        .build()
+        .map_err(|error| format!("创建提供商 HTTP Client 失败: {error}"))
+}
+
+pub fn build_provider_websocket_client(
+    provider: &ProviderConfig,
+    headers: HeaderMap,
+) -> Result<Client, String> {
+    provider_client_builder(provider)?
+        .default_headers(headers)
+        .http1_only()
+        .build()
+        .map_err(|error| format!("创建提供商 WebSocket Client 失败: {error}"))
+}
+
+fn provider_client_builder(provider: &ProviderConfig) -> Result<ClientBuilder, String> {
     let mut builder = Client::builder().redirect(Policy::none()).no_proxy();
     let proxy_url = provider.proxy_url.trim();
     if !proxy_url.is_empty()
@@ -41,12 +60,12 @@ pub fn build_provider_client(provider: &ProviderConfig) -> Result<Client, String
     {
         let proxy = reqwest::Proxy::all(proxy_url)
             .map_err(|error| format!("提供商代理配置无效: {error}"))?;
-        builder = Client::builder().redirect(Policy::none()).proxy(proxy);
+        builder = Client::builder()
+            .redirect(Policy::none())
+            .no_proxy()
+            .proxy(proxy);
     }
-    builder
-        .http2_adaptive_window(true)
-        .build()
-        .map_err(|error| format!("创建提供商 HTTP Client 失败: {error}"))
+    Ok(builder)
 }
 
 #[derive(Debug)]
@@ -268,6 +287,8 @@ pub struct RequestRecord {
     pub success: bool,
     pub debug_capture_available: bool,
     pub usage_reported: bool,
+    #[serde(skip)]
+    pub usage_expected: bool,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
@@ -367,17 +388,25 @@ impl RuntimeStore {
         record.debug_capture_available = debug_capture.is_some();
         let mut inner = self.inner.write().await;
         inner.gateway.in_flight = inner.gateway.in_flight.saturating_sub(1);
-        if record.success {
-            inner.gateway.successes += 1;
-        } else {
-            inner.gateway.failures += 1;
+        let client_closed = record
+            .attempts
+            .last()
+            .is_some_and(|attempt| attempt.outcome == "client_closed");
+        if !client_closed {
+            if record.success {
+                inner.gateway.successes += 1;
+            } else {
+                inner.gateway.failures += 1;
+            }
         }
-        if record.usage_reported {
-            inner.gateway.usage_reported_requests =
-                inner.gateway.usage_reported_requests.saturating_add(1);
-        } else if record.success {
-            inner.gateway.usage_missing_requests =
-                inner.gateway.usage_missing_requests.saturating_add(1);
+        if record.usage_expected {
+            if record.usage_reported {
+                inner.gateway.usage_reported_requests =
+                    inner.gateway.usage_reported_requests.saturating_add(1);
+            } else if record.success {
+                inner.gateway.usage_missing_requests =
+                    inner.gateway.usage_missing_requests.saturating_add(1);
+            }
         }
         inner.gateway.input_tokens = inner
             .gateway
@@ -409,10 +438,14 @@ impl RuntimeStore {
             .saturating_add(record.total_tokens);
         if let Some(provider_id) = record.provider_id.as_deref() {
             let runtime = inner.providers.entry(provider_id.to_owned()).or_default();
-            if record.usage_reported {
-                runtime.usage_reported_requests = runtime.usage_reported_requests.saturating_add(1);
-            } else if record.success {
-                runtime.usage_missing_requests = runtime.usage_missing_requests.saturating_add(1);
+            if record.usage_expected {
+                if record.usage_reported {
+                    runtime.usage_reported_requests =
+                        runtime.usage_reported_requests.saturating_add(1);
+                } else if record.success {
+                    runtime.usage_missing_requests =
+                        runtime.usage_missing_requests.saturating_add(1);
+                }
             }
             runtime.input_tokens = runtime.input_tokens.saturating_add(record.input_tokens);
             runtime.output_tokens = runtime.output_tokens.saturating_add(record.output_tokens);
@@ -433,8 +466,13 @@ impl RuntimeStore {
         } else {
             record.finished_at
         };
-        inner.recent.gateway.record(finished_at, record.success);
+        if !client_closed {
+            inner.recent.gateway.record(finished_at, record.success);
+        }
         for attempt in &record.attempts {
+            if attempt.outcome == "client_closed" {
+                continue;
+            }
             inner
                 .recent
                 .providers
@@ -504,6 +542,21 @@ impl RuntimeStore {
         runtime.long_failure = None;
     }
 
+    pub async fn provider_succeeded_without_recovery(
+        &self,
+        id: &str,
+        status: u16,
+        latency_ms: u64,
+    ) {
+        let mut inner = self.inner.write().await;
+        let runtime = inner.providers.entry(id.to_owned()).or_default();
+        runtime.successes += 1;
+        runtime.last_status = Some(status);
+        runtime.last_error = None;
+        runtime.last_latency_ms = Some(latency_ms);
+        runtime.latency_total_ms = runtime.latency_total_ms.saturating_add(latency_ms);
+    }
+
     pub async fn provider_failed(
         &self,
         id: &str,
@@ -538,7 +591,6 @@ impl RuntimeStore {
             until_unix: now_unix().saturating_add(seconds),
             reason,
         });
-        inner.sessions.retain(|_, entry| entry.provider_id != id);
     }
 
     pub async fn clear_failure(&self, id: &str) -> bool {

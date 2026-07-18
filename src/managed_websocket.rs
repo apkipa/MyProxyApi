@@ -3,65 +3,150 @@ use crate::debug_capture::DebugCaptureBuilder;
 use crate::model::resolve_upstream_model;
 use crate::proxy::{content_codings, decode_body, decoded_reader, MAX_DECODED_ERROR_BYTES};
 use crate::routing::extract_session_keys;
-use crate::rules::{FailureFacts, RuleAction};
-use crate::state::{now_unix, AppState, AttemptRecord, RequestRecord};
-use crate::usage::TokenUsage;
-use axum::extract::ws::{Message as DownstreamMessage, WebSocket};
-use axum::http::header::CONTENT_TYPE;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Version};
-use bytes::BytesMut;
-use futures_util::{SinkExt, StreamExt};
-use reqwest_websocket::{
-    Error as WebSocketError, HandshakeError, Message as UpstreamMessage, RequestBuilderExt,
+use crate::rules::{retry_interval_duration, FailureFacts, RuleAction};
+use crate::state::{
+    build_provider_websocket_client, now_unix, AppState, AttemptRecord, RequestRecord,
 };
+use crate::usage::TokenUsage;
+use crate::websocket::{
+    acknowledge_received_close, upstream_websocket_protocols, websocket_options,
+    WEBSOCKET_MAX_MESSAGE_BYTES,
+};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, SEC_WEBSOCKET_PROTOCOL};
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
+use bytes::BytesMut;
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::io::{Error as IoError, ErrorKind};
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
+use std::io::Error as IoError;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::StreamReader;
+use yawc::close::CloseCode;
+use yawc::{Frame, HttpWebSocket, OpCode, WebSocket, WebSocketError};
+
+type DownstreamSender = SplitSink<HttpWebSocket, Frame>;
+type DownstreamReceiver = SplitStream<HttpWebSocket>;
+const MAX_PENDING_MESSAGES: usize = 64;
+const CODEX_LOCAL_COMPACTION_SUMMARY_PREFIX: &str = "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:";
 
 pub async fn handle(
-    mut downstream: WebSocket,
+    downstream: HttpWebSocket,
     state: AppState,
     headers: HeaderMap,
     query: Option<String>,
     protocols: Vec<String>,
 ) {
+    let (mut downstream_tx, mut downstream_rx) = downstream.split();
     let mut session = ManagedSession {
         affinity_keys: vec![format!("websocket:{}", uuid::Uuid::new_v4())],
         ..ManagedSession::default()
     };
+    let mut upstream_session: Option<ManagedUpstream> = None;
     loop {
-        let message = match downstream.next().await {
-            Some(Ok(DownstreamMessage::Ping(payload))) => {
-                if downstream
-                    .send(DownstreamMessage::Pong(payload))
-                    .await
-                    .is_err()
-                {
-                    return;
+        let message = match session.take_pending() {
+            Some(message) => message,
+            None => loop {
+                let Some(mut upstream) = upstream_session.take() else {
+                    match downstream_rx.next().await {
+                        Some(message)
+                            if matches!(message.opcode(), OpCode::Text | OpCode::Binary) =>
+                        {
+                            break message;
+                        }
+                        Some(message) if message.opcode() == OpCode::Close => {
+                            acknowledge_split_close(&mut downstream_rx).await;
+                            return;
+                        }
+                        Some(_) => continue,
+                        None => return,
+                    }
+                };
+                tokio::select! {
+                    downstream_message = downstream_rx.next() => match downstream_message {
+                        Some(message) if matches!(message.opcode(), OpCode::Text | OpCode::Binary) => {
+                            upstream_session = Some(upstream);
+                            break message;
+                        }
+                        Some(message) if message.opcode() == OpCode::Close => {
+                            acknowledge_split_close(&mut downstream_rx).await;
+                            close_socket(&mut upstream.socket).await;
+                            return;
+                        }
+                        Some(_) => upstream_session = Some(upstream),
+                        None => {
+                            close_socket(&mut upstream.socket).await;
+                            return;
+                        }
+                    },
+                    upstream_message = upstream.socket.next_frame() => match upstream_message {
+                        Ok(message) if message.opcode() == OpCode::Close => {
+                            acknowledge_received_close(&mut upstream.socket).await;
+                        }
+                        Ok(message) if matches!(message.opcode(), OpCode::Text | OpCode::Binary) => {
+                            let reason = "上游 WebSocket 在没有活动 turn 时发送业务帧".to_owned();
+                            let model = session
+                                .last_request
+                                .as_ref()
+                                .and_then(|request| request.get("model"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let config = state.config.read().await.clone();
+                            let facts = FailureFacts {
+                                provider_id: &upstream.provider.id,
+                                provider_name: upstream.provider.display_name(),
+                                provider_base_url: &upstream.provider.base_url,
+                                provider_priority: upstream.provider.priority,
+                                model,
+                                stream: true,
+                                attempt: 0,
+                                status: None,
+                                error_kind: "protocol",
+                                error_code: None,
+                                error_type: None,
+                                error_message: Some(&reason),
+                                http_body: None,
+                                headers: None,
+                            };
+                            let duration = long_failure_duration(&first_action(&config, &facts));
+                            tracing::warn!(
+                                provider = %upstream.provider.id,
+                                bytes = message.payload().len(),
+                                duration_seconds = duration,
+                                "idle upstream websocket sent a business frame"
+                            );
+                            state
+                                .runtime
+                                .mark_long_failure(&upstream.provider.id, duration, reason)
+                                .await;
+                            close_socket_with_code(&mut upstream.socket, CloseCode::Protocol).await;
+                        }
+                        Ok(_) => upstream_session = Some(upstream),
+                        Err(error) => {
+                            tracing::debug!(%error, "idle upstream websocket closed");
+                        }
+                    }
                 }
-                continue;
-            }
-            Some(Ok(DownstreamMessage::Pong(_))) => continue,
-            Some(Ok(message @ DownstreamMessage::Text(_)))
-            | Some(Ok(message @ DownstreamMessage::Binary(_))) => message,
-            Some(Ok(DownstreamMessage::Close(_))) | None | Some(Err(_)) => return,
+            },
         };
-        let bytes = match &message {
-            DownstreamMessage::Text(text) => text.as_str().as_bytes(),
-            DownstreamMessage::Binary(bytes) => bytes.as_ref(),
-            _ => continue,
-        };
+        if message.payload().len() > WEBSOCKET_MAX_MESSAGE_BYTES {
+            let _ = send_error_event(&mut downstream_tx, "WebSocket 消息解压后大小超过限制").await;
+            close_upstream(&mut upstream_session).await;
+            return;
+        }
+        let bytes = message.payload();
         let raw = match serde_json::from_slice::<Value>(bytes) {
             Ok(value) => value,
             Err(error) => {
                 if !send_error_event(
-                    &mut downstream,
+                    &mut downstream_tx,
                     &format!("WebSocket 消息不是有效 JSON: {error}"),
                 )
                 .await
                 {
+                    close_upstream(&mut upstream_session).await;
                     return;
                 }
                 continue;
@@ -71,27 +156,50 @@ pub async fn handle(
         let normalized = match normalize_request(&session, &raw) {
             Ok(value) => value,
             Err(message) => {
-                if !send_error_event(&mut downstream, &message).await {
+                if !send_error_event(&mut downstream_tx, &message).await {
+                    close_upstream(&mut upstream_session).await;
                     return;
                 }
                 continue;
             }
         };
         if !process_turn(
-            &mut downstream,
+            &mut downstream_tx,
+            &mut downstream_rx,
             &state,
             &headers,
             query.as_deref(),
             &protocols,
             &mut session,
+            &mut upstream_session,
             raw,
             normalized,
         )
         .await
         {
+            close_upstream(&mut upstream_session).await;
             return;
         }
     }
+}
+
+struct ManagedUpstream {
+    provider: ProviderConfig,
+    socket: HttpWebSocket,
+}
+
+async fn close_upstream(upstream: &mut Option<ManagedUpstream>) {
+    if let Some(mut upstream) = upstream.take() {
+        close_socket(&mut upstream.socket).await;
+    }
+}
+
+async fn close_socket(socket: &mut HttpWebSocket) {
+    close_socket_with_code(socket, CloseCode::Normal).await;
+}
+
+async fn close_socket_with_code(socket: &mut HttpWebSocket, code: CloseCode) {
+    let _ = tokio::time::timeout(Duration::from_secs(1), socket.send(Frame::close(code, ""))).await;
 }
 
 #[derive(Default)]
@@ -99,6 +207,8 @@ struct ManagedSession {
     affinity_keys: Vec<String>,
     last_request: Option<Value>,
     last_output: Vec<Value>,
+    pending: VecDeque<Frame>,
+    pending_bytes: usize,
 }
 
 impl ManagedSession {
@@ -114,6 +224,22 @@ impl ManagedSession {
         self.last_request = Some(request);
         self.last_output = capture.output.clone();
     }
+
+    fn queue_pending(&mut self, message: Frame) -> bool {
+        let next_bytes = self.pending_bytes.saturating_add(message.payload().len());
+        if self.pending.len() >= MAX_PENDING_MESSAGES || next_bytes > WEBSOCKET_MAX_MESSAGE_BYTES {
+            return false;
+        }
+        self.pending_bytes = next_bytes;
+        self.pending.push_back(message);
+        true
+    }
+
+    fn take_pending(&mut self) -> Option<Frame> {
+        let message = self.pending.pop_front()?;
+        self.pending_bytes = self.pending_bytes.saturating_sub(message.payload().len());
+        Some(message)
+    }
 }
 
 fn normalize_request(session: &ManagedSession, raw: &Value) -> Result<Value, String> {
@@ -127,20 +253,24 @@ fn normalize_request(session: &ManagedSession, raw: &Value) -> Result<Value, Str
     if !matches!(request_type, "response.create" | "response.append") {
         return Err(format!("不支持的 WebSocket 请求类型: {request_type}"));
     }
-    let next_input = raw_object
-        .get("input")
-        .cloned()
-        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let is_subsequent = session.last_request.is_some();
+    if !is_subsequent && request_type == "response.append" {
+        return Err("response.append 之前必须先发送 response.create".to_owned());
+    }
+    let next_input = match raw_object.get("input") {
+        Some(input) => input.clone(),
+        None if !is_subsequent => Value::Array(Vec::new()),
+        None => return Err("后续 WebSocket 请求必须包含 input 数组".to_owned()),
+    };
     if !next_input.is_array() {
         return Err("WebSocket 请求的 input 必须是数组".to_owned());
     }
 
-    let is_subsequent = session.last_request.is_some();
     let mut normalized = if let Some(last_request) = session.last_request.as_ref() {
-        if should_replace_transcript(request_type, &next_input) {
+        if should_replace_transcript(raw, &next_input) {
             inherit_request_fields(raw.clone(), last_request)
         } else {
-            let mut merged = last_request.clone();
+            let mut merged = inherit_request_fields(raw.clone(), last_request);
             let mut input = last_request
                 .get("input")
                 .and_then(Value::as_array)
@@ -148,20 +278,10 @@ fn normalize_request(session: &ManagedSession, raw: &Value) -> Result<Value, Str
                 .unwrap_or_default();
             input.extend(session.last_output.iter().cloned());
             input.extend(next_input.as_array().into_iter().flatten().cloned());
-            if let Some(object) = merged.as_object_mut() {
-                for (key, value) in raw_object {
-                    if !matches!(key.as_str(), "type" | "input") {
-                        object.insert(key.clone(), value.clone());
-                    }
-                }
-                object.insert("input".to_owned(), Value::Array(input));
-            }
+            merged["input"] = Value::Array(input);
             merged
         }
     } else {
-        if request_type == "response.append" {
-            return Err("response.append 之前必须先发送 response.create".to_owned());
-        }
         raw.clone()
     };
 
@@ -192,16 +312,7 @@ fn inherit_request_fields(mut current: Value, previous: &Value) -> Value {
         return current;
     };
     current_object.remove("type");
-    for field in [
-        "model",
-        "instructions",
-        "tools",
-        "tool_choice",
-        "parallel_tool_calls",
-        "reasoning",
-        "metadata",
-        "store",
-    ] {
+    for field in ["model", "instructions"] {
         if !current_object.contains_key(field) {
             if let Some(value) = previous.get(field) {
                 current_object.insert(field.to_owned(), value.clone());
@@ -211,26 +322,178 @@ fn inherit_request_fields(mut current: Value, previous: &Value) -> Value {
     current
 }
 
-fn should_replace_transcript(request_type: &str, input: &Value) -> bool {
-    matches!(request_type, "response.create" | "response.append")
-        && input.as_array().is_some_and(|items| {
+fn should_replace_transcript(request: &Value, input: &Value) -> bool {
+    let request_type = request.get("type").and_then(Value::as_str);
+    if !matches!(request_type, Some("response.create" | "response.append"))
+        || request
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty())
+    {
+        return false;
+    }
+    if request_type == Some("response.create")
+        && request.get("previous_response_id").is_none()
+        && input_has_codex_local_compaction_summary(input)
+    {
+        return true;
+    }
+
+    input.as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            item.get("role")
+                .and_then(Value::as_str)
+                .is_some_and(|role| role.trim() == "assistant")
+                || matches!(
+                    item.get("type").and_then(Value::as_str).map(str::trim),
+                    Some("function_call" | "custom_tool_call")
+                )
+        })
+    })
+}
+
+fn input_has_codex_local_compaction_summary(input: &Value) -> bool {
+    let Some(items) = input.as_array() else {
+        return false;
+    };
+    let mut has_summary = false;
+    for (index, item) in items.iter().enumerate() {
+        let item_type = item
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if item_type == "additional_tools" {
+            let tools = item.get("tools").and_then(Value::as_array);
+            if index != 0
+                || item
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .is_none_or(|role| role.trim() != "developer")
+                || tools.is_none_or(|tools| {
+                    tools.iter().any(|tool| {
+                        !tool.is_object()
+                            || tool
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .is_none_or(|value| value.trim().is_empty())
+                    })
+                })
+            {
+                return false;
+            }
+            continue;
+        }
+        if !item_type.is_empty() && item_type != "message" {
+            return false;
+        }
+        let role = item
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if !matches!(role, "user" | "developer") {
+            return false;
+        }
+        if role == "user" {
+            let text = codex_local_compaction_message_text(item);
+            if text
+                .strip_prefix(CODEX_LOCAL_COMPACTION_SUMMARY_PREFIX)
+                .is_some_and(|suffix| suffix.starts_with('\n'))
+            {
+                has_summary = true;
+            }
+        }
+    }
+    has_summary
+}
+
+fn codex_local_compaction_message_text(message: &Value) -> String {
+    let Some(content) = message.get("content") else {
+        return String::new();
+    };
+    if let Some(content) = content.as_str() {
+        return content.to_owned();
+    }
+    let Some(parts) = content.as_array() else {
+        return String::new();
+    };
+    let mut text = String::new();
+    for part in parts {
+        if part
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value.trim() == "input_text")
+        {
+            if let Some(value) = part.get("text").and_then(Value::as_str) {
+                text.push_str(value);
+            }
+        }
+    }
+    text
+}
+
+fn incremental_request(raw_request: &Value, full_request: &Value) -> Option<Value> {
+    let mut incremental = raw_request.clone();
+    let object = incremental.as_object_mut()?;
+    object.insert("stream".to_owned(), Value::Bool(true));
+    if !object.contains_key("input") {
+        object.insert("input".to_owned(), Value::Array(Vec::new()));
+    }
+    if !object.contains_key("model") {
+        object.insert("model".to_owned(), full_request.get("model")?.clone());
+    }
+    Some(incremental)
+}
+
+fn input_has_explicit_compaction(request: &Value) -> bool {
+    request
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
             items.iter().any(|item| {
-                item.get("role").and_then(Value::as_str) == Some("assistant")
-                    || matches!(
-                        item.get("type").and_then(Value::as_str),
-                        Some("compaction" | "reasoning")
-                    )
+                matches!(
+                    item.get("type").and_then(Value::as_str).map(str::trim),
+                    Some("compaction" | "compaction_summary")
+                )
             })
         })
 }
 
+fn without_explicit_compaction(mut request: Value) -> Value {
+    if let Some(input) = request.get_mut("input").and_then(Value::as_array_mut) {
+        input.retain(|item| {
+            !matches!(
+                item.get("type").and_then(Value::as_str).map(str::trim),
+                Some("compaction" | "compaction_summary")
+            )
+        });
+    }
+    request
+}
+
+fn compaction_replay_request(raw_request: &Value, full_request: &Value) -> Value {
+    let mut replay = inherit_request_fields(raw_request.clone(), full_request);
+    if let Some(object) = replay.as_object_mut() {
+        object.remove("previous_response_id");
+        object.insert("stream".to_owned(), Value::Bool(true));
+        if !object.contains_key("input") {
+            object.insert("input".to_owned(), Value::Array(Vec::new()));
+        }
+    }
+    replay
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn process_turn(
-    downstream: &mut WebSocket,
+    downstream: &mut DownstreamSender,
+    downstream_rx: &mut DownstreamReceiver,
     state: &AppState,
     incoming_headers: &HeaderMap,
     query: Option<&str>,
     protocols: &[String],
     session: &mut ManagedSession,
+    upstream_session: &mut Option<ManagedUpstream>,
     raw_request: Value,
     request: Value,
 ) -> bool {
@@ -277,6 +540,7 @@ async fn process_turn(
         success: false,
         debug_capture_available: false,
         usage_reported: false,
+        usage_expected: true,
         input_tokens: 0,
         output_tokens: 0,
         reasoning_tokens: 0,
@@ -291,45 +555,123 @@ async fn process_turn(
     if candidates.is_empty() {
         let message = "无可用提供商：没有已启用、未处于长失败且支持该模型的提供商";
         let alive = send_error_event(downstream, message).await;
+        close_upstream(upstream_session).await;
         finish_failed_record(state, record, config.history_limit, 503).await;
         return alive;
     }
 
     let mut last_error = "所有候选提供商均失败".to_owned();
+    let has_explicit_compaction = input_has_explicit_compaction(&raw_request);
     for candidate in candidates {
         let provider = candidate.provider;
         let mut provider_attempt = 0u32;
         loop {
             provider_attempt += 1;
             state.runtime.provider_attempt(&provider.id).await;
-            let mut upstream_request = request.clone();
+            state
+                .runtime
+                .bind_sessions(
+                    &session_keys,
+                    &provider.id,
+                    config.session_affinity.ttl_seconds,
+                )
+                .await;
+            let has_reusable_upstream = upstream_session
+                .as_ref()
+                .is_some_and(|upstream| upstream.provider == provider);
+            let provider_request = if has_explicit_compaction {
+                if provider.compaction_replay {
+                    compaction_replay_request(&raw_request, &request)
+                } else {
+                    without_explicit_compaction(request.clone())
+                }
+            } else {
+                request.clone()
+            };
+            let raw_request_type = raw_request.get("type").and_then(Value::as_str);
+            let has_previous_response_id = raw_request
+                .get("previous_response_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty());
+            let used_incremental = provider_attempt == 1
+                && has_reusable_upstream
+                && (!has_explicit_compaction || provider.compaction_replay)
+                && (raw_request_type == Some("response.append")
+                    || (raw_request_type == Some("response.create") && has_previous_response_id));
+            let request_type = if used_incremental {
+                if raw_request_type == Some("response.append") {
+                    "response.append"
+                } else {
+                    "response.create"
+                }
+            } else {
+                "response.create"
+            };
+            let mut upstream_request = if used_incremental {
+                incremental_request(&raw_request, &provider_request)
+                    .unwrap_or_else(|| provider_request.clone())
+            } else {
+                provider_request.clone()
+            };
             upstream_request["model"] = Value::String(candidate.upstream_model.clone());
+            let upstream_debug_kind = if provider.websockets {
+                match (used_incremental, request_type, has_reusable_upstream) {
+                    (true, "response.append", _) => "websocket_append_reused",
+                    (true, _, _) => "websocket_create_incremental_reused",
+                    (false, _, true) => "websocket_create_replay_reused",
+                    (false, _, false) => "websocket_create_replay_new",
+                }
+            } else {
+                "http_create_replay"
+            };
+            let mut emitted = false;
             let result = if provider.websockets {
+                let reusable = if has_reusable_upstream {
+                    upstream_session.take().map(|upstream| upstream.socket)
+                } else {
+                    close_upstream(upstream_session).await;
+                    None
+                };
                 execute_websocket_turn(
                     downstream,
-                    state,
+                    downstream_rx,
+                    session,
                     &provider,
                     incoming_headers,
                     query,
                     protocols,
                     upstream_request,
+                    request_type,
+                    upstream_debug_kind,
+                    reusable,
                     record.debug_capture.as_mut(),
+                    &mut emitted,
                 )
                 .await
             } else {
+                close_upstream(upstream_session).await;
                 execute_http_turn(
                     downstream,
+                    downstream_rx,
+                    session,
                     state,
                     &provider,
                     incoming_headers,
                     query,
                     upstream_request,
                     record.debug_capture.as_mut(),
+                    &mut emitted,
                 )
                 .await
             };
             match result {
                 Ok(success) => {
+                    if let Some(socket) = success.upstream {
+                        *upstream_session = Some(ManagedUpstream {
+                            provider: provider.clone(),
+                            socket,
+                        });
+                    }
                     state
                         .runtime
                         .provider_succeeded(&provider.id, success.status, success.latency_ms)
@@ -376,10 +718,26 @@ async fn process_turn(
                         .runtime
                         .finish_request(record, config.history_limit)
                         .await;
-                    session.complete(request, &success.capture);
+                    session.complete(provider_request, &success.capture);
                     return true;
                 }
-                Err(failure) => {
+                Err(mut failure) => {
+                    if failure.downstream_closed {
+                        record.provider_id = Some(provider.id.clone());
+                        record.attempts.push(attempt_record(
+                            &provider.id,
+                            provider_attempt,
+                            "client_closed",
+                            failure.status,
+                            Some(failure.kind),
+                            failure.latency_ms,
+                        ));
+                        if let Some(capture) = failure.capture.take() {
+                            apply_turn_capture(&mut record, &capture);
+                        }
+                        finish_failed_record(state, record, config.history_limit, 499).await;
+                        return false;
+                    }
                     last_error = failure.message.clone();
                     if failure.body.is_empty() {
                         if let Some(capture) = record.debug_capture.as_mut() {
@@ -406,6 +764,7 @@ async fn process_turn(
                     let facts = FailureFacts {
                         provider_id: &provider.id,
                         provider_name: provider.display_name(),
+                        provider_base_url: &provider.base_url,
                         provider_priority: provider.priority,
                         model: &model,
                         stream: true,
@@ -419,18 +778,6 @@ async fn process_turn(
                         headers: failure.headers.as_ref(),
                     };
                     let action = first_action(&config, &facts);
-                    if failure.downstream_closed {
-                        record.attempts.push(attempt_record(
-                            &provider.id,
-                            provider_attempt,
-                            "pass_through",
-                            failure.status,
-                            Some(failure.kind),
-                            failure.latency_ms,
-                        ));
-                        finish_failed_record(state, record, config.history_limit, 499).await;
-                        return false;
-                    }
                     if failure.emitted {
                         let duration = long_failure_duration(&action);
                         state
@@ -446,6 +793,9 @@ async fn process_turn(
                             failure.latency_ms,
                         ));
                         record.provider_id = Some(provider.id.clone());
+                        if let Some(capture) = failure.capture.take() {
+                            apply_turn_capture(&mut record, &capture);
+                        }
                         let alive = send_error_event(downstream, &failure.message).await;
                         finish_failed_record(
                             state,
@@ -471,7 +821,7 @@ async fn process_turn(
                                 Some(failure.kind),
                                 failure.latency_ms,
                             ));
-                            tokio::time::sleep(Duration::from_secs(interval_seconds)).await;
+                            tokio::time::sleep(retry_interval_duration(interval_seconds)).await;
                         }
                         RuleAction::ShortFailure {
                             long_failure_seconds,
@@ -493,6 +843,9 @@ async fn process_turn(
                                     failure.message,
                                 )
                                 .await;
+                            if let Some(capture) = failure.capture.take() {
+                                apply_turn_capture(&mut record, &capture);
+                            }
                             break;
                         }
                         RuleAction::LongFailure { duration_seconds } => {
@@ -508,6 +861,9 @@ async fn process_turn(
                                 .runtime
                                 .mark_long_failure(&provider.id, duration_seconds, failure.message)
                                 .await;
+                            if let Some(capture) = failure.capture.take() {
+                                apply_turn_capture(&mut record, &capture);
+                            }
                             break;
                         }
                         RuleAction::PassThrough { duration_seconds } => {
@@ -528,6 +884,9 @@ async fn process_turn(
                                 )
                                 .await;
                             record.provider_id = Some(provider.id.clone());
+                            if let Some(capture) = failure.capture.take() {
+                                apply_turn_capture(&mut record, &capture);
+                            }
                             let alive = send_error_event(downstream, &failure.message).await;
                             finish_failed_record(
                                 state,
@@ -585,169 +944,182 @@ async fn candidates(
     candidates
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_websocket_turn(
-    downstream: &mut WebSocket,
-    state: &AppState,
+    downstream: &mut DownstreamSender,
+    downstream_rx: &mut DownstreamReceiver,
+    session: &mut ManagedSession,
     provider: &ProviderConfig,
     incoming_headers: &HeaderMap,
     query: Option<&str>,
     protocols: &[String],
     mut request: Value,
+    request_type: &'static str,
+    request_debug_kind: &'static str,
+    reusable: Option<HttpWebSocket>,
     mut debug_capture: Option<&mut DebugCaptureBuilder>,
+    emitted: &mut bool,
 ) -> Result<TurnSuccess, TurnFailure> {
     let started = Instant::now();
-    let mut upstream = connect_upstream(state, provider, query, incoming_headers, protocols)
-        .await
+    let deadline = started + Duration::from_secs(provider.timeout_seconds);
+    let mut upstream = match reusable {
+        Some(upstream) => upstream,
+        None => await_with_downstream(
+            connect_upstream(provider, query, incoming_headers, protocols),
+            downstream,
+            downstream_rx,
+            session,
+            *emitted,
+            started,
+            deadline,
+        )
+        .await?
         .map_err(|failure| TurnFailure {
             kind: failure.kind,
             status: failure.status,
             message: failure.message,
             body: String::new(),
             headers: None,
+            capture: None,
             emitted: false,
             downstream_closed: false,
             latency_ms: elapsed_ms(started),
-        })?;
-    request["type"] = Value::String("response.create".to_owned());
+        })?,
+    };
+    request["type"] = Value::String(request_type.to_owned());
     let payload =
         serde_json::to_string(&request).map_err(|error| TurnFailure::local(error.to_string()))?;
-    upstream
-        .send(UpstreamMessage::Text(payload))
-        .await
-        .map_err(|error| TurnFailure::network("network", error.to_string(), elapsed_ms(started)))?;
+    if let Some(capture) = debug_capture.as_mut() {
+        capture.push_bytes(
+            "proxy_to_upstream",
+            request_debug_kind,
+            Some(provider.display_name()),
+            None,
+            Some("application/json"),
+            payload.as_bytes(),
+        );
+    }
+    await_with_downstream(
+        upstream.send(Frame::text(payload)),
+        downstream,
+        downstream_rx,
+        session,
+        *emitted,
+        started,
+        deadline,
+    )
+    .await?
+    .map_err(|error| TurnFailure::network("network", error.to_string(), elapsed_ms(started)))?;
 
     let mut capture = TurnCapture::default();
-    let mut emitted = false;
     loop {
-        let message = match upstream.next().await {
-            Some(Ok(message)) => message,
-            Some(Err(error)) => {
+        let next = match await_with_downstream(
+            upstream.next_frame(),
+            downstream,
+            downstream_rx,
+            session,
+            *emitted,
+            started,
+            deadline,
+        )
+        .await
+        {
+            Ok(next) => next,
+            Err(failure) => return Err(failure.with_capture(capture)),
+        };
+        let message = match next {
+            Ok(message) => message,
+            Err(error) => {
                 return Err(TurnFailure::stream(
                     "network",
-                    error.to_string(),
-                    emitted,
+                    format!("上游 WebSocket 在 response.completed 前关闭: {error}"),
+                    *emitted,
                     elapsed_ms(started),
-                ))
-            }
-            None => {
-                return Err(TurnFailure::stream(
-                    "network",
-                    "上游 WebSocket 在 response.completed 前关闭".to_owned(),
-                    emitted,
-                    elapsed_ms(started),
-                ))
+                )
+                .with_capture(capture))
             }
         };
-        match message {
-            UpstreamMessage::Text(text) => {
-                if let Some(capture) = debug_capture.as_mut() {
-                    capture.push_bytes(
-                        "upstream_to_proxy",
-                        "websocket_text",
-                        Some(provider.display_name()),
-                        Some(101),
-                        None,
-                        text.as_bytes(),
-                    );
-                }
-                let value = serde_json::from_str::<Value>(&text).ok();
-                if value.as_ref().is_some_and(is_error_event) {
-                    return Err(TurnFailure::event(
-                        value.as_ref().expect("checked"),
-                        emitted,
-                        elapsed_ms(started),
-                    ));
-                }
-                if let Some(value) = value.as_ref() {
-                    capture.observe(value);
-                }
-                if downstream
-                    .send(DownstreamMessage::Text(text.into()))
-                    .await
-                    .is_err()
-                {
-                    return Err(TurnFailure::downstream(emitted, elapsed_ms(started)));
-                }
-                emitted = true;
-                if capture.terminal {
-                    return Ok(TurnSuccess {
-                        status: 101,
-                        latency_ms: elapsed_ms(started),
-                        capture,
-                    });
-                }
-            }
-            UpstreamMessage::Binary(bytes) => {
-                if let Some(capture) = debug_capture.as_mut() {
-                    capture.push_bytes(
-                        "upstream_to_proxy",
-                        "websocket_binary",
-                        Some(provider.display_name()),
-                        Some(101),
-                        None,
-                        &bytes,
-                    );
-                }
-                let value = serde_json::from_slice::<Value>(&bytes).ok();
-                if value.as_ref().is_some_and(is_error_event) {
-                    return Err(TurnFailure::event(
-                        value.as_ref().expect("checked"),
-                        emitted,
-                        elapsed_ms(started),
-                    ));
-                }
-                if let Some(value) = value.as_ref() {
-                    capture.observe(value);
-                }
-                if downstream
-                    .send(DownstreamMessage::Binary(bytes))
-                    .await
-                    .is_err()
-                {
-                    return Err(TurnFailure::downstream(emitted, elapsed_ms(started)));
-                }
-                emitted = true;
-                if capture.terminal {
-                    return Ok(TurnSuccess {
-                        status: 101,
-                        latency_ms: elapsed_ms(started),
-                        capture,
-                    });
-                }
-            }
-            UpstreamMessage::Ping(bytes) => {
-                if upstream.send(UpstreamMessage::Pong(bytes)).await.is_err() {
+        match message.opcode() {
+            OpCode::Text | OpCode::Binary => {
+                if message.payload().len() > WEBSOCKET_MAX_MESSAGE_BYTES {
                     return Err(TurnFailure::stream(
-                        "network",
-                        "回复上游 WebSocket Ping 失败".to_owned(),
-                        emitted,
+                        "body",
+                        "上游 WebSocket 消息解压后大小超过限制".to_owned(),
+                        *emitted,
                         elapsed_ms(started),
-                    ));
+                    )
+                    .with_capture(capture));
+                }
+                let bytes = message.payload();
+                let kind = if message.opcode() == OpCode::Text {
+                    "websocket_text"
+                } else {
+                    "websocket_binary"
+                };
+                if let Some(capture) = debug_capture.as_mut() {
+                    capture.push_bytes(
+                        "upstream_to_proxy",
+                        kind,
+                        Some(provider.display_name()),
+                        Some(101),
+                        None,
+                        bytes,
+                    );
+                }
+                let value = serde_json::from_slice::<Value>(bytes).ok();
+                if let Some(value) = value.as_ref() {
+                    capture.observe(value);
+                    if is_error_event(value) {
+                        return Err(TurnFailure::event(value, *emitted, elapsed_ms(started))
+                            .with_capture(capture));
+                    }
+                }
+                if downstream.send(message).await.is_err() {
+                    return Err(TurnFailure::downstream(*emitted, elapsed_ms(started))
+                        .with_capture(capture));
+                }
+                *emitted = true;
+                if capture.terminal {
+                    return Ok(TurnSuccess {
+                        status: 101,
+                        latency_ms: elapsed_ms(started),
+                        capture,
+                        upstream: Some(upstream),
+                    });
                 }
             }
-            UpstreamMessage::Pong(_) => {}
-            UpstreamMessage::Close { code, reason } => {
+            OpCode::Close => {
+                let code = message.close_code();
+                let reason = message.close_reason().ok().flatten().unwrap_or_default();
+                acknowledge_received_close(&mut upstream).await;
                 return Err(TurnFailure::stream(
                     "network",
                     format!("上游 WebSocket 已关闭: {code:?} {reason}"),
-                    emitted,
+                    *emitted,
                     elapsed_ms(started),
-                ))
+                )
+                .with_capture(capture));
             }
+            OpCode::Ping | OpCode::Pong | OpCode::Continuation => {}
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_http_turn(
-    downstream: &mut WebSocket,
+    downstream: &mut DownstreamSender,
+    downstream_rx: &mut DownstreamReceiver,
+    session: &mut ManagedSession,
     state: &AppState,
     provider: &ProviderConfig,
     incoming_headers: &HeaderMap,
     query: Option<&str>,
     request: Value,
     mut debug_capture: Option<&mut DebugCaptureBuilder>,
+    emitted: &mut bool,
 ) -> Result<TurnSuccess, TurnFailure> {
     let started = Instant::now();
+    let deadline = started + Duration::from_secs(provider.timeout_seconds);
     let client = state
         .clients
         .read()
@@ -765,21 +1137,36 @@ async fn execute_http_turn(
     }
     let body =
         serde_json::to_vec(&request).map_err(|error| TurnFailure::local(error.to_string()))?;
+    if let Some(capture) = debug_capture.as_mut() {
+        capture.push_bytes(
+            "proxy_to_upstream",
+            "http_create_replay",
+            Some(provider.display_name()),
+            None,
+            Some("application/json"),
+            &body,
+        );
+    }
     let mut headers = upstream_headers(incoming_headers);
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    let response = match tokio::time::timeout(
-        Duration::from_secs(provider.timeout_seconds),
+    let response = match await_with_downstream(
         client
             .post(url)
             .headers(headers)
             .bearer_auth(&provider.api_key)
             .body(body)
             .send(),
+        downstream,
+        downstream_rx,
+        session,
+        *emitted,
+        started,
+        deadline,
     )
-    .await
+    .await?
     {
-        Ok(Ok(response)) => response,
-        Ok(Err(error)) => {
+        Ok(response) => response,
+        Err(error) => {
             let kind = if error.is_timeout() {
                 "timeout"
             } else if error.is_connect() {
@@ -792,13 +1179,6 @@ async fn execute_http_turn(
                 compact_error(&error.to_string()),
                 elapsed_ms(started),
             ));
-        }
-        Err(_) => {
-            return Err(TurnFailure::network(
-                "timeout",
-                "等待上游响应头超时".to_owned(),
-                elapsed_ms(started),
-            ))
         }
     };
     let status = response.status();
@@ -817,6 +1197,7 @@ async fn execute_http_turn(
                 message,
                 body: String::new(),
                 headers: Some(response_headers),
+                capture: None,
                 emitted: false,
                 downstream_closed: false,
                 latency_ms: elapsed_ms(started),
@@ -824,7 +1205,17 @@ async fn execute_http_turn(
         }
     };
     if !status.is_success() {
-        let body = response.bytes().await.unwrap_or_default();
+        let body = await_with_downstream(
+            response.bytes(),
+            downstream,
+            downstream_rx,
+            session,
+            *emitted,
+            started,
+            deadline,
+        )
+        .await?
+        .unwrap_or_default();
         let body = decode_body(body, &response_codings, MAX_DECODED_ERROR_BYTES)
             .await
             .map_err(|message| TurnFailure {
@@ -833,6 +1224,7 @@ async fn execute_http_turn(
                 message: format!("上游错误响应压缩解码失败: {message}"),
                 body: String::new(),
                 headers: Some(response_headers.clone()),
+                capture: None,
                 emitted: false,
                 downstream_closed: false,
                 latency_ms: elapsed_ms(started),
@@ -857,6 +1249,7 @@ async fn execute_http_turn(
                 .unwrap_or_else(|| format!("上游返回 HTTP {}", status.as_u16())),
             body: body_text,
             headers: Some(response_headers),
+            capture: None,
             emitted: false,
             downstream_closed: false,
             latency_ms: elapsed_ms(started),
@@ -868,9 +1261,17 @@ async fn execute_http_turn(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.contains("text/event-stream"));
     if !is_sse {
-        let body = response.bytes().await.map_err(|error| {
-            TurnFailure::network("network", error.to_string(), elapsed_ms(started))
-        })?;
+        let body = await_with_downstream(
+            response.bytes(),
+            downstream,
+            downstream_rx,
+            session,
+            *emitted,
+            started,
+            deadline,
+        )
+        .await?
+        .map_err(|error| TurnFailure::network("network", error.to_string(), elapsed_ms(started)))?;
         let body = decode_body(body, &response_codings, MAX_DECODED_ERROR_BYTES)
             .await
             .map_err(|message| {
@@ -905,23 +1306,27 @@ async fn execute_http_turn(
         let mut capture = TurnCapture::default();
         capture.observe(&event);
         if downstream
-            .send(DownstreamMessage::Text(event.to_string().into()))
+            .send(Frame::text(event.to_string()))
             .await
             .is_err()
         {
-            return Err(TurnFailure::downstream(false, elapsed_ms(started)));
+            return Err(
+                TurnFailure::downstream(*emitted, elapsed_ms(started)).with_capture(capture)
+            );
         }
+        *emitted = true;
         return Ok(TurnSuccess {
             status: status.as_u16(),
             latency_ms: elapsed_ms(started),
             capture,
+            upstream: None,
         });
     }
 
     let mut decoder = SseDecoder::default();
     let stream = response
         .bytes_stream()
-        .map(|item| item.map_err(|error| IoError::new(ErrorKind::Other, error.to_string())));
+        .map(|item| item.map_err(|error| IoError::other(error.to_string())));
     let reader = StreamReader::new(stream);
     let mut reader = decoded_reader(reader, &response_codings);
     let mut read_buffer = BytesMut::with_capacity(16 * 1024);
@@ -935,14 +1340,33 @@ async fn execute_http_turn(
         )
     });
     let mut capture = TurnCapture::default();
-    let mut emitted = false;
     loop {
         if read_buffer.capacity() == 0 {
             read_buffer.reserve(16 * 1024);
         }
-        let read = reader.read_buf(&mut read_buffer).await.map_err(|error| {
-            TurnFailure::stream("body", error.to_string(), emitted, elapsed_ms(started))
-        })?;
+        let read = match await_with_downstream(
+            reader.read_buf(&mut read_buffer),
+            downstream,
+            downstream_rx,
+            session,
+            *emitted,
+            started,
+            deadline,
+        )
+        .await
+        {
+            Ok(Ok(read)) => read,
+            Ok(Err(error)) => {
+                return Err(TurnFailure::stream(
+                    "body",
+                    error.to_string(),
+                    *emitted,
+                    elapsed_ms(started),
+                )
+                .with_capture(capture))
+            }
+            Err(failure) => return Err(failure.with_capture(capture)),
+        };
         if read == 0 {
             break;
         }
@@ -955,29 +1379,25 @@ async fn execute_http_turn(
                 continue;
             }
             let value = serde_json::from_str::<Value>(&data).ok();
-            if value.as_ref().is_some_and(is_error_event) {
-                return Err(TurnFailure::event(
-                    value.as_ref().expect("checked"),
-                    emitted,
-                    elapsed_ms(started),
-                ));
-            }
             if let Some(value) = value.as_ref() {
                 capture.observe(value);
+                if is_error_event(value) {
+                    return Err(TurnFailure::event(value, *emitted, elapsed_ms(started))
+                        .with_capture(capture));
+                }
             }
-            if downstream
-                .send(DownstreamMessage::Text(data.into()))
-                .await
-                .is_err()
-            {
-                return Err(TurnFailure::downstream(emitted, elapsed_ms(started)));
+            if downstream.send(Frame::text(data)).await.is_err() {
+                return Err(
+                    TurnFailure::downstream(*emitted, elapsed_ms(started)).with_capture(capture)
+                );
             }
-            emitted = true;
+            *emitted = true;
             if capture.terminal {
                 return Ok(TurnSuccess {
                     status: status.as_u16(),
                     latency_ms: elapsed_ms(started),
                     capture,
+                    upstream: None,
                 });
             }
         }
@@ -985,53 +1405,46 @@ async fn execute_http_turn(
     for data in decoder.finish() {
         if data != "[DONE]" {
             let value = serde_json::from_str::<Value>(&data).ok();
-            if value.as_ref().is_some_and(is_error_event) {
-                return Err(TurnFailure::event(
-                    value.as_ref().expect("checked"),
-                    emitted,
-                    elapsed_ms(started),
-                ));
-            }
             if let Some(value) = value.as_ref() {
-                capture.observe(&value);
+                capture.observe(value);
+                if is_error_event(value) {
+                    return Err(TurnFailure::event(value, *emitted, elapsed_ms(started))
+                        .with_capture(capture));
+                }
             }
-            if downstream
-                .send(DownstreamMessage::Text(data.into()))
-                .await
-                .is_err()
-            {
-                return Err(TurnFailure::downstream(emitted, elapsed_ms(started)));
+            if downstream.send(Frame::text(data)).await.is_err() {
+                return Err(
+                    TurnFailure::downstream(*emitted, elapsed_ms(started)).with_capture(capture)
+                );
             }
-            emitted = true;
+            *emitted = true;
             if capture.terminal {
                 return Ok(TurnSuccess {
                     status: status.as_u16(),
                     latency_ms: elapsed_ms(started),
                     capture,
+                    upstream: None,
                 });
             }
         }
     }
-    let message = if emitted {
+    let message = if *emitted {
         "上游 SSE 在 response.completed 前结束"
     } else {
         "上游 SSE 未返回事件"
     };
-    Err(TurnFailure::stream(
-        "body",
-        message.to_owned(),
-        emitted,
-        elapsed_ms(started),
-    ))
+    Err(
+        TurnFailure::stream("body", message.to_owned(), *emitted, elapsed_ms(started))
+            .with_capture(capture),
+    )
 }
 
 async fn connect_upstream(
-    state: &AppState,
     provider: &ProviderConfig,
     query: Option<&str>,
     incoming_headers: &HeaderMap,
     protocols: &[String],
-) -> Result<reqwest_websocket::WebSocket, ConnectFailure> {
+) -> Result<HttpWebSocket, ConnectFailure> {
     let mut url = provider.responses_url().map_err(|message| ConnectFailure {
         kind: "connect",
         status: None,
@@ -1046,29 +1459,36 @@ async fn connect_upstream(
     if let Some(query) = query {
         url.set_query(Some(query));
     }
-    let client = state
-        .clients
-        .read()
-        .await
-        .get(&provider.id)
-        .cloned()
-        .ok_or_else(|| ConnectFailure {
+    let mut headers = upstream_headers(incoming_headers);
+    let authorization =
+        HeaderValue::from_str(&format!("Bearer {}", provider.api_key)).map_err(|_| {
+            ConnectFailure {
+                kind: "connect",
+                status: None,
+                message: "提供商 API Key 无法写入请求头".to_owned(),
+            }
+        })?;
+    headers.insert(AUTHORIZATION, authorization);
+    let upstream_protocols = upstream_websocket_protocols(protocols, &provider.api_key);
+    if !upstream_protocols.is_empty() {
+        let value =
+            HeaderValue::from_str(&upstream_protocols.join(", ")).map_err(|_| ConnectFailure {
+                kind: "connect",
+                status: None,
+                message: "WebSocket 子协议无法写入请求头".to_owned(),
+            })?;
+        headers.insert(SEC_WEBSOCKET_PROTOCOL, value);
+    }
+    let client =
+        build_provider_websocket_client(provider, headers).map_err(|message| ConnectFailure {
             kind: "connect",
             status: None,
-            message: "提供商 HTTP Client 不存在".to_owned(),
+            message,
         })?;
-    let mut request = client
-        .get(url)
-        .version(Version::HTTP_11)
-        .headers(upstream_headers(incoming_headers))
-        .bearer_auth(&provider.api_key)
-        .upgrade();
-    if !protocols.is_empty() {
-        request = request.protocols(protocols.iter().cloned());
-    }
-    match tokio::time::timeout(Duration::from_secs(provider.timeout_seconds), async {
-        request.send().await?.into_websocket().await
-    })
+    match tokio::time::timeout(
+        Duration::from_secs(provider.timeout_seconds),
+        WebSocket::reqwest(url, client, websocket_options()),
+    )
     .await
     {
         Ok(Ok(websocket)) => Ok(websocket),
@@ -1108,9 +1528,8 @@ fn excluded_header(name: &HeaderName) -> bool {
 
 fn websocket_failure(error: WebSocketError) -> ConnectFailure {
     let status = match &error {
-        WebSocketError::Handshake(HandshakeError::UnexpectedStatusCode(status)) => {
-            Some(status.as_u16())
-        }
+        WebSocketError::InvalidStatusCode(status) => Some(*status),
+        WebSocketError::Reqwest(error) => error.status().map(|status| status.as_u16()),
         _ => None,
     };
     ConnectFailure {
@@ -1125,6 +1544,8 @@ struct TurnCapture {
     usage: TokenUsage,
     response_id: Option<String>,
     output: Vec<Value>,
+    output_by_index: BTreeMap<i64, Value>,
+    output_fallback: Vec<Value>,
     terminal: bool,
 }
 
@@ -1139,26 +1560,54 @@ impl TurnCapture {
             self.response_id = Some(id.to_owned());
         }
         self.usage.observe_event(value);
-        if let Some(output) = response.get("output").and_then(Value::as_array) {
+        if let Some(output) = response
+            .get("output")
+            .and_then(Value::as_array)
+            .filter(|output| !output.is_empty())
+        {
             self.output = output.clone();
         } else if event_type == "response.output_item.done" {
             if let Some(item) = value.get("item") {
-                self.output.push(item.clone());
+                if let Some(index) = value.get("output_index").and_then(Value::as_i64) {
+                    self.output_by_index.insert(index, item.clone());
+                } else {
+                    self.output_fallback.push(item.clone());
+                }
             }
         }
         if matches!(
             event_type,
             "response.completed" | "response.done" | "response.incomplete"
         ) {
+            if self.output.is_empty() {
+                self.output = self
+                    .output_by_index
+                    .values()
+                    .cloned()
+                    .chain(self.output_fallback.iter().cloned())
+                    .collect();
+            }
             self.terminal = true;
         }
     }
+}
+
+fn apply_turn_capture(record: &mut RequestRecord, capture: &TurnCapture) {
+    record.usage_reported = capture.usage.reported;
+    record.input_tokens = capture.usage.input_tokens;
+    record.output_tokens = capture.usage.output_tokens;
+    record.reasoning_tokens = capture.usage.reasoning_tokens;
+    record.cached_tokens = capture.usage.cached_tokens;
+    record.cache_read_tokens = capture.usage.cache_read_tokens;
+    record.cache_creation_tokens = capture.usage.cache_creation_tokens;
+    record.total_tokens = capture.usage.total_tokens;
 }
 
 struct TurnSuccess {
     status: u16,
     latency_ms: u64,
     capture: TurnCapture,
+    upstream: Option<HttpWebSocket>,
 }
 
 struct TurnFailure {
@@ -1167,6 +1616,7 @@ struct TurnFailure {
     message: String,
     body: String,
     headers: Option<HeaderMap>,
+    capture: Option<TurnCapture>,
     emitted: bool,
     downstream_closed: bool,
     latency_ms: u64,
@@ -1184,6 +1634,7 @@ impl TurnFailure {
             message: compact_error(&message),
             body: String::new(),
             headers: None,
+            capture: None,
             emitted: false,
             downstream_closed: false,
             latency_ms,
@@ -1216,10 +1667,16 @@ impl TurnFailure {
                 .unwrap_or_else(|| "上游返回 WebSocket error 事件".to_owned()),
             body,
             headers: None,
+            capture: None,
             emitted,
             downstream_closed: false,
             latency_ms,
         }
+    }
+
+    fn with_capture(mut self, capture: TurnCapture) -> Self {
+        self.capture = Some(capture);
+        self
     }
 }
 
@@ -1300,12 +1757,83 @@ fn long_failure_duration(action: &RuleAction) -> u64 {
     }
 }
 
-async fn send_error_event(downstream: &mut WebSocket, message: &str) -> bool {
+async fn await_with_downstream<F, T>(
+    future: F,
+    downstream: &mut DownstreamSender,
+    downstream_rx: &mut DownstreamReceiver,
+    session: &mut ManagedSession,
+    emitted: bool,
+    started: Instant,
+    deadline: Instant,
+) -> Result<T, TurnFailure>
+where
+    F: Future<Output = T>,
+{
+    tokio::pin!(future);
+    let timeout = tokio::time::sleep_until(deadline.into());
+    tokio::pin!(timeout);
+    loop {
+        tokio::select! {
+            output = &mut future => return Ok(output),
+            _ = &mut timeout => {
+                return Err(TurnFailure::stream(
+                    "timeout",
+                    "等待上游完整响应超时".to_owned(),
+                    emitted,
+                    elapsed_ms(started),
+                ));
+            }
+            message = downstream_rx.next() => {
+                handle_downstream_during_turn(
+                    message,
+                    downstream,
+                    downstream_rx,
+                    session,
+                    emitted,
+                    started,
+                )
+                .await?;
+            }
+        }
+    }
+}
+
+async fn handle_downstream_during_turn(
+    message: Option<Frame>,
+    downstream: &mut DownstreamSender,
+    downstream_rx: &mut DownstreamReceiver,
+    session: &mut ManagedSession,
+    emitted: bool,
+    started: Instant,
+) -> Result<(), TurnFailure> {
+    match message {
+        Some(message) if matches!(message.opcode(), OpCode::Text | OpCode::Binary) => {
+            if session.queue_pending(message) {
+                Ok(())
+            } else {
+                let _ =
+                    send_error_event(downstream, "等待处理的 WebSocket 消息数量或总大小超过限制")
+                        .await;
+                Err(TurnFailure::downstream(emitted, elapsed_ms(started)))
+            }
+        }
+        Some(message) if message.opcode() == OpCode::Close => {
+            acknowledge_split_close(downstream_rx).await;
+            Err(TurnFailure::downstream(emitted, elapsed_ms(started)))
+        }
+        Some(_) => Ok(()),
+        None => Err(TurnFailure::downstream(emitted, elapsed_ms(started))),
+    }
+}
+
+async fn acknowledge_split_close(downstream_rx: &mut DownstreamReceiver) {
+    let _ = tokio::time::timeout(Duration::from_secs(1), downstream_rx.next()).await;
+}
+
+async fn send_error_event(downstream: &mut DownstreamSender, message: &str) -> bool {
     downstream
-        .send(DownstreamMessage::Text(
-            json!({ "type": "error", "error": { "message": message } })
-                .to_string()
-                .into(),
+        .send(Frame::text(
+            json!({ "type": "error", "error": { "message": message } }).to_string(),
         ))
         .await
         .is_ok()

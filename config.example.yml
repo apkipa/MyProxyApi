@@ -44,7 +44,7 @@ rules:
           value: [connect, network]
     action:
       type: short_failure
-      interval_seconds: 1
+      interval_seconds: 1.0
       max_attempts: 3
       long_failure_seconds: 300
 
@@ -71,7 +71,8 @@ providers: []
 #     api_key: sk-example
 #     priority: 100
 #     enabled: true
-#     websockets: true # 关闭后 managed WS 会改用 HTTP/SSE 上游
+#     websockets: true # 关闭后 managed WS 会改用 HTTP/SSE 上游；开启时同一托管会话会复用连接并直接转发 append
+#     compaction_replay: false # 上游明确支持 compaction/compaction_summary input item 时开启
 #     proxy_url: "" # 支持 http://、https://、socks5://、socks5h://、direct
 #     timeout_seconds: 300
 #     test_model: gpt-5

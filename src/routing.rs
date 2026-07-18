@@ -34,6 +34,9 @@ pub fn extract_session_keys(headers: &HeaderMap, body: &Value) -> Vec<String> {
     if let Some(value) = body.get("previous_response_id").and_then(Value::as_str) {
         push(&mut keys, "response", value);
     }
+    if let Some(value) = body.get("id").and_then(Value::as_str) {
+        push(&mut keys, "request", value);
+    }
 
     if keys.is_empty() {
         if let Some(input) = body.get("input") {

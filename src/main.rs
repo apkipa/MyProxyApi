@@ -34,6 +34,9 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .map_err(|_| std::io::Error::other("无法安装 rustls ring crypto provider"))?;
     let config_path = config_path();
     let config = load_or_create(&config_path)?;
     let listen = config.server.listen.clone();
@@ -109,6 +112,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             "/v1/responses",
             get(websocket::responses).post(proxy::responses),
         )
+        .route("/v1/alpha/search", post(proxy::alpha_search))
+        .route("/backend-api/codex/alpha/search", post(proxy::alpha_search))
         .nest("/api", api);
     if management_enabled {
         app = app.fallback_service(ServeDir::new(&web_dir).append_index_html_on_directories(true));
