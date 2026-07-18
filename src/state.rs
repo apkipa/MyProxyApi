@@ -1,5 +1,6 @@
 use crate::config::{AppConfig, ProviderConfig};
 use crate::debug_capture::{DebugCapture, DebugCaptureBuilder};
+use crate::extractor::{ExtractedInfo, ExtractorSnapshot};
 use crate::model_catalog::ModelCatalogStore;
 use reqwest::header::HeaderMap;
 use reqwest::redirect::Policy;
@@ -10,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 
 const RECENT_REQUEST_BUCKET_SECONDS: u64 = 10 * 60;
 const RECENT_REQUEST_BUCKET_COUNT: usize = 20;
@@ -21,6 +22,7 @@ pub struct AppState {
     pub config: Arc<RwLock<AppConfig>>,
     pub clients: Arc<RwLock<HashMap<String, Client>>>,
     pub model_catalog: Arc<ModelCatalogStore>,
+    pub extractor_refresh_notify: Arc<Notify>,
     pub config_update_lock: Arc<Mutex<()>>,
     pub runtime: Arc<RuntimeStore>,
 }
@@ -197,6 +199,8 @@ struct ProviderRuntime {
     last_status: Option<u16>,
     last_error: Option<String>,
     long_failure: Option<LongFailure>,
+    extractor: ExtractorSnapshot,
+    extractor_debug: Option<DebugCapture>,
 }
 
 #[derive(Clone, Debug)]
@@ -237,6 +241,7 @@ pub struct ProviderSnapshot {
     pub last_status: Option<u16>,
     pub last_error: Option<String>,
     pub recent_requests: Vec<RecentRequestBucketSnapshot>,
+    pub extractor: ExtractorSnapshot,
 }
 
 impl Default for ProviderSnapshot {
@@ -265,6 +270,7 @@ impl Default for ProviderSnapshot {
             last_status: None,
             last_error: None,
             recent_requests: RecentRequestRing::default().snapshot(now_unix()),
+            extractor: ExtractorSnapshot::default(),
         }
     }
 }
@@ -582,6 +588,65 @@ impl RuntimeStore {
             .short_retries += 1;
     }
 
+    pub async fn extractor_started(&self, id: &str) {
+        let mut inner = self.inner.write().await;
+        let extractor = &mut inner.providers.entry(id.to_owned()).or_default().extractor;
+        extractor.status = "loading";
+        extractor.error = None;
+    }
+
+    pub async fn extractor_succeeded(
+        &self,
+        id: &str,
+        data: Vec<ExtractedInfo>,
+        updated_at: u64,
+        debug: Option<DebugCapture>,
+    ) {
+        let mut inner = self.inner.write().await;
+        let runtime = inner.providers.entry(id.to_owned()).or_default();
+        runtime.extractor_debug = debug;
+        let extractor = &mut runtime.extractor;
+        extractor.status = "success";
+        extractor.data = data;
+        extractor.error = None;
+        extractor.updated_at = Some(updated_at);
+        extractor.error_at = None;
+        extractor.debug_available = runtime.extractor_debug.is_some();
+    }
+
+    pub async fn extractor_failed(
+        &self,
+        id: &str,
+        error: String,
+        updated_at: u64,
+        debug: Option<DebugCapture>,
+    ) {
+        let mut inner = self.inner.write().await;
+        let runtime = inner.providers.entry(id.to_owned()).or_default();
+        runtime.extractor_debug = debug;
+        let extractor = &mut runtime.extractor;
+        extractor.status = "error";
+        extractor.error = Some(error);
+        extractor.error_at = Some(updated_at);
+        extractor.debug_available = runtime.extractor_debug.is_some();
+    }
+
+    pub async fn extractor_clear(&self, id: &str) {
+        let mut inner = self.inner.write().await;
+        let runtime = inner.providers.entry(id.to_owned()).or_default();
+        runtime.extractor = ExtractorSnapshot::default();
+        runtime.extractor_debug = None;
+    }
+
+    pub async fn extractor_debug(&self, id: &str) -> Option<DebugCapture> {
+        self.inner
+            .read()
+            .await
+            .providers
+            .get(id)
+            .and_then(|runtime| runtime.extractor_debug.clone())
+    }
+
     pub async fn mark_long_failure(&self, id: &str, seconds: u64, reason: String) {
         let mut inner = self.inner.write().await;
         let runtime = inner.providers.entry(id.to_owned()).or_default();
@@ -706,6 +771,7 @@ impl RuntimeStore {
                             .get(id)
                             .map(|recent| recent.snapshot(snapshot_at))
                             .unwrap_or_else(|| RecentRequestRing::default().snapshot(snapshot_at)),
+                        extractor: runtime.extractor.clone(),
                     },
                 )
             })
@@ -727,6 +793,10 @@ impl RuntimeStore {
             inner.debug_captures.clear();
             for record in &mut inner.history {
                 record.debug_capture_available = false;
+            }
+            for runtime in inner.providers.values_mut() {
+                runtime.extractor_debug = None;
+                runtime.extractor.debug_available = false;
             }
             return;
         }

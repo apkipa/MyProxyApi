@@ -1,6 +1,8 @@
 use crate::config::{
-    save_atomic, save_raw_atomic, AppConfig, ModelMapping, ProviderConfig, ProviderModels,
+    save_atomic, save_raw_atomic, AppConfig, ExtractorSettings, ModelMapping, ProviderConfig,
+    ProviderExtractorConfig, ProviderModels,
 };
+use crate::extractor;
 use crate::model_catalog::{self, ModelFetchError, ProviderModelRefresh};
 use crate::rules::Rule;
 use crate::state::{
@@ -23,6 +25,7 @@ fn default_true() -> bool {
 
 #[derive(Serialize)]
 pub struct ConfigView {
+    extractors: ExtractorSettings,
     rules: Vec<Rule>,
     providers: Vec<ProviderView>,
 }
@@ -40,6 +43,7 @@ struct ProviderView {
     proxy_url: String,
     timeout_seconds: u64,
     test_model: String,
+    extractor: ProviderExtractorConfig,
     models: ProviderModels,
 }
 
@@ -55,11 +59,14 @@ struct ProviderExport {
     proxy_url: String,
     timeout_seconds: u64,
     test_model: String,
+    extractor: ProviderExtractorConfig,
     models: ProviderModels,
 }
 
 #[derive(Deserialize)]
 pub struct ConfigInput {
+    #[serde(default)]
+    extractors: Option<ExtractorSettings>,
     rules: Vec<Rule>,
     providers: Vec<ProviderInput>,
 }
@@ -76,6 +83,8 @@ pub struct SettingsView {
     history_limit: usize,
     log_limit: usize,
     debug: crate::config::DebugConfig,
+    extractors: ExtractorSettings,
+    extractor_builtins: Vec<crate::config::ExtractorTemplate>,
 }
 
 #[derive(Serialize)]
@@ -97,6 +106,8 @@ pub struct SettingsInput {
     log_limit: usize,
     #[serde(default)]
     debug: crate::config::DebugConfig,
+    #[serde(default)]
+    extractors: Option<ExtractorSettings>,
 }
 
 #[derive(Serialize)]
@@ -135,6 +146,8 @@ struct ProviderInput {
     #[serde(default)]
     test_model: String,
     #[serde(default)]
+    extractor: ProviderExtractorConfig,
+    #[serde(default)]
     models: ProviderModelsInput,
 }
 
@@ -169,6 +182,19 @@ pub struct ProviderTestInput {
     proxy_url: String,
     timeout_seconds: u64,
     model: String,
+}
+
+#[derive(Deserialize)]
+pub struct ExtractorTestInput {
+    #[serde(default)]
+    id: Option<String>,
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    proxy_url: String,
+    timeout_seconds: u64,
+    extractor: ProviderExtractorConfig,
 }
 
 #[derive(Serialize)]
@@ -220,6 +246,9 @@ pub async fn put_config(
         .collect();
 
     let mut providers = Vec::with_capacity(input.providers.len());
+    let extractors = input
+        .extractors
+        .unwrap_or_else(|| current.extractors.clone());
     for provider in input.providers {
         let submitted_id = provider.id.trim();
         let id = if submitted_id.is_empty() {
@@ -253,6 +282,7 @@ pub async fn put_config(
             proxy_url: provider.proxy_url.trim().to_owned(),
             timeout_seconds: provider.timeout_seconds,
             test_model: provider.test_model.trim().to_owned(),
+            extractor: provider.extractor,
             models: ProviderModels {
                 mappings: provider.models.mappings,
                 excluded: provider
@@ -275,6 +305,7 @@ pub async fn put_config(
         history_limit: current.history_limit,
         log_limit: current.log_limit,
         debug: current.debug,
+        extractors,
         rules: input.rules,
         providers,
     };
@@ -297,7 +328,8 @@ pub async fn put_config(
     state.runtime.set_log_limit(next.log_limit);
     *state.clients.write().await = clients;
     *state.config.write().await = next.clone();
-    model_catalog::spawn_incremental_refresh(state.clone(), previous, next.clone());
+    model_catalog::spawn_incremental_refresh(state.clone(), previous.clone(), next.clone());
+    extractor::spawn_incremental_refresh(state.clone(), previous, next.clone());
     Json(config_view(&next)).into_response()
 }
 
@@ -319,6 +351,7 @@ pub async fn put_settings(
     }
     let _update_guard = state.config_update_lock.lock().await;
     let current = state.config.read().await.clone();
+    let previous = current.clone();
 
     let management_key = if input.management_enabled {
         input
@@ -360,6 +393,7 @@ pub async fn put_settings(
         history_limit: input.history_limit,
         log_limit: input.log_limit,
         debug: input.debug,
+        extractors: input.extractors.unwrap_or(current.extractors),
         rules: current.rules,
         providers: current.providers,
     };
@@ -376,6 +410,7 @@ pub async fn put_settings(
         .configure_debug_capture(next.debug.capture_messages, next.debug.message_limit)
         .await;
     *state.config.write().await = next.clone();
+    extractor::spawn_incremental_refresh(state.clone(), previous, next.clone());
     Json(settings_view(&state, &next)).into_response()
 }
 
@@ -436,6 +471,7 @@ pub async fn put_raw_config(
     *state.clients.write().await = clients;
     *state.config.write().await = next.clone();
     model_catalog::spawn_incremental_refresh(state.clone(), current.clone(), next.clone());
+    extractor::spawn_incremental_refresh(state.clone(), current.clone(), next.clone());
     Json(json!({
         "ok": true,
         "path": state.config_path.display().to_string(),
@@ -505,6 +541,23 @@ pub async fn get_debug_messages(
     match state.runtime.debug_capture(id).await {
         Some(capture) => Json(capture).into_response(),
         None => api_error(StatusCode::NOT_FOUND, "该请求没有可用的调试消息".to_owned()),
+    }
+}
+
+pub async fn get_extractor_debug(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    match state.runtime.extractor_debug(&id).await {
+        Some(capture) => Json(capture).into_response(),
+        None => api_error(
+            StatusCode::NOT_FOUND,
+            "该提供商没有可用的提取器调试信息".to_owned(),
+        ),
     }
 }
 
@@ -582,7 +635,8 @@ pub async fn copy_provider(
         .await;
     *state.clients.write().await = clients;
     *state.config.write().await = next.clone();
-    model_catalog::spawn_incremental_refresh(state.clone(), current, next.clone());
+    model_catalog::spawn_incremental_refresh(state.clone(), current.clone(), next.clone());
+    extractor::spawn_incremental_refresh(state.clone(), current, next.clone());
     Json(config_view(&next)).into_response()
 }
 
@@ -598,6 +652,16 @@ pub async fn export_provider(
     let Some(provider) = provider_by_id(&config, &id) else {
         return api_error(StatusCode::NOT_FOUND, "提供商不存在".to_owned());
     };
+    let mut portable_extractor = provider.extractor.clone();
+    if let Some(template) = config
+        .extractors
+        .templates
+        .iter()
+        .find(|template| template.id == portable_extractor.template_id)
+    {
+        portable_extractor.template_id.clear();
+        portable_extractor.script = template.script.clone();
+    }
     Json(ProviderExport {
         name: provider.name.clone(),
         base_url: provider.base_url.clone(),
@@ -609,6 +673,7 @@ pub async fn export_provider(
         proxy_url: provider.proxy_url.clone(),
         timeout_seconds: provider.timeout_seconds,
         test_model: provider.test_model.clone(),
+        extractor: portable_extractor,
         models: provider.models.clone(),
     })
     .into_response()
@@ -765,6 +830,105 @@ pub async fn test_provider(
     .into_response()
 }
 
+pub async fn test_extractor(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ExtractorTestInput>,
+) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    let provider = match draft_provider(
+        &state,
+        input.id,
+        input.base_url,
+        input.api_key,
+        input.proxy_url,
+        input.timeout_seconds,
+        String::new(),
+    )
+    .await
+    {
+        Ok(mut provider) => {
+            provider.extractor = input.extractor;
+            provider
+        }
+        Err(response) => return response,
+    };
+    let client = match build_provider_client(&provider) {
+        Ok(client) => client,
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+    };
+    let (templates, debug_max_bytes) = {
+        let config = state.config.read().await;
+        (
+            config.extractors.templates.clone(),
+            config
+                .debug
+                .capture_messages
+                .then_some(config.debug.max_bytes_per_request),
+        )
+    };
+    let execution = extractor::execute(
+        &provider,
+        &templates,
+        &provider.extractor,
+        client,
+        debug_max_bytes,
+    )
+    .await;
+    let extractor::ExtractorExecution { result, debug } = execution;
+    match result {
+        Ok(data) => {
+            if let Some(error) = extractor::result_failure(&data) {
+                tracing::warn!(
+                    provider = %provider.display_name(),
+                    base_url = %provider.base_url,
+                    %error,
+                    "provider extractor test returned invalid result"
+                );
+                Json(json!({ "ok": false, "error": error, "data": data, "debug": debug }))
+                    .into_response()
+            } else {
+                tracing::info!(
+                    provider = %provider.display_name(),
+                    base_url = %provider.base_url,
+                    items = data.len(),
+                    "provider extractor test succeeded"
+                );
+                Json(json!({ "ok": true, "data": data, "debug": debug })).into_response()
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                provider = %provider.display_name(),
+                base_url = %provider.base_url,
+                %error,
+                "provider extractor test failed"
+            );
+            Json(json!({ "ok": false, "error": error, "debug": debug })).into_response()
+        }
+    }
+}
+
+pub async fn refresh_provider(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    Json(extractor::refresh_provider(&state, &id).await).into_response()
+}
+
+pub async fn refresh_providers(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_management(&state, &headers).await {
+        return response;
+    }
+    Json(extractor::refresh_all(&state).await).into_response()
+}
+
 async fn draft_provider(
     state: &AppState,
     id: Option<String>,
@@ -808,6 +972,7 @@ async fn draft_provider(
         proxy_url,
         timeout_seconds,
         test_model,
+        extractor: ProviderExtractorConfig::default(),
         models: ProviderModels::default(),
     })
 }
@@ -858,6 +1023,7 @@ async fn require_management(state: &AppState, headers: &HeaderMap) -> Result<(),
 
 fn config_view(config: &AppConfig) -> ConfigView {
     ConfigView {
+        extractors: config.extractors.clone(),
         rules: config.rules.clone(),
         providers: config
             .providers
@@ -874,6 +1040,7 @@ fn config_view(config: &AppConfig) -> ConfigView {
                 proxy_url: provider.proxy_url.clone(),
                 timeout_seconds: provider.timeout_seconds,
                 test_model: provider.test_model.clone(),
+                extractor: provider.extractor.clone(),
                 models: provider.models.clone(),
             })
             .collect(),
@@ -898,6 +1065,8 @@ fn settings_view(state: &AppState, config: &AppConfig) -> SettingsView {
         history_limit: config.history_limit,
         log_limit: config.log_limit,
         debug: config.debug.clone(),
+        extractors: config.extractors.clone(),
+        extractor_builtins: crate::config::builtin_extractor_templates(),
     }
 }
 

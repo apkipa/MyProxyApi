@@ -6,6 +6,7 @@
   export let disabled = false
   export let nativePassword = false
   export let autocomplete = 'off'
+  export let onChange = () => {}
 
   let revealed = false
 </script>
@@ -19,6 +20,7 @@
     data-1p-ignore
     data-lpignore="true"
     bind:value
+    on:input={() => onChange(value)}
     {placeholder}
     {disabled}
   />

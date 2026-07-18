@@ -11,3 +11,13 @@ MyProxyApi uses the unmodified `yawc` WebSocket library.
 - License text: https://www.mozilla.org/MPL/2.0/
 
 No yawc source files are copied into or modified by MyProxyApi.
+
+## rquickjs 0.12.1 and QuickJS
+
+MyProxyApi embeds the unmodified `rquickjs` bindings and the bundled QuickJS engine used by `rquickjs-sys`.
+
+- License: MIT
+- rquickjs repository: https://github.com/DelSkayn/rquickjs
+- rquickjs package: https://crates.io/crates/rquickjs/0.12.1
+- QuickJS repository: https://github.com/quickjs-ng/quickjs
+- QuickJS website: https://quickjs-ng.github.io/quickjs/

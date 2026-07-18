@@ -1,7 +1,7 @@
 use crate::rules::Rule;
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -19,6 +19,7 @@ pub struct AppConfig {
     pub history_limit: usize,
     pub log_limit: usize,
     pub debug: DebugConfig,
+    pub extractors: ExtractorSettings,
     pub rules: Vec<Rule>,
     pub providers: Vec<ProviderConfig>,
 }
@@ -34,6 +35,7 @@ impl Default for AppConfig {
             history_limit: 1000,
             log_limit: 2000,
             debug: DebugConfig::default(),
+            extractors: ExtractorSettings::default(),
             rules: Vec::new(),
             providers: Vec::new(),
         }
@@ -128,7 +130,241 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub test_model: String,
     #[serde(default)]
+    pub extractor: ProviderExtractorConfig,
+    #[serde(default)]
     pub models: ProviderModels,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractorTemplate {
+    pub id: String,
+    pub name: String,
+    pub script: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExtractorSettings {
+    pub refresh_interval_seconds: u64,
+    pub templates: Vec<ExtractorTemplate>,
+}
+
+impl Default for ExtractorSettings {
+    fn default() -> Self {
+        Self {
+            refresh_interval_seconds: 300,
+            templates: builtin_extractor_templates(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderExtractorConfig {
+    pub enabled: bool,
+    pub template_id: String,
+    pub script: String,
+    pub params: BTreeMap<String, String>,
+    pub timeout_seconds: u64,
+}
+
+impl Default for ProviderExtractorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            template_id: String::new(),
+            script: String::new(),
+            params: BTreeMap::new(),
+            timeout_seconds: 10,
+        }
+    }
+}
+
+pub fn builtin_extractor_templates() -> Vec<ExtractorTemplate> {
+    vec![
+        ExtractorTemplate {
+            id: "general-balance".to_owned(),
+            name: "通用余额".to_owned(),
+            script: r#"({
+  request: {
+    url: `${params.baseUrl}/user/balance`,
+    method: "GET",
+    headers: {
+      "Authorization": `Bearer ${params.apiKey}`
+    }
+  },
+  extractor(response, meta) {
+    if (!meta.ok) {
+      return { isValid: false, invalidMessage: `HTTP ${meta.status}` };
+    }
+    const balance = response.balance ?? response.data?.balance;
+    return {
+      isValid: response.is_active ?? true,
+      balance: balance == null ? undefined : Number(balance),
+      unit: response.unit ?? "USD"
+    };
+  }
+})"#
+            .to_owned(),
+        },
+        ExtractorTemplate {
+            id: "new-api".to_owned(),
+            name: "New API".to_owned(),
+            script: r#"(() => {
+  const baseUrl = params.baseUrl.replace(/\/v1\/?$/, "");
+  const tokenId = String(params.tokenId ?? "").trim();
+  const accessToken = String(params.accessToken ?? "").trim();
+  const userId = String(params.userId ?? "").trim();
+  if (!tokenId) throw new Error("缺少 New API Token ID");
+  if (!accessToken) throw new Error("缺少 New API Access Token");
+  if (!userId) throw new Error("缺少 New API User ID");
+
+  const headers = {
+    "Content-Type": "application/json",
+    "Authorization": `Bearer ${accessToken}`,
+    "New-Api-User": userId
+  };
+
+  return {
+    requests: {
+      account: {
+        url: `${baseUrl}/api/user/self`,
+        method: "GET",
+        headers
+      },
+      token: {
+        url: `${baseUrl}/api/token/${encodeURIComponent(tokenId)}`,
+        method: "GET",
+        headers
+      },
+      groups: {
+        url: `${baseUrl}/api/user/self/groups`,
+        method: "GET",
+        headers
+      }
+    },
+    extractor(responses, meta) {
+      const accountResponse = responses.account;
+      const tokenResponse = responses.token;
+      const groupsResponse = responses.groups;
+
+      function failure(label, response, requestMeta) {
+        if (requestMeta?.ok && response?.success === true) return null;
+        const message = response?.message ?? response?.error?.message ??
+          `HTTP ${requestMeta?.status ?? "未知"}`;
+        return `${label}：${message}`;
+      }
+
+      const error =
+        failure("查询账户失败", accountResponse, meta.account) ??
+        failure("查询 Key 失败", tokenResponse, meta.token) ??
+        failure("查询分组倍率失败", groupsResponse, meta.groups);
+      if (error) return { isValid: false, invalidMessage: error };
+
+      const account = accountResponse?.data;
+      const token = tokenResponse?.data;
+      const groups = groupsResponse?.data ?? {};
+      if (!account || !token) {
+        return { isValid: false, invalidMessage: "New API 返回的数据不完整" };
+      }
+
+      const explicitKeyGroup = token.group.trim() || null;
+      const keyGroup = explicitKeyGroup || account.group;
+      const ratioValue = groups[keyGroup]?.ratio;
+      const keyMultiplier = typeof ratioValue === "number" && Number.isFinite(ratioValue)
+        ? ratioValue
+        : undefined;
+      const quota = Number(account.quota);
+      const usedQuota = Number(account.used_quota);
+      const hasQuota = Number.isFinite(quota);
+      const hasUsedQuota = Number.isFinite(usedQuota);
+
+      let groupText;
+      if (keyGroup === "auto") {
+        groupText = "Key 分组 auto，倍率动态";
+      } else if (keyMultiplier !== undefined) {
+        groupText = `Key 分组 ${keyGroup}`;
+      } else if (explicitKeyGroup) {
+        groupText = `Key 分组 ${keyGroup}，倍率未知`;
+      } else {
+        groupText = `Key 未指定分组，继承 ${keyGroup || "账户分组"}`;
+      }
+
+      return {
+        isValid: true,
+        planName: account.group || "默认套餐",
+        remaining: hasQuota ? quota / 500000 : undefined,
+        used: hasUsedQuota ? usedQuota / 500000 : undefined,
+        total: hasQuota && hasUsedQuota ? (quota + usedQuota) / 500000 : undefined,
+        keyMultiplier,
+        unit: "USD",
+        extra: groupText
+      };
+    }
+  };
+})()"#
+                .to_owned(),
+        },
+        ExtractorTemplate {
+            id: "sub2api".to_owned(),
+            name: "Sub2API".to_owned(),
+            script: r#"(() => {
+  const rawBaseUrl = params.baseUrl.replace(/\/+$/, "");
+  const baseUrl = /\/v1$/.test(rawBaseUrl) ? rawBaseUrl : `${rawBaseUrl}/v1`;
+  const headers = { "Authorization": `Bearer ${params.apiKey}` };
+
+  return {
+    requests: {
+      usage: {
+        url: `${baseUrl}/usage`,
+        method: "GET",
+        headers
+      },
+      billing: {
+        url: `${baseUrl}/sub2api/billing`,
+        method: "GET",
+        headers,
+        optional: true
+      }
+    },
+    extractor(responses, meta) {
+      const usage = responses.usage;
+      const billing = responses.billing;
+      if (!meta.usage?.ok) {
+        return {
+          isValid: false,
+          invalidMessage: usage?.error?.message ?? usage?.message ??
+            `HTTP ${meta.usage?.status ?? "未知"}`
+        };
+      }
+
+      const quota = usage?.quota ?? {};
+      const remaining = usage?.remaining ?? quota.remaining ?? usage?.balance;
+      const used = quota.used;
+      const total = quota.limit;
+      const keyMultiplier = meta.billing?.ok &&
+        billing?.object === "sub2api.key_billing" &&
+        Number.isFinite(billing.effective_rate_multiplier)
+          ? billing.effective_rate_multiplier
+          : undefined;
+
+      return {
+        isValid: usage?.isValid ?? true,
+        invalidMessage: usage?.invalidMessage,
+        planName: usage?.planName ??
+          (usage?.mode === "quota_limited" ? "Key 配额" : "钱包余额"),
+        remaining: Number.isFinite(remaining) ? remaining : undefined,
+        used: Number.isFinite(used) ? used : undefined,
+        total: Number.isFinite(total) ? total : undefined,
+        keyMultiplier,
+        unit: usage?.unit ?? quota.unit ?? "USD"
+      };
+    }
+  };
+})()"#
+                .to_owned(),
+        },
+    ]
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +461,33 @@ impl AppConfig {
             }
         }
 
+        if self.extractors.refresh_interval_seconds != 0
+            && !(15..=86_400).contains(&self.extractors.refresh_interval_seconds)
+        {
+            return Err(
+                "extractors.refresh_interval_seconds 必须为 0 或 15 到 86400 秒".to_owned(),
+            );
+        }
+        let mut template_ids = HashSet::new();
+        for template in &self.extractors.templates {
+            if template.id.trim().is_empty()
+                || !template
+                    .id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+            {
+                return Err(format!("提取器模板 id {:?} 无效", template.id));
+            }
+            if !template_ids.insert(template.id.clone()) {
+                return Err(format!("提取器模板 id {:?} 重复", template.id));
+            }
+            if template.name.trim().is_empty() {
+                return Err(format!("提取器模板 {} 的名称不能为空", template.id));
+            }
+            crate::extractor::validate_script(&template.script)
+                .map_err(|error| format!("提取器模板 {} 无效: {error}", template.name))?;
+        }
+
         let mut keys = HashSet::new();
         for key in &self.api_keys {
             if key.trim().is_empty() {
@@ -237,7 +500,7 @@ impl AppConfig {
 
         let mut ids = HashSet::new();
         for provider in &self.providers {
-            validate_provider(provider)?;
+            validate_provider(provider, &self.extractors.templates)?;
             if !ids.insert(provider.id.clone()) {
                 return Err(format!("提供商 id {:?} 重复", provider.id));
             }
@@ -246,7 +509,10 @@ impl AppConfig {
     }
 }
 
-fn validate_provider(provider: &ProviderConfig) -> Result<(), String> {
+fn validate_provider(
+    provider: &ProviderConfig,
+    extractor_templates: &[ExtractorTemplate],
+) -> Result<(), String> {
     if provider.id.is_empty()
         || !provider
             .id
@@ -278,6 +544,39 @@ fn validate_provider(provider: &ProviderConfig) -> Result<(), String> {
         ));
     }
     validate_proxy_url(&provider.id, &provider.proxy_url)?;
+
+    if provider.extractor.timeout_seconds == 0 || provider.extractor.timeout_seconds > 300 {
+        return Err(format!(
+            "提供商 {} 的提取器 timeout_seconds 必须在 1 到 300 之间",
+            provider.id
+        ));
+    }
+    for name in provider.extractor.params.keys() {
+        if !crate::extractor::valid_parameter_name(name) {
+            return Err(format!(
+                "提供商 {} 的提取器参数名 {:?} 无效",
+                provider.id, name
+            ));
+        }
+    }
+    if provider.extractor.enabled {
+        let script = if provider.extractor.template_id.trim().is_empty() {
+            &provider.extractor.script
+        } else {
+            extractor_templates
+                .iter()
+                .find(|template| template.id == provider.extractor.template_id)
+                .map(|template| &template.script)
+                .ok_or_else(|| {
+                    format!(
+                        "提供商 {} 引用了不存在的提取器模板 {}",
+                        provider.id, provider.extractor.template_id
+                    )
+                })?
+        };
+        crate::extractor::validate_script(script)
+            .map_err(|error| format!("提供商 {} 的提取器无效: {error}", provider.id))?;
+    }
 
     let mut aliases = HashSet::new();
     for mapping in &provider.models.mappings {

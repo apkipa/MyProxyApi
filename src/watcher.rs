@@ -80,6 +80,7 @@ async fn reload(state: &AppState) {
     *state.clients.write().await = clients;
     *state.config.write().await = next.clone();
     crate::model_catalog::spawn_incremental_refresh(state.clone(), previous.clone(), next.clone());
+    crate::extractor::spawn_incremental_refresh(state.clone(), previous.clone(), next.clone());
 
     if previous.server.listen != next.server.listen
         || previous.server.web_dir != next.server.web_dir

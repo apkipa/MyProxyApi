@@ -140,6 +140,15 @@ WebSocket 协议栈使用 yawc，并启用 RFC 7692 `permessage-deflate`。Ping/
 
 支持操作：`eq`、`ne`、`in`、`not_in`、`contains`、`starts_with`、`ends_with`、`gt`、`gte`、`lt`、`lte`、`exists`。省略 `op` 时使用 `eq`。
 
+任意条件节点也可以使用同步 JavaScript 布尔表达式，并继续嵌套在 `all` / `any` 中：
+
+```yaml
+when:
+  javascript: ctx.http.status === 429 || (ctx.timeout && ctx.attempt < 3)
+```
+
+脚本通过只读 `ctx` 访问与普通条件相同的 HTTP、提供商、请求、尝试次数、超时和错误信息。它不能访问文件、网络或环境变量，也不支持异步操作；单次执行限制为 5ms、64MiB 内存和 256KiB 栈。语法错误会阻止配置保存或加载，运行异常、超限和非布尔返回值按不匹配处理并写入日志。Web UI 的 JavaScript 条件编辑框提供问号帮助 Dialog，可查看完整字段表和示例。
+
 动作：
 
 - `short_failure`：固定等待 `interval_seconds` 后重试同一提供商，支持精确到毫秒的小数秒（例如 `0.25`）；总尝试达到 `max_attempts` 后标记长失败 `long_failure_seconds`。
@@ -161,6 +170,39 @@ WebSocket 协议栈使用 yawc，并启用 RFC 7692 `permessage-deflate`。Ping/
 `/v1/models` 使用与 Responses 请求相同的客户端 API Key 鉴权，响应为 OpenAI 兼容的 `object: "list"` 结构。被禁用、处于长失败或命中模型黑名单的提供商不会为目录贡献模型。
 
 管理 drawer 可以调用提供商的 `/v1/models` 拉取模型列表，也可以手动编辑映射。`models.excluded` 支持不区分大小写的 `*` 通配符。
+
+## 提供商信息提取器
+
+每个提供商可以选择设置页维护的提取器模板，或使用独立的自定义 JavaScript。默认提供“通用余额”“New API”和“Sub2API”模板。脚本格式参考 CC Switch 的用量查询，由脚本返回请求配置和响应提取函数：
+
+```javascript
+({
+  request: {
+    url: `${params.baseUrl}/user/balance`,
+    method: "GET",
+    headers: { Authorization: `Bearer ${params.apiKey}` }
+  },
+  extractor(response, meta) {
+    return {
+      balance: Number(response.balance),
+      keyMultiplier: Number(response.key_multiplier),
+      unit: "USD"
+    };
+  }
+})
+```
+
+`params.baseUrl`、`params.apiKey`、`params.providerId`、`params.providerName` 和 `params.proxyUrl` 自动取自提供商配置。Web UI 会静态识别其他 `params.xxx` 或 `params["xxx"]` 引用，并生成模板额外参数输入框；名称包含 key、token、secret、password 或 credential 的参数使用带 Eye 切换的密文样式。
+
+单请求使用 `request`。需要组合多个接口时使用 `requests: { name: request }`，所有具名请求并行发送，脚本通过 `responses.name` 和 `meta.name` 读取结果。请求项设置 `optional: true` 后，传输失败会写入对应的 `meta.name.error`，但不会中止其他请求。具名请求最多 8 项，所有解压响应体总计最多 8MiB。
+
+提取结果兼容 `isValid`、`invalidMessage`、`remaining`、`balance`、`unit`、`planName`、`total`、`used`、`extra`、`keyMultiplier`，也可以返回对象数组或其他自定义字段。结果、更新时间和最近错误只缓存在内存中。
+
+`extractors.refresh_interval_seconds` 控制统一后台刷新周期，默认为 300 秒；设为 `0` 关闭自动刷新，非零值范围为 15–86400 秒。配置热重载会通过通知重置调度周期，不轮询配置文件。提供商列表的单个和全局刷新按钮会立即执行相应提取器；编辑 drawer 中也可在提供商尚未保存时测试脚本。
+
+脚本只包含标准 ECMAScript 内建，不提供网络、文件、进程或环境变量 API。Rust 根据 `request` 或 `requests` 发出 HTTP 请求，并把解析后的响应与包含状态码、Header 和原始文本的元数据传给 `extractor`。单次脚本执行限制为 20ms、64MiB 内存和 256KiB 栈，缓存结果最多 100 项/256KiB。
+
+开启 `debug.capture_messages` 后，提取器会在内存中保留最近一次实际请求、响应 Header、解压后的完整响应体、脚本结果或执行错误。管理界面可从提供商卡片或测试区域查看并下载该记录；其中可能包含 API Key，关闭调试开关或重启程序后会清空。
 
 ## Zig / GLIBC 2.17 构建
 

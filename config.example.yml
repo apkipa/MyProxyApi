@@ -29,6 +29,12 @@ debug:
   message_limit: 20
   max_bytes_per_request: 33554432
 
+# 提取结果只缓存在内存中。0 表示关闭后台自动刷新。
+extractors:
+  refresh_interval_seconds: 300
+  # 省略 templates 时使用内置的“通用余额”“New API”和“Sub2API”模板。
+  # 也可以在 Web UI 设置页中编辑、删除或添加模板。
+
 # 规则从上到下检查，首条命中生效；全部未命中时原样透传上游错误。
 rules:
   - name: transient-http-or-timeout
@@ -61,6 +67,16 @@ rules:
       type: long_failure
       duration_seconds: 300
 
+  # JavaScript 条件是同步布尔表达式，也可以嵌套在 all/any 中。
+  # - name: scripted-overload
+  #   when:
+  #     javascript: ctx.http.status === 529 || ctx.error.message?.includes('overloaded')
+  #   action:
+  #     type: short_failure
+  #     interval_seconds: 1.0
+  #     max_attempts: 3
+  #     long_failure_seconds: 300
+
 providers: []
 
 # 提供商示例：
@@ -76,6 +92,12 @@ providers: []
 #     proxy_url: "" # 支持 http://、https://、socks5://、socks5h://、direct
 #     timeout_seconds: 300
 #     test_model: gpt-5
+#     extractor:
+#       enabled: false
+#       template_id: general-balance # 留空时使用下方自定义 script
+#       script: ""
+#       params: {} # 脚本中的额外 params.xxx 会由 Web UI 自动生成输入框
+#       timeout_seconds: 10
 #     models:
 #       # mappings 非空时同时作为白名单；from 是客户端模型，to 是上游模型。
 #       mappings:

@@ -4,6 +4,7 @@
   import { Toaster, toast } from 'svelte-sonner'
   import ConditionEditor from './ConditionEditor.svelte'
   import EditableCombobox from './EditableCombobox.svelte'
+  import ExtractorEditor from './ExtractorEditor.svelte'
   import ModelDiscoveryPanel from './ModelDiscoveryPanel.svelte'
   import RecentStatusBar from './RecentStatusBar.svelte'
   import SecretInput from './SecretInput.svelte'
@@ -23,6 +24,7 @@
     proxy_url: '',
     timeout_seconds: 300,
     test_model: '',
+    extractor: { enabled: false, template_id: '', script: '', params: {}, timeout_seconds: 10 },
     models: { mappings: [], excluded: [] }
   })
 
@@ -30,7 +32,7 @@
   let authenticated = false
   let loading = false
   let activeTab = 'providers'
-  let config = { rules: [], providers: [] }
+  let config = { extractors: { refresh_interval_seconds: 300, templates: [] }, rules: [], providers: [] }
   let stats = { gateway: {}, providers: [] }
   let history = []
   let logs = []
@@ -45,7 +47,9 @@
     session_affinity: { ttl_seconds: 86400 },
     history_limit: 1000,
     log_limit: 2000,
-    debug: { capture_messages: false, message_limit: 20, max_bytes_per_request: 33554432 }
+    debug: { capture_messages: false, message_limit: 20, max_bytes_per_request: 33554432 },
+    extractors: { refresh_interval_seconds: 300, templates: [] },
+    extractor_builtins: []
   }
   let settingsMode = 'structured'
   let rawConfig = ''
@@ -60,6 +64,9 @@
   let modelDiscoveryOpen = false
   let modelLoading = false
   let testModelLoading = false
+  let extractorTestLoading = false
+  let extractorTestDebug = null
+  let loadingExtractorDebugProvider = ''
   let refreshingProvider = ''
   let refreshingProviders = false
   let refreshingModelCatalog = false
@@ -71,6 +78,8 @@
   let providerJsonText = ''
   let providerJsonFilename = 'provider.json'
   let providerJsonDragging = false
+  let extractorTemplateModalOpen = false
+  let extractorTemplateSource = '__blank__'
   let logSearch = ''
   let pollTimer
   let lastRuntimeRefreshAt = 0
@@ -163,6 +172,7 @@
     ])
     config = {
       ...nextConfig,
+      extractors: nextConfig.extractors || { refresh_interval_seconds: 300, templates: [] },
       providers: nextConfig.providers.map(normalizeProviderView)
     }
     settings = {
@@ -175,6 +185,8 @@
         message_limit: nextSettings.debug?.message_limit ?? 20,
         max_bytes_per_request: nextSettings.debug?.max_bytes_per_request ?? 33554432
       },
+      extractors: nextSettings.extractors || { refresh_interval_seconds: 300, templates: [] },
+      extractor_builtins: nextSettings.extractor_builtins || [],
       management_key: '',
       api_keys: nextSettings.api_keys.map((entry) => ({ value: entry.value || '' }))
     }
@@ -231,6 +243,8 @@
     modelsLoaded = false
     modelDiscoveryOpen = false
     testModelLoading = false
+    extractorTestLoading = false
+    extractorTestDebug = null
     drawerOpen = true
   }
 
@@ -298,6 +312,7 @@
         proxy_url: typeof source.proxy_url === 'string' ? source.proxy_url : '',
         timeout_seconds: Number.isFinite(Number(source.timeout_seconds)) ? Number(source.timeout_seconds) : 300,
         test_model: typeof source.test_model === 'string' ? source.test_model : '',
+        extractor: normalizeExtractor(source.extractor),
         models: { mappings, excluded }
       }
       excludedText = excluded.join('\n')
@@ -305,6 +320,8 @@
       modelsLoaded = false
       modelDiscoveryOpen = false
       testModelLoading = false
+      extractorTestLoading = false
+      extractorTestDebug = null
       providerJsonModalOpen = false
       drawerOpen = true
     } catch (error) {
@@ -317,6 +334,7 @@
     draft = structuredClone(config.providers[index])
     draft.api_key = ''
     draft.models ||= { mappings: [], excluded: [] }
+    draft.extractor = normalizeExtractor(draft.extractor)
     draft.models.mappings ||= []
     draft.models.excluded ||= []
     excludedText = draft.models.excluded.join('\n')
@@ -324,6 +342,8 @@
     modelsLoaded = false
     modelDiscoveryOpen = false
     testModelLoading = false
+    extractorTestLoading = false
+    extractorTestDebug = null
     drawerOpen = true
   }
 
@@ -344,6 +364,7 @@
       const next = await api('/api/config', {
         method: 'PUT',
         body: JSON.stringify({
+          extractors: config.extractors,
           rules: config.rules,
           providers: config.providers.map((provider) => ({
             ...provider,
@@ -391,8 +412,10 @@
   async function refreshProvider(provider) {
     refreshingProvider = provider.id
     try {
+      const result = await api(`/api/providers/${encodeURIComponent(provider.id)}/refresh`, { method: 'POST' })
       stats = await api('/api/stats')
-      toast.success(`${providerLabel(provider)} 状态已刷新`)
+      if (result.enabled && !result.ok) toast.error(`${providerLabel(provider)} 提取失败：${result.error}`)
+      else toast.success(`${providerLabel(provider)} 状态已刷新`)
     } catch (error) {
       toast.error(error.message)
     } finally {
@@ -449,6 +472,7 @@
   async function refreshAllProviders() {
     refreshingProviders = true
     try {
+      const refresh = await api('/api/providers/refresh', { method: 'POST' })
       const [nextConfig, nextStats] = await Promise.all([
         api('/api/config'),
         api('/api/stats')
@@ -458,7 +482,8 @@
         providers: nextConfig.providers.map(normalizeProviderView)
       }
       stats = nextStats
-      toast.success('全部提供商状态已刷新')
+      if (refresh.failed) toast.warning(`状态已刷新，${refresh.failed} 个提取器失败`)
+      else toast.success('全部提供商状态已刷新')
     } catch (error) {
       toast.error(error.message)
     } finally {
@@ -539,6 +564,30 @@
     }
   }
 
+  async function testProviderExtractor() {
+    if (!draft.api_key?.trim() && !(editingIndex >= 0 && draft.api_key_set)) {
+      toast.error('请先填写 API Key')
+      return
+    }
+    extractorTestLoading = true
+    try {
+      const result = await api('/api/provider-extractor-test', {
+        method: 'POST',
+        body: JSON.stringify(draftConnectionPayload({ extractor: draft.extractor }))
+      })
+      extractorTestDebug = result.debug || null
+      if (!result.ok) {
+        toast.error(`提取失败：${result.error}${extractorTestDebug ? '；可查看调试信息' : ''}`)
+        return
+      }
+      toast.success(`提取成功：${extractorDataSummary(result.data) || '已返回有效结果'}`)
+    } catch (error) {
+      toast.error(error.message)
+    } finally {
+      extractorTestLoading = false
+    }
+  }
+
   function addMapping() {
     draft.models.mappings = [...draft.models.mappings, { from: '', to: '' }]
     draft = { ...draft }
@@ -593,6 +642,41 @@
     settings = { ...settings }
   }
 
+  const blankExtractorScript = `({
+  request: {
+    url: \`\${params.baseUrl}/user/balance\`,
+    method: "GET",
+    headers: { "Authorization": \`Bearer \${params.apiKey}\` }
+  },
+  extractor(response, meta) {
+    if (!meta.ok) return { isValid: false, invalidMessage: \`HTTP \${meta.status}\` };
+    const balance = response.balance ?? response.data?.balance;
+    return { balance: balance == null ? undefined : Number(balance), unit: "USD" };
+  }
+})`
+
+  function openExtractorTemplateModal() {
+    extractorTemplateSource = '__blank__'
+    extractorTemplateModalOpen = true
+  }
+
+  function addExtractorTemplate() {
+    const builtin = (settings.extractor_builtins || []).find((template) => template.id === extractorTemplateSource)
+    const template = {
+      id: crypto.randomUUID(),
+      name: builtin ? `${builtin.name} 副本` : '新提取器模板',
+      script: builtin?.script || blankExtractorScript
+    }
+    settings.extractors.templates = [...(settings.extractors.templates || []), template]
+    settings = { ...settings }
+    extractorTemplateModalOpen = false
+  }
+
+  function removeExtractorTemplate(index) {
+    settings.extractors.templates = settings.extractors.templates.filter((_, templateIndex) => templateIndex !== index)
+    settings = { ...settings }
+  }
+
   async function saveSettings() {
     const nextManagementKey = settings.management_key.trim()
     try {
@@ -605,6 +689,7 @@
           api_keys: settings.api_keys.map((entry) => ({ value: entry.value })),
           websocket: settings.websocket,
           debug: settings.debug,
+          extractors: settings.extractors,
           session_affinity: settings.session_affinity,
           history_limit: settings.history_limit,
           log_limit: settings.log_limit
@@ -620,6 +705,7 @@
       }
       settings = {
         ...next,
+        extractor_builtins: next.extractor_builtins || [],
         management_key: '',
         debug: {
           capture_messages: next.debug?.capture_messages ?? false,
@@ -628,6 +714,7 @@
         },
         api_keys: next.api_keys.map((entry) => ({ value: entry.value || '' }))
       }
+      config = { ...config, extractors: next.extractors }
       toast.success('设置已写入配置文件')
     } catch (error) {
       toast.error(error.message)
@@ -704,7 +791,18 @@
       name: provider.name === provider.id ? '' : provider.name,
       websockets: provider.websockets ?? true,
       compaction_replay: provider.compaction_replay ?? false,
+      extractor: normalizeExtractor(provider.extractor),
       api_key: ''
+    }
+  }
+
+  function normalizeExtractor(extractor) {
+    return {
+      enabled: extractor?.enabled ?? false,
+      template_id: extractor?.template_id || '',
+      script: extractor?.script || '',
+      params: { ...(extractor?.params || {}) },
+      timeout_seconds: Number(extractor?.timeout_seconds) || 10
     }
   }
 
@@ -728,6 +826,32 @@
     ]
     if (usage.usage_missing_requests) lines.push(`未上报 usage ${formatTokens(usage.usage_missing_requests)} 次`)
     return lines.join('\n')
+  }
+
+  function extractorDataSummary(data = []) {
+    if (!data?.length) return ''
+    const item = data[0] || {}
+    if (item.isValid === false) return item.invalidMessage || '账户无效'
+    const parts = []
+    if (item.planName) parts.push(item.planName)
+    if (Number.isFinite(item.balance)) parts.push(`余额 ${item.balance}${item.unit ? ` ${item.unit}` : ''}`)
+    else if (Number.isFinite(item.remaining)) parts.push(`剩余 ${item.remaining}${item.unit ? ` ${item.unit}` : ''}`)
+    if (Number.isFinite(item.keyMultiplier)) parts.push(`倍率 ${item.keyMultiplier}×`)
+    if (item.extra) parts.push(item.extra)
+    const known = new Set(['isValid', 'invalidMessage', 'balance', 'remaining', 'unit', 'planName', 'total', 'used', 'extra', 'keyMultiplier'])
+    for (const [name, value] of Object.entries(item)) {
+      if (!known.has(name) && ['string', 'number', 'boolean'].includes(typeof value)) parts.push(`${name} ${value}`)
+    }
+    if (data.length > 1) parts.push(`共 ${data.length} 项`)
+    return parts.join(' · ')
+  }
+
+  function extractorStatusText(snapshot = {}) {
+    if (snapshot.status === 'loading') return '正在提取…'
+    if (snapshot.status === 'error' && !snapshot.data?.length) return `提取失败：${snapshot.error || '未知错误'}`
+    const summary = extractorDataSummary(snapshot.data)
+    if (snapshot.status === 'error' && summary) return `${summary} · 刷新失败`
+    return summary
   }
 
   function formatRequestTokens(request, field) {
@@ -756,8 +880,27 @@
     }
   }
 
+  function showDebugCapture(capture) {
+    if (!capture) return
+    debugCapture = capture
+    debugMessageIndex = 0
+    debugCaptureModalOpen = true
+  }
+
+  async function openProviderExtractorDebug(provider) {
+    loadingExtractorDebugProvider = provider.id
+    try {
+      showDebugCapture(await api(`/api/providers/${provider.id}/extractor-debug`))
+    } catch (error) {
+      toast.error(error.message)
+      await refreshRuntime()
+    } finally {
+      loadingExtractorDebugProvider = ''
+    }
+  }
+
   function debugDirectionLabel(direction) {
-    return ({ client_to_proxy: '客户端请求', proxy_to_upstream: '上游请求', upstream_to_proxy: '上游响应', proxy_to_client: '客户端响应' })[direction] || direction
+    return ({ client_to_proxy: '客户端请求', proxy_to_upstream: '上游请求', upstream_to_proxy: '上游响应', proxy_to_client: '客户端响应', extractor: '提取器' })[direction] || direction
   }
 
   function debugKindLabel(kind) {
@@ -772,7 +915,13 @@
       websocket_text: 'WebSocket Text',
       websocket_binary: 'WebSocket Binary',
       response: 'HTTP 响应',
-      transport_error: '传输错误'
+      transport_error: '传输错误',
+      extractor_request: '提取器请求',
+      extractor_response_headers: '提取器响应头',
+      extractor_response: '提取器响应',
+      extractor_result: '脚本提取结果',
+      extractor_error: '提取器错误',
+      extractor_request_error: '可选请求错误'
     })[kind] || kind
   }
 
@@ -788,7 +937,9 @@
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
-    link.download = `request-${debugCapture.request_id}-messages.json`
+    link.download = debugCapture.transport === 'extractor'
+      ? 'extractor-debug.json'
+      : `request-${debugCapture.request_id}-messages.json`
     link.click()
     URL.revokeObjectURL(url)
   }
@@ -856,6 +1007,7 @@
             <div class="provider-main">
               <div class="provider-title"><strong>{providerLabel(provider)}</strong></div>
               <div class="muted truncate">{provider.base_url}</div>
+              {#if provider.extractor?.enabled && extractorStatusText(runtime.extractor)}<div class:error-text={runtime.extractor?.status === 'error'} class="extractor-summary truncate" title={extractorStatusText(runtime.extractor)}>{extractorStatusText(runtime.extractor)}</div>{/if}
             </div>
             <div class="priority"><span>优先级</span><strong>{provider.priority}</strong></div>
             <div class="provider-stat" title={tokenUsageTitle(runtime)}><span>调用 / Token</span><strong>{runtime.attempts || 0} / {formatTokens(runtime.total_tokens)}</strong></div>
@@ -869,6 +1021,7 @@
             <span class:danger={runtime.health === 'long_failed'} class:off={runtime.health === 'disabled'} class="status">{healthLabel(runtime.health)}</span>
             <div class="provider-actions">
               {#if runtime.health === 'long_failed'}<button class="provider-icon-button" aria-label="恢复提供商" title="清除长失败状态" on:click={() => recover(provider.id)}><RotateCcw size={16} /></button>{/if}
+              {#if runtime.extractor?.debug_available}<button class="provider-icon-button" aria-label="查看提取器调试信息" title="查看提取器调试信息" disabled={loadingExtractorDebugProvider === provider.id} on:click={() => openProviderExtractorDebug(provider)}>{#if loadingExtractorDebugProvider === provider.id}<LoaderCircle class="spin-icon" size={16} />{:else}<Bug size={16} />{/if}</button>{/if}
               <button class="provider-icon-button" aria-label="刷新提供商状态" title="刷新提供商状态" disabled={refreshingProviders || refreshingProvider === provider.id} on:click={() => refreshProvider(provider)}><span class="icon-frame" class:spin-icon={refreshingProvider === provider.id}><RefreshCw size={16} /></span></button>
               <button class="provider-icon-button" aria-label="复制提供商" title="复制副本" disabled={copyingProvider === provider.id} on:click={() => copyProvider(provider)}>{#if copyingProvider === provider.id}<LoaderCircle class="spin-icon" size={16} />{:else}<Copy size={16} />{/if}</button>
               <button class="provider-icon-button" aria-label="导出提供商 JSON" title="导出 JSON" disabled={exportingProvider === provider.id} on:click={() => exportProvider(provider)}>{#if exportingProvider === provider.id}<LoaderCircle class="spin-icon" size={16} />{:else}<FileDown size={16} />{/if}</button>
@@ -1033,6 +1186,7 @@
               <button type="button" class:checked={settings.debug.capture_messages} class="switch" aria-label="记录完整消息体" aria-pressed={settings.debug.capture_messages} on:click={() => { settings.debug.capture_messages = !settings.debug.capture_messages; settings = { ...settings } }}><span></span></button>
             </div>
             {#if settings.debug.capture_messages}
+              <p class="settings-note">完整调试信息仅保存在内存中；提取器调试会包含实际请求 Header、请求体和响应体，可能含 API Key。</p>
               <label>保留请求数量<input type="number" min="1" max="10000" bind:value={settings.debug.message_limit} /></label>
               <label>单请求最大字节数<input type="number" min="1" max="268435456" bind:value={settings.debug.max_bytes_per_request} /></label>
             {/if}
@@ -1052,6 +1206,30 @@
               <span class="icon-frame" class:spin-icon={refreshingModelCatalog}><RefreshCw size={16} /></span>
               完整刷新
             </button>
+          </section>
+
+          <section class="settings-card">
+            <h3>提取器刷新</h3>
+            <label>统一刷新周期（秒）<input type="number" min="0" max="86400" bind:value={settings.extractors.refresh_interval_seconds} /></label>
+            <p class="settings-note">设为 0 关闭后台自动刷新；非零时最少 15 秒。结果与最近错误仅缓存在内存中。</p>
+          </section>
+
+          <section class="settings-card wide">
+            <div class="subhead"><div><h3>提取器模板</h3><p>提供商可以引用这里的模板；模板 ID 自动维护且不需要手工填写。</p></div><button class="quiet compact" on:click={openExtractorTemplateModal}>添加模板</button></div>
+            <div class="extractor-template-list">
+              {#each settings.extractors.templates as template, index (template.id)}
+                <details class="extractor-template-card">
+                  <summary><strong>{template.name || '未命名模板'}</strong><span>JavaScript</span></summary>
+                  <div class="extractor-template-body">
+                    <label>模板名称<input bind:value={template.name} placeholder="模板名称" /></label>
+                    <label>模板脚本<textarea class="extractor-template-script" bind:value={template.script} spellcheck="false" autocomplete="off"></textarea></label>
+                    <button class="danger-button compact template-delete" on:click={() => removeExtractorTemplate(index)}>删除模板</button>
+                  </div>
+                </details>
+              {:else}
+                <div class="empty compact-empty">没有模板，提供商仍可使用自定义 JavaScript。</div>
+              {/each}
+            </div>
           </section>
         </div>
       {:else}
@@ -1098,6 +1276,16 @@
           </div>
         </div>
 
+        <ExtractorEditor
+          extractor={draft.extractor}
+          templates={config.extractors?.templates || []}
+          testing={extractorTestLoading}
+          debugAvailable={!!extractorTestDebug}
+          onChange={(next) => { draft.extractor = next; draft = { ...draft } }}
+          onTest={testProviderExtractor}
+          onDebug={() => showDebugCapture(extractorTestDebug)}
+        />
+
         <div class="subhead">
           <div><h3>模型映射</h3><p>为空时接受所有模型；非空时即为白名单。</p></div>
           <button class="quiet compact model-discovery-trigger" disabled={modelLoading || !draft.base_url.trim() || (!draft.api_key.trim() && !(editingIndex >= 0 && draft.api_key_set))} on:click={openModelDiscovery}><Download size={14} />获取模型</button>
@@ -1123,6 +1311,32 @@
       </div>
       <div class="drawer-foot">{#if editingIndex >= 0}<button class="danger-button drawer-action" on:click={removeProvider}>删除</button>{/if}<span></span><button class="quiet drawer-action" on:click={() => drawerOpen = false}>取消</button><button class="primary drawer-action" on:click={saveDrawer}>保存</button></div>
     </aside>
+  {/if}
+
+  {#if extractorTemplateModalOpen}
+    <button class="modal-backdrop" aria-label="关闭添加模板弹窗" on:click={() => extractorTemplateModalOpen = false}></button>
+    <dialog open class="template-source-modal" aria-labelledby="template-source-title">
+      <header class="json-modal-head">
+        <h2 id="template-source-title">添加提取器模板</h2>
+        <button class="icon" aria-label="关闭添加模板弹窗" on:click={() => extractorTemplateModalOpen = false}><X size={20} /></button>
+      </header>
+      <div class="template-source-body">
+        <label>模板来源
+          <select bind:value={extractorTemplateSource}>
+            <option value="__blank__">空白自定义模板</option>
+            {#each settings.extractor_builtins || [] as builtin}
+              <option value={builtin.id}>{builtin.name}</option>
+            {/each}
+          </select>
+        </label>
+        <p>内置模板会复制为新的独立模板，可以自由修改，不会影响内置版本。</p>
+      </div>
+      <footer class="json-modal-foot">
+        <span></span><span></span>
+        <button class="quiet modal-action" on:click={() => extractorTemplateModalOpen = false}>取消</button>
+        <button class="primary modal-action" on:click={addExtractorTemplate}>创建模板</button>
+      </footer>
+    </dialog>
   {/if}
 
   {#if providerJsonModalOpen}
@@ -1172,7 +1386,7 @@
     <button class="modal-backdrop" aria-label="关闭调试消息弹窗" on:click={() => debugCaptureModalOpen = false}></button>
     <dialog open class="debug-modal" aria-labelledby="debug-message-title">
       <header class="json-modal-head">
-        <h2 id="debug-message-title">请求 #{debugCapture.request_id} 完整消息</h2>
+        <h2 id="debug-message-title">{debugCapture.transport === 'extractor' ? '提取器完整调试信息' : `请求 #${debugCapture.request_id} 完整消息`}</h2>
         <button class="icon" aria-label="关闭调试消息弹窗" on:click={() => debugCaptureModalOpen = false}><X size={20} /></button>
       </header>
       <div class="debug-modal-body">

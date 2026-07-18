@@ -1,6 +1,7 @@
 mod admin;
 mod config;
 mod debug_capture;
+mod extractor;
 mod managed_websocket;
 mod memory_log;
 mod model;
@@ -24,7 +25,7 @@ use std::env;
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
 use tower_http::compression::{CompressionLayer, CompressionLevel};
 use tower_http::decompression::RequestDecompressionLayer;
@@ -66,12 +67,15 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         config: Arc::new(RwLock::new(config)),
         clients: Arc::new(RwLock::new(clients)),
         model_catalog: Arc::new(model_catalog::ModelCatalogStore::default()),
+        extractor_refresh_notify: Arc::new(Notify::new()),
         config_update_lock: Arc::new(Mutex::new(())),
         runtime,
     };
 
     watcher::spawn(state.clone())?;
     model_catalog::spawn_full_refresh(state.clone());
+    extractor::spawn_full_refresh(state.clone());
+    extractor::spawn_scheduler(state.clone());
 
     let mut api = Router::new().route("/health", get(admin::health));
 
@@ -96,11 +100,18 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             .route("/stats", get(admin::get_stats))
             .route("/history", get(admin::get_history))
             .route("/debug/messages/{id}", get(admin::get_debug_messages))
+            .route(
+                "/providers/{id}/extractor-debug",
+                get(admin::get_extractor_debug),
+            )
             .route("/logs", get(admin::get_logs))
             .route("/provider-models", post(admin::fetch_models_from_input))
             .route("/provider-test", post(admin::test_provider))
+            .route("/provider-extractor-test", post(admin::test_extractor))
             .route("/models/refresh", post(admin::refresh_model_catalog))
+            .route("/providers/refresh", post(admin::refresh_providers))
             .route("/providers/{id}/recover", post(admin::recover_provider))
+            .route("/providers/{id}/refresh", post(admin::refresh_provider))
             .route("/providers/{id}/models", post(admin::fetch_models))
             .route("/providers/{id}/copy", post(admin::copy_provider))
             .route("/providers/{id}/export", get(admin::export_provider));

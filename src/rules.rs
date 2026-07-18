@@ -1,9 +1,19 @@
 use axum::http::HeaderMap;
+use rquickjs::{CatchResultExt, Context, Function, Runtime};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use serde_yaml::Value;
-use std::time::Duration;
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_LONG_FAILURE_SECONDS: u64 = 300;
+const JAVASCRIPT_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+const JAVASCRIPT_STACK_LIMIT: usize = 256 * 1024;
+const JAVASCRIPT_TIME_LIMIT: Duration = Duration::from_millis(5);
+
+thread_local! {
+    static JAVASCRIPT_RUNTIME: RefCell<Option<Result<Runtime, String>>> = const { RefCell::new(None) };
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Rule {
@@ -18,6 +28,7 @@ pub enum Condition {
     Constant(bool),
     All { all: Vec<Condition> },
     Any { any: Vec<Condition> },
+    JavaScript { javascript: String },
     Predicate(Predicate),
 }
 
@@ -106,7 +117,7 @@ enum FactValue<'a> {
 
 impl Rule {
     pub fn matches(&self, facts: &FailureFacts<'_>) -> bool {
-        self.when.matches(facts)
+        self.when.matches(facts, &self.name)
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -161,11 +172,22 @@ impl RuleAction {
 }
 
 impl Condition {
-    fn matches(&self, facts: &FailureFacts<'_>) -> bool {
+    fn matches(&self, facts: &FailureFacts<'_>, rule_name: &str) -> bool {
         match self {
             Self::Constant(value) => *value,
-            Self::All { all } => !all.is_empty() && all.iter().all(|item| item.matches(facts)),
-            Self::Any { any } => !any.is_empty() && any.iter().any(|item| item.matches(facts)),
+            Self::All { all } => {
+                !all.is_empty() && all.iter().all(|item| item.matches(facts, rule_name))
+            }
+            Self::Any { any } => {
+                !any.is_empty() && any.iter().any(|item| item.matches(facts, rule_name))
+            }
+            Self::JavaScript { javascript } => match evaluate_javascript(javascript, facts) {
+                Ok(matched) => matched,
+                Err(error) => {
+                    tracing::warn!(rule = %rule_name, %error, "javascript failure condition evaluation failed");
+                    false
+                }
+            },
             Self::Predicate(predicate) => predicate.matches(facts),
         }
     }
@@ -189,6 +211,7 @@ impl Condition {
                     condition.validate()?;
                 }
             }
+            Self::JavaScript { javascript } => validate_javascript(javascript)?,
             Self::Predicate(predicate) => predicate.validate()?,
         }
         Ok(())
@@ -350,4 +373,118 @@ fn yaml_number(value: &Value) -> Option<f64> {
         .map(|value| value as f64)
         .or_else(|| value.as_u64().map(|value| value as f64))
         .or_else(|| value.as_f64())
+}
+
+fn validate_javascript(source: &str) -> Result<(), String> {
+    if source.trim().is_empty() {
+        return Err("JavaScript 条件不能为空".to_owned());
+    }
+    with_javascript_runtime(|runtime| {
+        let context = Context::full(runtime)
+            .map_err(|error| format!("创建 JavaScript 上下文失败: {error}"))?;
+        context.with(|context| {
+            context
+                .eval::<Function<'_>, _>(format!("ctx => (\n{source}\n)"))
+                .catch(&context)
+                .map(|_| ())
+                .map_err(|error| format!("JavaScript 条件语法错误: {error}"))
+        })
+    })
+}
+
+fn evaluate_javascript(source: &str, facts: &FailureFacts<'_>) -> Result<bool, String> {
+    let facts = serde_json::to_string(&javascript_facts(facts))
+        .map_err(|error| format!("序列化 JavaScript 条件上下文失败: {error}"))?;
+    let facts = serde_json::to_string(&facts)
+        .map_err(|error| format!("编码 JavaScript 条件上下文失败: {error}"))?;
+    with_javascript_runtime(|runtime| {
+        let started = Instant::now();
+        runtime.set_interrupt_handler(Some(Box::new(move || {
+            started.elapsed() >= JAVASCRIPT_TIME_LIMIT
+        })));
+        let result = (|| {
+            let context = Context::full(runtime)
+                .map_err(|error| format!("创建 JavaScript 上下文失败: {error}"))?;
+            context.with(|context| {
+                let script = format!(
+                    "(() => {{\n\
+                     'use strict';\n\
+                     const deepFreeze = value => {{\n\
+                       if (value && typeof value === 'object' && !Object.isFrozen(value)) {{\n\
+                         Object.freeze(value);\n\
+                         for (const key of Reflect.ownKeys(value)) deepFreeze(value[key]);\n\
+                       }}\n\
+                       return value;\n\
+                     }};\n\
+                     const ctx = deepFreeze(JSON.parse({facts}));\n\
+                     return (\n{source}\n);\n\
+                     }})()"
+                );
+                context
+                    .eval::<bool, _>(script)
+                    .catch(&context)
+                    .map_err(|error| format!("JavaScript 条件执行失败: {error}"))
+            })
+        })();
+        runtime.set_interrupt_handler(None);
+        result
+    })
+}
+
+fn with_javascript_runtime<T>(
+    callback: impl FnOnce(&Runtime) -> Result<T, String>,
+) -> Result<T, String> {
+    JAVASCRIPT_RUNTIME.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let runtime = slot.get_or_insert_with(|| {
+            let runtime =
+                Runtime::new().map_err(|error| format!("创建 JavaScript Runtime 失败: {error}"))?;
+            runtime.set_memory_limit(JAVASCRIPT_MEMORY_LIMIT);
+            runtime.set_max_stack_size(JAVASCRIPT_STACK_LIMIT);
+            Ok(runtime)
+        });
+        match runtime {
+            Ok(runtime) => callback(runtime),
+            Err(error) => Err(error.clone()),
+        }
+    })
+}
+
+fn javascript_facts(facts: &FailureFacts<'_>) -> JsonValue {
+    let mut headers = JsonMap::new();
+    if let Some(source) = facts.headers {
+        for (name, value) in source {
+            if let Ok(value) = value.to_str() {
+                headers.insert(
+                    name.as_str().to_owned(),
+                    JsonValue::String(value.to_owned()),
+                );
+            }
+        }
+    }
+    json!({
+        "http": {
+            "status": facts.status,
+            "body": facts.http_body,
+            "headers": headers,
+        },
+        "provider": {
+            "id": facts.provider_id,
+            "name": facts.provider_name,
+            "base_url": facts.provider_base_url,
+            "priority": facts.provider_priority,
+        },
+        "request": {
+            "model": facts.model,
+            "stream": facts.stream,
+        },
+        "attempt": facts.attempt,
+        "timeout": facts.error_kind == "timeout",
+        "error": {
+            "kind": facts.error_kind,
+            "code": facts.error_code,
+            "type": facts.error_type,
+            "message": facts.error_message,
+        },
+    })
 }
