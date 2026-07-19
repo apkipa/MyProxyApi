@@ -3,6 +3,7 @@ mod config;
 mod debug_capture;
 mod extractor;
 mod managed_websocket;
+mod management_auth;
 mod memory_log;
 mod model;
 mod model_catalog;
@@ -17,6 +18,7 @@ mod websocket;
 
 use axum::extract::DefaultBodyLimit;
 use axum::http::{Extensions, HeaderMap, StatusCode, Version};
+use axum::middleware;
 use axum::routing::{get, post};
 use axum::Router;
 use config::load_or_create;
@@ -70,6 +72,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         model_catalog: Arc::new(model_catalog::ModelCatalogStore::default()),
         extractor_refresh_notify: Arc::new(Notify::new()),
         config_update_lock: Arc::new(Mutex::new(())),
+        management_auth: Arc::new(management_auth::ManagementAuthLimiter::new()),
         runtime,
     };
 
@@ -88,7 +91,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 "web directory does not exist; build the Svelte app first"
             );
         }
-        api = api
+        let management = Router::new()
             .route("/admin/login", post(admin::login))
             .route("/config", get(admin::get_config).put(admin::put_config))
             .route(
@@ -116,7 +119,12 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             .route("/providers/{id}/refresh", post(admin::refresh_provider))
             .route("/providers/{id}/models", post(admin::fetch_models))
             .route("/providers/{id}/copy", post(admin::copy_provider))
-            .route("/providers/{id}/export", get(admin::export_provider));
+            .route("/providers/{id}/export", get(admin::export_provider))
+            .route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                admin::management_auth_guard,
+            ));
+        api = api.merge(management);
     }
 
     let mut app = Router::new()
@@ -153,7 +161,11 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         "myproxyapi started"
     );
     let listener = tokio::net::TcpListener::bind(&listen).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 

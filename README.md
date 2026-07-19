@@ -16,6 +16,7 @@
 - 有序规则、首条命中，支持嵌套 `all` / `any`；未命中时透传原始错误。
 - 提供商启用开关、独立 HTTP/HTTPS/SOCKS5 代理、模型白名单映射和通配符黑名单。
 - 管理密钥为空时不注册 Web UI 和管理 API。
+- 管理 API 按客户端 IP 统计失败认证；连续失败 5 次后封禁 30 分钟，成功认证会清零。仅当 TCP 来源为本机回环地址时才信任 `CF-Connecting-IP`、`X-Forwarded-For` 或 `X-Real-IP`，适配本机 Cloudflare Tunnel，同时避免公网直连伪造代理头。
 - 多个客户端 API Key，权限完全一致。
 - Web UI 可查看提供商状态、token 统计、最近请求和内存日志。
 - 可选调试开关在内存中保留最近请求的完整 HTTP/SSE/WebSocket 消息，并从请求页按需查看或下载。

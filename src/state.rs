@@ -1,6 +1,7 @@
 use crate::config::{AppConfig, ProviderConfig};
 use crate::debug_capture::{DebugCapture, DebugCaptureBuilder};
 use crate::extractor::{ExtractedInfo, ExtractorSnapshot};
+use crate::management_auth::ManagementAuthLimiter;
 use crate::model_catalog::ModelCatalogStore;
 use reqwest::header::HeaderMap;
 use reqwest::redirect::Policy;
@@ -24,6 +25,7 @@ pub struct AppState {
     pub model_catalog: Arc<ModelCatalogStore>,
     pub extractor_refresh_notify: Arc<Notify>,
     pub config_update_lock: Arc<Mutex<()>>,
+    pub management_auth: Arc<ManagementAuthLimiter>,
     pub runtime: Arc<RuntimeStore>,
 }
 

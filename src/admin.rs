@@ -3,19 +3,23 @@ use crate::config::{
     ModelMapping, ProviderConfig, ProviderExtractorConfig, ProviderModels,
 };
 use crate::extractor;
+use crate::management_auth::{self, AuthResult};
 use crate::model_catalog::{self, ModelFetchError, ProviderModelRefresh};
 use crate::rules::Rule;
 use crate::state::{
     build_provider_client, build_provider_clients, provider_by_id, AppState, GatewayStats,
     ProviderSnapshot,
 };
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::http::header::RETRY_AFTER;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -216,29 +220,50 @@ struct ProviderStatsView {
     runtime: ProviderSnapshot,
 }
 
-pub async fn login(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    match require_management(&state, &headers).await {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(response) => response,
+pub async fn login() -> Response {
+    Json(json!({ "ok": true })).into_response()
+}
+
+pub async fn management_auth_guard(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let client_ip = management_auth::client_ip(peer, request.headers());
+    let provided = provided_management_key(request.headers()).map(str::to_owned);
+    let expected = state.config.read().await.management.key.clone();
+    match state
+        .management_auth
+        .authenticate(client_ip, provided.as_deref(), &expected)
+    {
+        AuthResult::Allowed => next.run(request).await,
+        AuthResult::Invalid => {
+            tracing::warn!(%client_ip, "management authentication failed");
+            api_error(StatusCode::UNAUTHORIZED, "管理密钥无效".to_owned())
+        }
+        AuthResult::Blocked(remaining) => {
+            let retry_after = remaining.as_secs().max(1);
+            tracing::warn!(%client_ip, retry_after, "management client is rate limited");
+            let mut response = api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("登录失败次数过多，请在 {retry_after} 秒后重试"),
+            );
+            if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {
+                response.headers_mut().insert(RETRY_AFTER, value);
+            }
+            response
+        }
+        AuthResult::Disabled => api_error(StatusCode::NOT_FOUND, "Not Found".to_owned()),
     }
 }
 
-pub async fn get_config(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
+pub async fn get_config(State(state): State<AppState>) -> Response {
     let config = state.config.read().await.clone();
     Json(config_view(&config)).into_response()
 }
 
-pub async fn put_config(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(input): Json<ConfigInput>,
-) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
+pub async fn put_config(State(state): State<AppState>, Json(input): Json<ConfigInput>) -> Response {
     let _update_guard = state.config_update_lock.lock().await;
     let current = state.config.read().await.clone();
     let previous = current.clone();
@@ -338,22 +363,15 @@ pub async fn put_config(
     Json(config_view(&next)).into_response()
 }
 
-pub async fn get_settings(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
+pub async fn get_settings(State(state): State<AppState>) -> Response {
     let config = state.config.read().await.clone();
     Json(settings_view(&state, &config)).into_response()
 }
 
 pub async fn put_settings(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(input): Json<SettingsInput>,
 ) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
     let _update_guard = state.config_update_lock.lock().await;
     let current = state.config.read().await.clone();
     let previous = current.clone();
@@ -421,10 +439,7 @@ pub async fn put_settings(
     Json(settings_view(&state, &next)).into_response()
 }
 
-pub async fn get_raw_config(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
+pub async fn get_raw_config(State(state): State<AppState>) -> Response {
     match tokio::fs::read_to_string(state.config_path.as_ref()).await {
         Ok(content) => Json(RawConfigView {
             path: state.config_path.display().to_string(),
@@ -440,12 +455,8 @@ pub async fn get_raw_config(State(state): State<AppState>, headers: HeaderMap) -
 
 pub async fn put_raw_config(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(input): Json<RawConfigInput>,
 ) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
     let _update_guard = state.config_update_lock.lock().await;
     let current = state.config.read().await.clone();
     let next = match serde_yaml::from_str::<AppConfig>(&input.content) {
@@ -489,10 +500,7 @@ pub async fn put_raw_config(
     .into_response()
 }
 
-pub async fn get_stats(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
+pub async fn get_stats(State(state): State<AppState>) -> Response {
     let config = state.config.read().await.clone();
     let snapshot = state.runtime.snapshot().await;
     let mut providers: Vec<_> = config
@@ -532,21 +540,11 @@ pub async fn get_stats(State(state): State<AppState>, headers: HeaderMap) -> Res
     .into_response()
 }
 
-pub async fn get_history(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
+pub async fn get_history(State(state): State<AppState>) -> Response {
     Json(state.runtime.history().await).into_response()
 }
 
-pub async fn get_debug_messages(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<u64>,
-) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
+pub async fn get_debug_messages(State(state): State<AppState>, Path(id): Path<u64>) -> Response {
     match state.runtime.debug_capture(id).await {
         Some(capture) => Json(capture).into_response(),
         None => api_error(StatusCode::NOT_FOUND, "该请求没有可用的调试消息".to_owned()),
@@ -555,12 +553,8 @@ pub async fn get_debug_messages(
 
 pub async fn get_extractor_debug(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
     match state.runtime.extractor_debug(&id).await {
         Some(capture) => Json(capture).into_response(),
         None => api_error(
@@ -570,21 +564,11 @@ pub async fn get_extractor_debug(
     }
 }
 
-pub async fn get_logs(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
+pub async fn get_logs(State(state): State<AppState>) -> Response {
     Json(state.runtime.logs()).into_response()
 }
 
-pub async fn recover_provider(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
+pub async fn recover_provider(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let exists = {
         let config = state.config.read().await;
         provider_by_id(&config, &id).is_some()
@@ -596,21 +580,11 @@ pub async fn recover_provider(
     Json(json!({ "ok": true })).into_response()
 }
 
-pub async fn refresh_model_catalog(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
+pub async fn refresh_model_catalog(State(state): State<AppState>) -> Response {
     Json(model_catalog::refresh_all(&state).await).into_response()
 }
 
-pub async fn copy_provider(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
+pub async fn copy_provider(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let _update_guard = state.config_update_lock.lock().await;
     let current = state.config.read().await.clone();
     let Some(index) = current
@@ -650,14 +624,7 @@ pub async fn copy_provider(
     Json(config_view(&next)).into_response()
 }
 
-pub async fn export_provider(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
+pub async fn export_provider(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let config = state.config.read().await;
     let Some(provider) = provider_by_id(&config, &id) else {
         return api_error(StatusCode::NOT_FOUND, "提供商不存在".to_owned());
@@ -689,14 +656,7 @@ pub async fn export_provider(
     .into_response()
 }
 
-pub async fn fetch_models(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
+pub async fn fetch_models(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let exists = state
         .config
         .read()
@@ -721,12 +681,8 @@ pub async fn fetch_models(
 
 pub async fn fetch_models_from_input(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(input): Json<ModelFetchInput>,
 ) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
     let provider = match draft_provider(
         &state,
         input.id,
@@ -750,12 +706,8 @@ pub async fn fetch_models_from_input(
 
 pub async fn test_provider(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(input): Json<ProviderTestInput>,
 ) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
     let model = input.model.trim().to_owned();
     if model.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "请填写测试模型".to_owned());
@@ -842,12 +794,8 @@ pub async fn test_provider(
 
 pub async fn test_extractor(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(input): Json<ExtractorTestInput>,
 ) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
     let provider = match draft_provider(
         &state,
         input.id,
@@ -921,21 +869,11 @@ pub async fn test_extractor(
     }
 }
 
-pub async fn refresh_provider(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
+pub async fn refresh_provider(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     Json(extractor::refresh_provider(&state, &id).await).into_response()
 }
 
-pub async fn refresh_providers(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_management(&state, &headers).await {
-        return response;
-    }
+pub async fn refresh_providers(State(state): State<AppState>) -> Response {
     Json(extractor::refresh_all(&state).await).into_response()
 }
 
@@ -1006,11 +944,7 @@ pub async fn health() -> impl IntoResponse {
     }))
 }
 
-async fn require_management(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
-    let key = state.config.read().await.management.key.clone();
-    if key.is_empty() {
-        return Err(api_error(StatusCode::NOT_FOUND, "Not Found".to_owned()));
-    }
+fn provided_management_key(headers: &HeaderMap) -> Option<&str> {
     let bearer = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
@@ -1021,14 +955,7 @@ async fn require_management(state: &AppState, headers: &HeaderMap) -> Result<(),
         .get("x-management-key")
         .and_then(|value| value.to_str().ok())
         .map(str::trim);
-    if bearer.or(management_key) == Some(key.as_str()) {
-        Ok(())
-    } else {
-        Err(api_error(
-            StatusCode::UNAUTHORIZED,
-            "管理密钥无效".to_owned(),
-        ))
-    }
+    bearer.or(management_key)
 }
 
 fn config_view(config: &AppConfig) -> ConfigView {
