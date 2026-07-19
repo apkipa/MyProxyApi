@@ -127,25 +127,41 @@ async fn handle_passthrough_socket(
     let mut candidates = Vec::new();
 
     for (index, provider) in config.providers.iter().enumerate() {
-        if !provider.enabled
-            || !provider.websockets
-            || !state.runtime.provider_available(&provider.id).await
-        {
+        if !provider.enabled || !provider.websockets {
             continue;
         }
         if let Some(upstream_model) = resolve_upstream_model(provider, &model) {
             candidates.push(Candidate {
+                effective_priority: f64::from(provider.priority),
                 provider: provider.clone(),
                 upstream_model,
                 config_index: index,
             });
         }
     }
+    let priorities = state
+        .runtime
+        .provider_routing_priorities(
+            candidates
+                .iter()
+                .map(|candidate| (candidate.provider.id.as_str(), candidate.effective_priority)),
+        )
+        .await;
+    let mut priorities = priorities.into_iter();
+    candidates.retain_mut(|candidate| {
+        let priority = priorities
+            .next()
+            .expect("routing priority count matches candidates");
+        let Some(priority) = priority else {
+            return false;
+        };
+        candidate.effective_priority = priority;
+        true
+    });
     candidates.sort_by(|left, right| {
         right
-            .provider
-            .priority
-            .cmp(&left.provider.priority)
+            .effective_priority
+            .total_cmp(&left.effective_priority)
             .then_with(|| {
                 let left_sticky = sticky.as_deref() == Some(left.provider.id.as_str());
                 let right_sticky = sticky.as_deref() == Some(right.provider.id.as_str());
@@ -1579,6 +1595,7 @@ fn value_as_string(value: &Value) -> Option<String> {
 }
 
 struct Candidate {
+    effective_priority: f64,
     provider: ProviderConfig,
     upstream_model: String,
     config_index: usize,

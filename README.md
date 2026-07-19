@@ -105,8 +105,8 @@ WebSocket 协议栈使用 yawc，并启用 RFC 7692 `permessage-deflate`。Ping/
 候选提供商依次经过以下处理：
 
 1. 排除手动禁用、处于长失败、模型不匹配或命中黑名单的提供商。
-2. 按 `priority` 降序排列。
-3. 仅在优先级相同时，把会话上次由 Responses 选中的提供商放在前面。
+2. 高级优先级关闭时按有符号整数 `priority` 降序排列；开启时按公式计算并缓存的浮点有效优先级降序排列。
+3. 仅在有效优先级完全相同时，把会话上次由 Responses 选中的提供商放在前面。
 4. 长失败期间普通 Responses 路由忽略该提供商并继续下一候选；绑定由 Responses 的下一次实际选路覆盖，Alpha Search 只跟随该结果，不自行切换。
 
 会话键依次从这些位置提取：
@@ -122,11 +122,32 @@ WebSocket 协议栈使用 yawc，并启用 RFC 7692 `permessage-deflate`。Ping/
 
 成功响应中的 response ID 也会与提供商绑定，供后续 `previous_response_id` 使用。粘性 TTL 在命中时刷新。
 
+`advanced_priority.enabled` 默认为 `false`。开启后，`advanced_priority.formula` 是用户自定义的同步 JavaScript 表达式，必须返回有限数字；数值越大越优先。公式可以读取：
+
+- `provider.id`、`provider.name`、`provider.displayName`、`provider.baseUrl`、`provider.priority`、`provider.enabled`、`provider.websockets`
+- `extractor.enabled`、`extractor.params`、`extractor.status`、`extractor.result`、`extractor.data`、`extractor.error`、`extractor.updatedAt`、`extractor.errorAt`
+
+`extractor.result` 是第一条提取结果，适合通常的供应商级用量数据；模板返回多条结果时可通过 `extractor.data` 数组访问全部结果。
+
+提取刷新处于 `loading` 时不会触发有效优先级重算；公式看到的是上一次已完成刷新后的状态，避免刷新过程造成路由抖动。
+
+例如：
+
+```js
+provider.priority + (extractor.result?.keyMultiplier ?? 0)
+```
+
+公式在配置或提取缓存变化时重新计算，请求热路径只读取内存缓存。公式运行限制为 5ms、64MiB 内存和 256KiB 栈，不能访问网络、文件或环境变量；运行失败时回退到原始 `provider.priority` 并记录错误。Web UI 可按有效优先级、用户优先级、提供商名称或配置顺序查看提供商。
+
 ## 调试消息捕获
 
 `debug.capture_messages` 默认关闭。开启后，程序按 `message_limit` 保留最近请求的客户端请求与上游响应，单请求最多保存 `max_bytes_per_request` 字节；超过上限时接口会明确返回截断标记。
 
 完整消息只保存在内存，不进入普通 history 响应，也不会写入磁盘。内容可能包含提示词和模型输出，只能通过管理密钥保护的 Web UI 或 `/api/debug/messages/{request_id}` 读取。关闭开关会立即清空已捕获内容。
+
+HTTP 流式请求还会附加一条 `stream_trace` 调试消息，记录上游响应头、压缩处理方式、chunk 序号/大小/相对时间、下游发送结果以及终止事件所在 chunk；最多记录 4096 个 chunk，超出部分只累计数量与字节数。
+
+Responses 流观察到 `response.completed` 或 `response.done` 后锁定本次调用成功，但不会主动结束上游流；后续非空数据继续透明转发。完成后的下游关闭或传输错误只写入日志与 Debug，不会覆盖成功、触发失败规则或标记长失败。0 字节 chunk 直接忽略。
 
 ## 规则
 

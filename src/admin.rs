@@ -1,6 +1,6 @@
 use crate::config::{
-    save_atomic, save_raw_atomic, AppConfig, ExtractorSettings, ModelMapping, ProviderConfig,
-    ProviderExtractorConfig, ProviderModels,
+    save_atomic, save_raw_atomic, AdvancedPriorityConfig, AppConfig, ExtractorSettings,
+    ModelMapping, ProviderConfig, ProviderExtractorConfig, ProviderModels,
 };
 use crate::extractor;
 use crate::model_catalog::{self, ModelFetchError, ProviderModelRefresh};
@@ -83,6 +83,7 @@ pub struct SettingsView {
     history_limit: usize,
     log_limit: usize,
     debug: crate::config::DebugConfig,
+    advanced_priority: AdvancedPriorityConfig,
     extractors: ExtractorSettings,
     extractor_builtins: Vec<crate::config::ExtractorTemplate>,
 }
@@ -106,6 +107,8 @@ pub struct SettingsInput {
     log_limit: usize,
     #[serde(default)]
     debug: crate::config::DebugConfig,
+    #[serde(default)]
+    advanced_priority: Option<AdvancedPriorityConfig>,
     #[serde(default)]
     extractors: Option<ExtractorSettings>,
 }
@@ -305,6 +308,7 @@ pub async fn put_config(
         history_limit: current.history_limit,
         log_limit: current.log_limit,
         debug: current.debug,
+        advanced_priority: current.advanced_priority,
         extractors,
         rules: input.rules,
         providers,
@@ -328,6 +332,7 @@ pub async fn put_config(
     state.runtime.set_log_limit(next.log_limit);
     *state.clients.write().await = clients;
     *state.config.write().await = next.clone();
+    crate::priority::recompute_all(&state).await;
     model_catalog::spawn_incremental_refresh(state.clone(), previous.clone(), next.clone());
     extractor::spawn_incremental_refresh(state.clone(), previous, next.clone());
     Json(config_view(&next)).into_response()
@@ -393,6 +398,7 @@ pub async fn put_settings(
         history_limit: input.history_limit,
         log_limit: input.log_limit,
         debug: input.debug,
+        advanced_priority: input.advanced_priority.unwrap_or(current.advanced_priority),
         extractors: input.extractors.unwrap_or(current.extractors),
         rules: current.rules,
         providers: current.providers,
@@ -410,6 +416,7 @@ pub async fn put_settings(
         .configure_debug_capture(next.debug.capture_messages, next.debug.message_limit)
         .await;
     *state.config.write().await = next.clone();
+    crate::priority::recompute_all(&state).await;
     extractor::spawn_incremental_refresh(state.clone(), previous, next.clone());
     Json(settings_view(&state, &next)).into_response()
 }
@@ -470,6 +477,7 @@ pub async fn put_raw_config(
         .await;
     *state.clients.write().await = clients;
     *state.config.write().await = next.clone();
+    crate::priority::recompute_all(&state).await;
     model_catalog::spawn_incremental_refresh(state.clone(), current.clone(), next.clone());
     extractor::spawn_incremental_refresh(state.clone(), current.clone(), next.clone());
     Json(json!({
@@ -512,8 +520,9 @@ pub async fn get_stats(State(state): State<AppState>, headers: HeaderMap) -> Res
         .collect();
     providers.sort_by(|left, right| {
         right
-            .priority
-            .cmp(&left.priority)
+            .runtime
+            .effective_priority
+            .total_cmp(&left.runtime.effective_priority)
             .then_with(|| left.id.cmp(&right.id))
     });
     Json(StatsView {
@@ -635,6 +644,7 @@ pub async fn copy_provider(
         .await;
     *state.clients.write().await = clients;
     *state.config.write().await = next.clone();
+    crate::priority::recompute_all(&state).await;
     model_catalog::spawn_incremental_refresh(state.clone(), current.clone(), next.clone());
     extractor::spawn_incremental_refresh(state.clone(), current, next.clone());
     Json(config_view(&next)).into_response()
@@ -1065,6 +1075,7 @@ fn settings_view(state: &AppState, config: &AppConfig) -> SettingsView {
         history_limit: config.history_limit,
         log_limit: config.log_limit,
         debug: config.debug.clone(),
+        advanced_priority: config.advanced_priority.clone(),
         extractors: config.extractors.clone(),
         extractor_builtins: crate::config::builtin_extractor_templates(),
     }

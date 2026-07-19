@@ -179,6 +179,8 @@ impl RecentRequestRing {
 
 #[derive(Clone, Debug, Default)]
 struct ProviderRuntime {
+    effective_priority: f64,
+    priority_error: Option<String>,
     attempts: u64,
     successes: u64,
     failures: u64,
@@ -218,6 +220,8 @@ struct SessionEntry {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ProviderSnapshot {
+    pub effective_priority: f64,
+    pub priority_error: Option<String>,
     pub health: &'static str,
     pub blocked_until: Option<u64>,
     pub failure_reason: Option<String>,
@@ -247,6 +251,8 @@ pub struct ProviderSnapshot {
 impl Default for ProviderSnapshot {
     fn default() -> Self {
         Self {
+            effective_priority: 0.0,
+            priority_error: None,
             health: "healthy",
             blocked_until: None,
             failure_reason: None,
@@ -530,6 +536,31 @@ impl RuntimeStore {
         true
     }
 
+    pub async fn provider_routing_priorities<'a>(
+        &self,
+        providers: impl IntoIterator<Item = (&'a str, f64)>,
+    ) -> Vec<Option<f64>> {
+        let mut inner = self.inner.write().await;
+        let now = Instant::now();
+        providers
+            .into_iter()
+            .map(|(id, fallback)| {
+                let Some(runtime) = inner.providers.get_mut(id) else {
+                    return Some(fallback);
+                };
+                if runtime
+                    .long_failure
+                    .as_ref()
+                    .is_some_and(|failure| failure.until > now)
+                {
+                    return None;
+                }
+                runtime.long_failure = None;
+                Some(runtime.effective_priority)
+            })
+            .collect()
+    }
+
     pub async fn provider_attempt(&self, id: &str) {
         let mut inner = self.inner.write().await;
         let runtime = inner.providers.entry(id.to_owned()).or_default();
@@ -647,6 +678,28 @@ impl RuntimeStore {
             .and_then(|runtime| runtime.extractor_debug.clone())
     }
 
+    pub async fn extractor_snapshot(&self, id: &str) -> ExtractorSnapshot {
+        self.inner
+            .read()
+            .await
+            .providers
+            .get(id)
+            .map(|runtime| runtime.extractor.clone())
+            .unwrap_or_default()
+    }
+
+    pub async fn set_effective_priority(
+        &self,
+        id: &str,
+        effective_priority: f64,
+        priority_error: Option<String>,
+    ) {
+        let mut inner = self.inner.write().await;
+        let runtime = inner.providers.entry(id.to_owned()).or_default();
+        runtime.effective_priority = effective_priority;
+        runtime.priority_error = priority_error;
+    }
+
     pub async fn mark_long_failure(&self, id: &str, seconds: u64, reason: String) {
         let mut inner = self.inner.write().await;
         let runtime = inner.providers.entry(id.to_owned()).or_default();
@@ -744,6 +797,8 @@ impl RuntimeStore {
                 (
                     id.clone(),
                     ProviderSnapshot {
+                        effective_priority: runtime.effective_priority,
+                        priority_error: runtime.priority_error.clone(),
                         health,
                         blocked_until,
                         failure_reason,

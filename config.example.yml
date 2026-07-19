@@ -29,6 +29,12 @@ debug:
   message_limit: 20
   max_bytes_per_request: 33554432
 
+# 可选。开启后使用同步 JavaScript 表达式计算浮点有效优先级。
+# 公式可以读取 provider 与内存中的 extractor 数据；计算失败时回退到 provider.priority。
+advanced_priority:
+  enabled: false
+  formula: provider.priority
+
 # 提取结果只缓存在内存中。0 表示关闭后台自动刷新。
 extractors:
   refresh_interval_seconds: 300

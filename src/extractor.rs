@@ -471,6 +471,7 @@ pub async fn refresh_provider(state: &AppState, provider_id: &str) -> ExtractorR
     };
     if !provider.enabled || !provider.extractor.enabled {
         state.runtime.extractor_clear(provider_id).await;
+        crate::priority::recompute_provider(state, provider_id).await;
         return ExtractorRefresh {
             provider_id: provider_id.to_owned(),
             enabled: false,
@@ -509,6 +510,7 @@ pub async fn refresh_provider(state: &AppState, provider_id: &str) -> ExtractorR
                     .runtime
                     .extractor_failed(provider_id, error.clone(), updated_at, debug)
                     .await;
+                crate::priority::recompute_provider(state, provider_id).await;
                 return ExtractorRefresh {
                     provider_id: provider_id.to_owned(),
                     enabled: true,
@@ -523,6 +525,7 @@ pub async fn refresh_provider(state: &AppState, provider_id: &str) -> ExtractorR
                 .runtime
                 .extractor_succeeded(provider_id, data.clone(), updated_at, debug)
                 .await;
+            crate::priority::recompute_provider(state, provider_id).await;
             ExtractorRefresh {
                 provider_id: provider_id.to_owned(),
                 enabled: true,
@@ -539,6 +542,7 @@ pub async fn refresh_provider(state: &AppState, provider_id: &str) -> ExtractorR
                 .runtime
                 .extractor_failed(provider_id, error.clone(), updated_at, debug)
                 .await;
+            crate::priority::recompute_provider(state, provider_id).await;
             ExtractorRefresh {
                 provider_id: provider_id.to_owned(),
                 enabled: true,

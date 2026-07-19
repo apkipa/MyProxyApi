@@ -6,6 +6,7 @@ mod managed_websocket;
 mod memory_log;
 mod model;
 mod model_catalog;
+mod priority;
 mod proxy;
 mod routing;
 mod rules;
@@ -73,6 +74,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     };
 
     watcher::spawn(state.clone())?;
+    priority::recompute_all(&state).await;
     model_catalog::spawn_full_refresh(state.clone());
     extractor::spawn_full_refresh(state.clone());
     extractor::spawn_scheduler(state.clone());

@@ -1,6 +1,6 @@
 <script>
   import { onMount } from 'svelte'
-  import { Activity, ArrowDown, ArrowRight, ArrowUp, Bug, Check, ChevronDown, Copy, Download, FileDown, LoaderCircle, Pencil, Plus, RefreshCw, RotateCcw, Upload, X } from '@lucide/svelte'
+  import { Activity, ArrowDown, ArrowRight, ArrowUp, Bug, Check, ChevronDown, CircleQuestionMark, Copy, Download, FileDown, LoaderCircle, Pencil, Plus, RefreshCw, RotateCcw, Upload, X } from '@lucide/svelte'
   import { Toaster, toast } from 'svelte-sonner'
   import ConditionEditor from './ConditionEditor.svelte'
   import EditableCombobox from './EditableCombobox.svelte'
@@ -48,6 +48,7 @@
     history_limit: 1000,
     log_limit: 2000,
     debug: { capture_messages: false, message_limit: 20, max_bytes_per_request: 33554432 },
+    advanced_priority: { enabled: false, formula: 'provider.priority' },
     extractors: { refresh_interval_seconds: 300, templates: [] },
     extractor_builtins: []
   }
@@ -78,6 +79,8 @@
   let providerJsonText = ''
   let providerJsonFilename = 'provider.json'
   let providerJsonDragging = false
+  let providerSort = 'effective_priority'
+  let advancedPriorityHelpOpen = false
   let extractorTemplateModalOpen = false
   let extractorTemplateSource = '__blank__'
   let logSearch = ''
@@ -90,10 +93,10 @@
   let debugCapture = null
   let debugMessageIndex = 0
 
+  $: statsById = Object.fromEntries((stats.providers || []).map((provider) => [provider.id, provider]))
   $: displayedProviders = config.providers
     .map((provider, index) => ({ provider, index }))
-    .sort((a, b) => b.provider.priority - a.provider.priority || a.index - b.index)
-  $: statsById = Object.fromEntries((stats.providers || []).map((provider) => [provider.id, provider]))
+    .sort((a, b) => compareProviders(a, b, providerSort, statsById))
   $: providerNameById = Object.fromEntries(config.providers.map((provider) => [provider.id, providerLabel(provider)]))
   $: existingModelNames = new Set(draft.models?.mappings?.map((mapping) => mapping.from).filter(Boolean) || [])
   $: upstreamModelOptions = [...new Set([
@@ -184,6 +187,10 @@
         capture_messages: nextSettings.debug?.capture_messages ?? false,
         message_limit: nextSettings.debug?.message_limit ?? 20,
         max_bytes_per_request: nextSettings.debug?.max_bytes_per_request ?? 33554432
+      },
+      advanced_priority: {
+        enabled: nextSettings.advanced_priority?.enabled ?? false,
+        formula: nextSettings.advanced_priority?.formula || 'provider.priority'
       },
       extractors: nextSettings.extractors || { refresh_interval_seconds: 300, templates: [] },
       extractor_builtins: nextSettings.extractor_builtins || [],
@@ -689,6 +696,7 @@
           api_keys: settings.api_keys.map((entry) => ({ value: entry.value })),
           websocket: settings.websocket,
           debug: settings.debug,
+          advanced_priority: settings.advanced_priority,
           extractors: settings.extractors,
           session_affinity: settings.session_affinity,
           history_limit: settings.history_limit,
@@ -712,9 +720,19 @@
           message_limit: next.debug?.message_limit ?? 20,
           max_bytes_per_request: next.debug?.max_bytes_per_request ?? 33554432
         },
+        advanced_priority: {
+          enabled: next.advanced_priority?.enabled ?? false,
+          formula: next.advanced_priority?.formula || 'provider.priority'
+        },
         api_keys: next.api_keys.map((entry) => ({ value: entry.value || '' }))
       }
       config = { ...config, extractors: next.extractors }
+      if (refreshRuntimePromise) await refreshRuntimePromise
+      try {
+        stats = await api('/api/stats')
+        lastRuntimeRefreshAt = Date.now()
+        scheduleRuntimeRefresh()
+      } catch {}
       toast.success('设置已写入配置文件')
     } catch (error) {
       toast.error(error.message)
@@ -783,6 +801,28 @@
   function providerLabel(provider) {
     const name = provider?.name?.trim()
     return (name && name !== provider?.id ? name : '') || provider?.base_url?.trim() || '未命名提供商'
+  }
+
+  function effectivePriority(provider) {
+    return Number(statsById[provider.id]?.effective_priority ?? provider.priority ?? 0)
+  }
+
+  function compareProviders(left, right, mode, runtimeById) {
+    if (mode === 'configured_priority') {
+      return (right.provider.priority || 0) - (left.provider.priority || 0) || left.index - right.index
+    }
+    if (mode === 'name') {
+      return providerLabel(left.provider).localeCompare(providerLabel(right.provider), 'zh-CN') || left.index - right.index
+    }
+    if (mode === 'config_order') return left.index - right.index
+    const leftPriority = Number(runtimeById[left.provider.id]?.effective_priority ?? left.provider.priority ?? 0)
+    const rightPriority = Number(runtimeById[right.provider.id]?.effective_priority ?? right.provider.priority ?? 0)
+    return rightPriority - leftPriority || left.index - right.index
+  }
+
+  function formatPriority(value) {
+    const number = Number(value)
+    return Number.isInteger(number) ? String(number) : number.toLocaleString(undefined, { maximumFractionDigits: 6 })
   }
 
   function normalizeProviderView(provider) {
@@ -900,7 +940,7 @@
   }
 
   function debugDirectionLabel(direction) {
-    return ({ client_to_proxy: '客户端请求', proxy_to_upstream: '上游请求', upstream_to_proxy: '上游响应', proxy_to_client: '客户端响应', extractor: '提取器' })[direction] || direction
+    return ({ client_to_proxy: '客户端请求', proxy_to_upstream: '上游请求', upstream_to_proxy: '上游响应', proxy_to_client: '客户端响应', proxy_internal: '代理内部', extractor: '提取器' })[direction] || direction
   }
 
   function debugKindLabel(kind) {
@@ -915,6 +955,7 @@
       websocket_text: 'WebSocket Text',
       websocket_binary: 'WebSocket Binary',
       response: 'HTTP 响应',
+      stream_trace: '流式传输跟踪',
       transport_error: '传输错误',
       extractor_request: '提取器请求',
       extractor_response_headers: '提取器响应头',
@@ -991,6 +1032,12 @@
       <section class="section-head">
         <div><h2>提供商</h2><p>优先级数值越大越优先，同级应用会话粘性。</p></div>
         <div class="head-actions">
+          <select class="provider-sort" bind:value={providerSort} aria-label="提供商排序方式" title="提供商排序方式">
+            <option value="effective_priority">有效优先级</option>
+            <option value="configured_priority">用户优先级</option>
+            <option value="name">提供商名称</option>
+            <option value="config_order">配置顺序</option>
+          </select>
           <button class="quiet compact refresh-all-button" disabled={refreshingProviders || !!refreshingProvider} on:click={refreshAllProviders}>
             <span class="icon-frame" class:spin-icon={refreshingProviders}><RefreshCw size={15} /></span>刷新全部状态
           </button>
@@ -1009,7 +1056,10 @@
               <div class="muted truncate">{provider.base_url}</div>
               {#if provider.extractor?.enabled && extractorStatusText(runtime.extractor)}<div class:error-text={runtime.extractor?.status === 'error'} class="extractor-summary truncate" title={extractorStatusText(runtime.extractor)}>{extractorStatusText(runtime.extractor)}</div>{/if}
             </div>
-            <div class="priority"><span>优先级</span><strong>{provider.priority}</strong></div>
+            <div class="priority" title={runtime.priority_error || (settings.advanced_priority?.enabled ? `有效优先级 ${String(effectivePriority(provider))}；设定优先级 ${provider.priority}` : '用户优先级')}>
+              <span>{settings.advanced_priority?.enabled ? '有效 / 设定' : '优先级'}</span>
+              <strong>{settings.advanced_priority?.enabled ? `${formatPriority(effectivePriority(provider))} / ${provider.priority}` : provider.priority}</strong>
+            </div>
             <div class="provider-stat" title={tokenUsageTitle(runtime)}><span>调用 / Token</span><strong>{runtime.attempts || 0} / {formatTokens(runtime.total_tokens)}</strong></div>
             <div class="provider-recent">
               <div class="result-counts">
@@ -1215,6 +1265,19 @@
           </section>
 
           <section class="settings-card wide">
+            <div class="subhead advanced-priority-head">
+              <div><h3>高级优先级</h3><p>使用自定义 JavaScript 公式计算浮点有效优先级；关闭时直接使用用户优先级。</p></div>
+              <button type="button" class="provider-icon-button" aria-label="查看高级优先级公式帮助" title="公式帮助" on:click={() => advancedPriorityHelpOpen = true}><CircleQuestionMark size={17} /></button>
+            </div>
+            <div class="provider-option-row">
+              <span>启用高级优先级</span>
+              <button type="button" class:checked={settings.advanced_priority.enabled} class="switch" aria-label="启用高级优先级" aria-pressed={settings.advanced_priority.enabled} on:click={() => { settings.advanced_priority.enabled = !settings.advanced_priority.enabled; settings = { ...settings } }}><span></span></button>
+            </div>
+            <label>计算公式<textarea class="priority-formula" bind:value={settings.advanced_priority.formula} spellcheck="false" autocomplete="off" placeholder="provider.priority"></textarea></label>
+            <p class="settings-note">公式失败时回退到该提供商的用户优先级，并在提供商优先级处显示错误提示。</p>
+          </section>
+
+          <section class="settings-card wide">
             <div class="subhead"><div><h3>提取器模板</h3><p>提供商可以引用这里的模板；模板 ID 自动维护且不需要手工填写。</p></div><button class="quiet compact" on:click={openExtractorTemplateModal}>添加模板</button></div>
             <div class="extractor-template-list">
               {#each settings.extractors.templates as template, index (template.id)}
@@ -1335,6 +1398,45 @@
         <span></span><span></span>
         <button class="quiet modal-action" on:click={() => extractorTemplateModalOpen = false}>取消</button>
         <button class="primary modal-action" on:click={addExtractorTemplate}>创建模板</button>
+      </footer>
+    </dialog>
+  {/if}
+
+  {#if advancedPriorityHelpOpen}
+    <button class="modal-backdrop" aria-label="关闭高级优先级帮助" on:click={() => advancedPriorityHelpOpen = false}></button>
+    <dialog open class="template-source-modal priority-help-modal" aria-labelledby="priority-help-title">
+      <header class="json-modal-head">
+        <h2 id="priority-help-title">高级优先级公式</h2>
+        <button class="icon" aria-label="关闭高级优先级帮助" on:click={() => advancedPriorityHelpOpen = false}><X size={20} /></button>
+      </header>
+      <div class="priority-help-body">
+        <p>公式是一个 JavaScript 表达式，必须返回有限数字。数值越大越优先；会话粘性只在有效优先级完全相同时生效。</p>
+        <h3>可用变量</h3>
+        <pre>provider.id
+provider.name
+provider.displayName
+provider.baseUrl
+provider.priority
+provider.enabled
+provider.websockets
+
+extractor.enabled
+extractor.params
+extractor.status
+extractor.result
+extractor.data
+extractor.error
+extractor.updatedAt
+extractor.errorAt</pre>
+        <h3>示例</h3>
+        <pre>provider.priority +
+  (extractor.result?.keyMultiplier ?? 0)</pre>
+        <p><code>extractor.result</code> 是第一条提取结果；只有模板确实返回多条结果时才需要使用 <code>extractor.data</code> 数组。提取处于 loading 时不会触发优先级重算。</p>
+        <p>公式在受限 QuickJS 环境中运行，没有网络、文件或环境变量 API。单次执行限制为 5ms，错误时回退到 <code>provider.priority</code>。</p>
+      </div>
+      <footer class="json-modal-foot">
+        <span></span><span></span><span></span>
+        <button class="primary modal-action" on:click={() => advancedPriorityHelpOpen = false}>知道了</button>
       </footer>
     </dialog>
   {/if}

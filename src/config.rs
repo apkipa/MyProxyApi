@@ -19,6 +19,7 @@ pub struct AppConfig {
     pub history_limit: usize,
     pub log_limit: usize,
     pub debug: DebugConfig,
+    pub advanced_priority: AdvancedPriorityConfig,
     pub extractors: ExtractorSettings,
     pub rules: Vec<Rule>,
     pub providers: Vec<ProviderConfig>,
@@ -35,9 +36,26 @@ impl Default for AppConfig {
             history_limit: 1000,
             log_limit: 2000,
             debug: DebugConfig::default(),
+            advanced_priority: AdvancedPriorityConfig::default(),
             extractors: ExtractorSettings::default(),
             rules: Vec::new(),
             providers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdvancedPriorityConfig {
+    pub enabled: bool,
+    pub formula: String,
+}
+
+impl Default for AdvancedPriorityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            formula: "provider.priority".to_owned(),
         }
     }
 }
@@ -451,6 +469,9 @@ impl AppConfig {
             || self.debug.max_bytes_per_request > 256 * 1024 * 1024
         {
             return Err("debug.max_bytes_per_request 必须在 1 到 268435456 之间".to_owned());
+        }
+        if self.advanced_priority.enabled {
+            crate::priority::validate_formula(&self.advanced_priority.formula)?;
         }
 
         let mut rule_names = HashSet::new();

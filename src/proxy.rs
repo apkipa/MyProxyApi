@@ -19,7 +19,9 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
+use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{Cursor, Error as IoError, ErrorKind};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
@@ -231,6 +233,7 @@ async fn proxy_inner(
             upstream_model
         };
         candidates.push(Candidate {
+            effective_priority: f64::from(provider.priority),
             provider: provider.clone(),
             upstream_model,
             config_index: index,
@@ -240,11 +243,9 @@ async fn proxy_inner(
             if !provider.enabled {
                 continue;
             }
-            if !state.runtime.provider_available(&provider.id).await {
-                continue;
-            }
             if let Some(upstream_model) = resolve_upstream_model(provider, &model) {
                 candidates.push(Candidate {
+                    effective_priority: f64::from(provider.priority),
                     provider: provider.clone(),
                     upstream_model,
                     config_index: index,
@@ -252,11 +253,29 @@ async fn proxy_inner(
             }
         }
 
+        let priorities =
+            state
+                .runtime
+                .provider_routing_priorities(candidates.iter().map(|candidate| {
+                    (candidate.provider.id.as_str(), candidate.effective_priority)
+                }))
+                .await;
+        let mut priorities = priorities.into_iter();
+        candidates.retain_mut(|candidate| {
+            let priority = priorities
+                .next()
+                .expect("routing priority count matches candidates");
+            let Some(priority) = priority else {
+                return false;
+            };
+            candidate.effective_priority = priority;
+            true
+        });
+
         candidates.sort_by(|left, right| {
             right
-                .provider
-                .priority
-                .cmp(&left.provider.priority)
+                .effective_priority
+                .total_cmp(&left.effective_priority)
                 .then_with(|| {
                     let left_sticky = sticky.as_deref() == Some(left.provider.id.as_str());
                     let right_sticky = sticky.as_deref() == Some(right.provider.id.as_str());
@@ -917,6 +936,15 @@ fn stream_response(
                 response_content_type.as_deref(),
             )
         });
+        let mut stream_trace = record.debug_capture.as_ref().map(|_| {
+            StreamTraceBuilder::new(
+                status,
+                &rule_headers,
+                &content_codings,
+                preserve_content_encoding,
+                is_sse,
+            )
+        });
         let mut failure: Option<(&'static str, String)> = None;
         let mut client_closed = false;
         let captured = if content_codings.is_empty() {
@@ -924,13 +952,40 @@ fn stream_response(
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(chunk) => {
+                        let chunk_at_ms = elapsed_ms(started);
+                        if chunk.is_empty() {
+                            if let Some(trace) = stream_trace.as_mut() {
+                                trace.chunks.record(
+                                    "upstream_to_downstream",
+                                    chunk_at_ms,
+                                    0,
+                                    &[],
+                                    "ignored_empty",
+                                );
+                            }
+                            continue;
+                        }
                         capture.push(&chunk);
                         if let (Some(debug), Some(index)) =
                             (record.debug_capture.as_mut(), debug_response_index)
                         {
                             debug.append_bytes(index, &chunk);
                         }
-                        if sender.send(Ok(chunk)).await.is_err() {
+                        let chunk_bytes = chunk.len();
+                        if let Some(trace) = stream_trace.as_mut() {
+                            let closed = sender.send(Ok(chunk.clone())).await.is_err();
+                            trace.chunks.record(
+                                "upstream_to_downstream",
+                                chunk_at_ms,
+                                chunk_bytes,
+                                &chunk,
+                                if closed { "closed" } else { "sent" },
+                            );
+                            if closed {
+                                client_closed = true;
+                                break;
+                            }
+                        } else if sender.send(Ok(chunk)).await.is_err() {
                             client_closed = true;
                             break;
                         }
@@ -943,7 +998,9 @@ fn stream_response(
                         };
                         let message = compact_error(&error.to_string());
                         failure = Some((kind, message.clone()));
-                        let _ = sender.send(Err(IoError::other(message))).await;
+                        if !capture.completed {
+                            let _ = sender.send(Err(IoError::other(message))).await;
+                        }
                         break;
                     }
                 }
@@ -952,6 +1009,9 @@ fn stream_response(
         } else {
             let (encoded_sender, encoded_receiver) = mpsc::channel::<Result<Bytes, IoError>>(8);
             let decoded_output = (!preserve_content_encoding).then(|| sender.clone());
+            let decoded_trace = stream_trace
+                .as_ref()
+                .map(|_| StreamChunkCollector::new(is_sse));
             let decode_task = tokio::spawn(decode_response_stream(
                 encoded_receiver,
                 content_codings,
@@ -959,19 +1019,66 @@ fn stream_response(
                 is_sse,
                 record.debug_capture.take(),
                 debug_response_index,
+                started,
+                decoded_trace,
             ));
             let mut decoder_stopped = false;
 
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(chunk) => {
+                        let chunk_at_ms = elapsed_ms(started);
+                        let chunk_bytes = chunk.len();
+                        if chunk.is_empty() {
+                            if let Some(trace) = stream_trace.as_mut() {
+                                trace.chunks.record(
+                                    "upstream_encoded",
+                                    chunk_at_ms,
+                                    0,
+                                    &[],
+                                    "ignored_empty",
+                                );
+                            }
+                            continue;
+                        }
                         if encoded_sender.send(Ok(chunk.clone())).await.is_err() {
+                            if let Some(trace) = stream_trace.as_mut() {
+                                trace.chunks.record(
+                                    "upstream_encoded",
+                                    chunk_at_ms,
+                                    chunk_bytes,
+                                    &[],
+                                    "decoder_closed",
+                                );
+                            }
                             decoder_stopped = true;
                             break;
                         }
                         if preserve_content_encoding && sender.send(Ok(chunk)).await.is_err() {
+                            if let Some(trace) = stream_trace.as_mut() {
+                                trace.chunks.record(
+                                    "upstream_encoded",
+                                    chunk_at_ms,
+                                    chunk_bytes,
+                                    &[],
+                                    "closed",
+                                );
+                            }
                             client_closed = true;
                             break;
+                        }
+                        if let Some(trace) = stream_trace.as_mut() {
+                            trace.chunks.record(
+                                "upstream_encoded",
+                                chunk_at_ms,
+                                chunk_bytes,
+                                &[],
+                                if preserve_content_encoding {
+                                    "sent"
+                                } else {
+                                    "decoder"
+                                },
+                            );
                         }
                     }
                     Err(error) => {
@@ -985,9 +1092,6 @@ fn stream_response(
                         let _ = encoded_sender
                             .send(Err(IoError::other(message.clone())))
                             .await;
-                        if preserve_content_encoding {
-                            let _ = sender.send(Err(IoError::other(message))).await;
-                        }
                         break;
                     }
                 }
@@ -1001,14 +1105,20 @@ fn stream_response(
                         debug_capture,
                         client_closed: decoder_client_closed,
                         error,
+                        stream_trace: decoded_trace,
                     } = outcome;
                     record.debug_capture = debug_capture;
+                    if let (Some(trace), Some(decoded_trace)) =
+                        (stream_trace.as_mut(), decoded_trace)
+                    {
+                        trace.merge(decoded_trace);
+                    }
                     if let Some(message) = error {
                         tracing::warn!(provider = %provider_id, %message, "failed to decode upstream response body");
                         if failure.is_none() {
                             failure = Some(("body", message.clone()));
                         }
-                        if preserve_content_encoding && !client_closed {
+                        if preserve_content_encoding && !client_closed && !captured.completed {
                             let _ = sender
                                 .send(Err(IoError::new(ErrorKind::InvalidData, message)))
                                 .await;
@@ -1046,6 +1156,32 @@ fn stream_response(
             record.total_tokens = captured.usage.total_tokens;
         }
         record.provider_id = Some(provider_id.clone());
+
+        if let (Some(debug), Some(trace)) = (record.debug_capture.as_mut(), stream_trace) {
+            let failure = failure
+                .as_ref()
+                .map(|(kind, message)| (*kind, message.as_str()));
+            let body = serde_json::to_vec_pretty(&trace.finish(client_closed, failure))
+                .unwrap_or_default();
+            debug.push_bytes(
+                "proxy_internal",
+                "stream_trace",
+                Some(&provider_name),
+                Some(status.as_u16()),
+                Some("application/json"),
+                &body,
+            );
+        }
+
+        if captured.completed {
+            if let Some((kind, message)) = failure.as_ref() {
+                tracing::warn!(provider = %provider_id, %kind, %message, "stream issue after response.completed; keeping successful result");
+            } else if client_closed {
+                tracing::info!(provider = %provider_id, "downstream closed after response.completed; keeping successful result");
+            }
+            failure = None;
+            client_closed = false;
+        }
 
         if let Some((kind, message)) = failure {
             let latency_ms = elapsed_ms(started);
@@ -1173,8 +1309,10 @@ struct DecodedStreamOutcome {
     debug_capture: Option<DebugCaptureBuilder>,
     client_closed: bool,
     error: Option<String>,
+    stream_trace: Option<StreamChunkCollector>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn decode_response_stream(
     receiver: mpsc::Receiver<Result<Bytes, IoError>>,
     content_codings: Vec<ContentCoding>,
@@ -1182,6 +1320,8 @@ async fn decode_response_stream(
     is_sse: bool,
     mut debug_capture: Option<DebugCaptureBuilder>,
     debug_response_index: Option<usize>,
+    started: Instant,
+    mut stream_trace: Option<StreamChunkCollector>,
 ) -> DecodedStreamOutcome {
     let stream = ReceiverStream::new(receiver);
     let reader = StreamReader::new(stream);
@@ -1198,24 +1338,49 @@ async fn decode_response_stream(
         match reader.read_buf(&mut buffer).await {
             Ok(0) => break,
             Ok(_) => {
+                let chunk_at_ms = elapsed_ms(started);
                 let chunk = buffer.split().freeze();
                 capture.push(&chunk);
                 if let (Some(debug), Some(index)) = (debug_capture.as_mut(), debug_response_index) {
                     debug.append_bytes(index, &chunk);
                 }
                 if let Some(sender) = output.as_mut() {
-                    if sender.send(Ok(chunk)).await.is_err() {
+                    let chunk_bytes = chunk.len();
+                    if let Some(trace) = stream_trace.as_mut() {
+                        let closed = sender.send(Ok(chunk.clone())).await.is_err();
+                        trace.record(
+                            "decoded_to_downstream",
+                            chunk_at_ms,
+                            chunk_bytes,
+                            &chunk,
+                            if closed { "closed" } else { "sent" },
+                        );
+                        if closed {
+                            client_closed = true;
+                            break;
+                        }
+                    } else if sender.send(Ok(chunk)).await.is_err() {
                         client_closed = true;
                         break;
                     }
+                } else if let Some(trace) = stream_trace.as_mut() {
+                    trace.record(
+                        "decoded_observation",
+                        chunk_at_ms,
+                        chunk.len(),
+                        &chunk,
+                        "encoded_passthrough",
+                    );
                 }
             }
             Err(error) => {
                 let message = compact_error(&error.to_string());
-                if let Some(sender) = output.as_mut() {
-                    let _ = sender
-                        .send(Err(IoError::new(ErrorKind::InvalidData, message.clone())))
-                        .await;
+                if !capture.completed {
+                    if let Some(sender) = output.as_mut() {
+                        let _ = sender
+                            .send(Err(IoError::new(ErrorKind::InvalidData, message.clone())))
+                            .await;
+                    }
                 }
                 failure = Some(message);
                 break;
@@ -1228,6 +1393,7 @@ async fn decode_response_stream(
         debug_capture,
         client_closed,
         error: failure,
+        stream_trace,
     }
 }
 
@@ -1294,6 +1460,7 @@ fn attempt_record(
 }
 
 struct Candidate {
+    effective_priority: f64,
     provider: ProviderConfig,
     upstream_model: String,
     config_index: usize,
@@ -1429,6 +1596,15 @@ pub(crate) enum ContentCoding {
 }
 
 impl ContentCoding {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Gzip => "gzip",
+            Self::Deflate => "deflate",
+            Self::Brotli => "br",
+            Self::Zstd => "zstd",
+        }
+    }
+
     fn matches(self, name: &str) -> bool {
         match self {
             Self::Gzip => name.eq_ignore_ascii_case("gzip") || name.eq_ignore_ascii_case("x-gzip"),
@@ -1599,15 +1775,452 @@ fn value_as_string(value: &Value) -> Option<String> {
         .or_else(|| value.as_u64().map(|value| value.to_string()))
 }
 
+const STREAM_TRACE_CHUNK_LIMIT: usize = 4096;
+const STREAM_TRACE_EVENT_LIMIT: usize = 4096;
+
+#[derive(Serialize)]
+struct StreamTrace {
+    status: u16,
+    headers: BTreeMap<String, Vec<String>>,
+    content_codings: Vec<&'static str>,
+    preserve_content_encoding: bool,
+    is_sse: bool,
+    chunks: Vec<StreamChunkTrace>,
+    omitted_chunks: u64,
+    omitted_bytes: u64,
+    terminal_events: Vec<&'static str>,
+    omitted_terminal_events: u64,
+    client_closed: bool,
+    failure: Option<StreamTraceFailure>,
+}
+
+struct StreamTraceBuilder {
+    status: u16,
+    headers: BTreeMap<String, Vec<String>>,
+    content_codings: Vec<&'static str>,
+    preserve_content_encoding: bool,
+    is_sse: bool,
+    chunks: StreamChunkCollector,
+}
+
+#[derive(Serialize)]
+struct StreamChunkTrace {
+    stage: &'static str,
+    sequence: u64,
+    at_ms: u64,
+    bytes: usize,
+    terminal_events: Vec<&'static str>,
+    downstream: &'static str,
+}
+
+#[derive(Serialize)]
+struct StreamTraceFailure {
+    kind: &'static str,
+    message: String,
+}
+
+#[derive(Default)]
+struct StreamChunkCollector {
+    chunks: Vec<StreamChunkTrace>,
+    omitted_chunks: u64,
+    omitted_bytes: u64,
+    sequences: BTreeMap<&'static str, u64>,
+    terminal_scanner: Option<SseEventScanner>,
+    terminal_events: Vec<&'static str>,
+    omitted_terminal_events: u64,
+}
+
+#[derive(Default)]
+struct SseEventScanner {
+    capture_events: bool,
+    prefix_index: usize,
+    line_state: SseLineState,
+    line_has_content: bool,
+    previous_was_cr: bool,
+    event_has_data: bool,
+    json: JsonTypeScanner,
+}
+
+#[derive(Default)]
+struct SseScanResult {
+    events: Vec<&'static str>,
+    omitted_events: u64,
+    completed: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SseLineState {
+    #[default]
+    Prefix,
+    Payload,
+    Ignore,
+}
+
+#[derive(Default)]
+struct JsonTypeScanner {
+    depth: usize,
+    expect_key: bool,
+    type_key: bool,
+    expect_type_value: bool,
+    string: Option<JsonStringKind>,
+    escaped: bool,
+    token: JsonToken,
+}
+
+#[derive(Clone, Copy)]
+enum JsonStringKind {
+    Key,
+    TypeValue,
+    Other,
+}
+
+#[derive(Default)]
+struct JsonToken {
+    bytes: [u8; 32],
+    len: usize,
+    overflow: bool,
+}
+
+impl StreamTraceBuilder {
+    fn new(
+        status: StatusCode,
+        headers: &HeaderMap,
+        content_codings: &[ContentCoding],
+        preserve_content_encoding: bool,
+        is_sse: bool,
+    ) -> Self {
+        Self {
+            status: status.as_u16(),
+            headers: trace_headers(headers),
+            content_codings: content_codings.iter().map(|coding| coding.name()).collect(),
+            preserve_content_encoding,
+            is_sse,
+            chunks: StreamChunkCollector::new(content_codings.is_empty() && is_sse),
+        }
+    }
+
+    fn merge(&mut self, other: StreamChunkCollector) {
+        self.chunks.merge(other);
+    }
+
+    fn finish(mut self, client_closed: bool, failure: Option<(&'static str, &str)>) -> StreamTrace {
+        self.chunks.chunks.sort_by(|left, right| {
+            left.at_ms
+                .cmp(&right.at_ms)
+                .then_with(|| left.stage.cmp(right.stage))
+                .then_with(|| left.sequence.cmp(&right.sequence))
+        });
+        StreamTrace {
+            status: self.status,
+            headers: self.headers,
+            content_codings: self.content_codings,
+            preserve_content_encoding: self.preserve_content_encoding,
+            is_sse: self.is_sse,
+            chunks: self.chunks.chunks,
+            omitted_chunks: self.chunks.omitted_chunks,
+            omitted_bytes: self.chunks.omitted_bytes,
+            terminal_events: self.chunks.terminal_events,
+            omitted_terminal_events: self.chunks.omitted_terminal_events,
+            client_closed,
+            failure: failure.map(|(kind, message)| StreamTraceFailure {
+                kind,
+                message: message.to_owned(),
+            }),
+        }
+    }
+}
+
+impl StreamChunkCollector {
+    fn new(scan_terminal: bool) -> Self {
+        Self {
+            terminal_scanner: scan_terminal.then(|| SseEventScanner::new(true)),
+            ..Self::default()
+        }
+    }
+
+    fn record(
+        &mut self,
+        stage: &'static str,
+        at_ms: u64,
+        bytes: usize,
+        body: &[u8],
+        downstream: &'static str,
+    ) {
+        let sequence = {
+            let sequence = self.sequences.entry(stage).or_default();
+            *sequence = sequence.saturating_add(1);
+            *sequence
+        };
+        let scan = self
+            .terminal_scanner
+            .as_mut()
+            .map(|scanner| scanner.push(body))
+            .unwrap_or_default();
+        let stored_events = self.append_terminal_events(&scan.events, scan.omitted_events);
+        if self.chunks.len() < STREAM_TRACE_CHUNK_LIMIT {
+            self.chunks.push(StreamChunkTrace {
+                stage,
+                sequence,
+                at_ms,
+                bytes,
+                terminal_events: scan.events.into_iter().take(stored_events).collect(),
+                downstream,
+            });
+        } else {
+            self.omitted_chunks = self.omitted_chunks.saturating_add(1);
+            self.omitted_bytes = self.omitted_bytes.saturating_add(bytes as u64);
+        }
+    }
+
+    fn merge(&mut self, mut other: Self) {
+        let remaining = STREAM_TRACE_CHUNK_LIMIT.saturating_sub(self.chunks.len());
+        if other.chunks.len() > remaining {
+            for chunk in other.chunks.drain(remaining..) {
+                other.omitted_chunks = other.omitted_chunks.saturating_add(1);
+                other.omitted_bytes = other.omitted_bytes.saturating_add(chunk.bytes as u64);
+            }
+        }
+        self.chunks.extend(other.chunks);
+        self.omitted_chunks = self.omitted_chunks.saturating_add(other.omitted_chunks);
+        self.omitted_bytes = self.omitted_bytes.saturating_add(other.omitted_bytes);
+        self.append_terminal_events(&other.terminal_events, other.omitted_terminal_events);
+    }
+
+    fn append_terminal_events(&mut self, events: &[&'static str], omitted: u64) -> usize {
+        let remaining = STREAM_TRACE_EVENT_LIMIT.saturating_sub(self.terminal_events.len());
+        let stored = events.len().min(remaining);
+        self.terminal_events
+            .extend(events.iter().take(stored).copied());
+        self.omitted_terminal_events = self
+            .omitted_terminal_events
+            .saturating_add(omitted)
+            .saturating_add(events.len().saturating_sub(stored) as u64);
+        stored
+    }
+}
+
+impl SseEventScanner {
+    fn new(capture_events: bool) -> Self {
+        Self {
+            capture_events,
+            ..Self::default()
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> SseScanResult {
+        const DATA_PREFIX: &[u8] = b"data:";
+        let mut result = SseScanResult::default();
+        for &byte in bytes {
+            if byte == b'\r' {
+                self.finish_line();
+                self.previous_was_cr = true;
+                continue;
+            }
+            if byte == b'\n' {
+                if self.previous_was_cr {
+                    self.previous_was_cr = false;
+                } else {
+                    self.finish_line();
+                }
+                continue;
+            }
+            self.previous_was_cr = false;
+            self.line_has_content = true;
+            match self.line_state {
+                SseLineState::Prefix => {
+                    if self.prefix_index == 0 && matches!(byte, b' ' | b'\t') {
+                        continue;
+                    }
+                    if DATA_PREFIX.get(self.prefix_index) == Some(&byte) {
+                        self.prefix_index += 1;
+                        if self.prefix_index == DATA_PREFIX.len() {
+                            self.line_state = SseLineState::Payload;
+                            if self.event_has_data {
+                                let _ = self.json.push(b'\n');
+                            }
+                            self.event_has_data = true;
+                        }
+                    } else {
+                        self.line_state = SseLineState::Ignore;
+                    }
+                }
+                SseLineState::Payload => {
+                    if let Some(event) = self.json.push(byte) {
+                        result.completed |= matches!(event, "response.completed" | "response.done");
+                        if self.capture_events {
+                            if result.events.len() < STREAM_TRACE_EVENT_LIMIT {
+                                result.events.push(event);
+                            } else {
+                                result.omitted_events = result.omitted_events.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                SseLineState::Ignore => {}
+            }
+        }
+        result
+    }
+
+    fn finish_line(&mut self) {
+        if !self.line_has_content {
+            self.event_has_data = false;
+            self.json.reset();
+        }
+        self.prefix_index = 0;
+        self.line_state = SseLineState::Prefix;
+        self.line_has_content = false;
+    }
+}
+
+impl JsonTypeScanner {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn push(&mut self, byte: u8) -> Option<&'static str> {
+        if let Some(kind) = self.string {
+            if self.escaped {
+                // TODO: 增量解码 JSON escape 与 \uXXXX，使转义后的 type 字段和值也可识别。
+                self.escaped = false;
+                self.token.invalidate();
+                return None;
+            }
+            if byte == b'\\' {
+                self.escaped = true;
+                self.token.invalidate();
+                return None;
+            }
+            if byte != b'"' {
+                if matches!(kind, JsonStringKind::Key | JsonStringKind::TypeValue) {
+                    self.token.push(byte);
+                }
+                return None;
+            }
+            self.string = None;
+            return match kind {
+                JsonStringKind::Key => {
+                    self.type_key = self.token.matches(b"type");
+                    None
+                }
+                JsonStringKind::TypeValue => {
+                    self.expect_type_value = false;
+                    self.event_type()
+                }
+                JsonStringKind::Other => None,
+            };
+        }
+
+        if byte.is_ascii_whitespace() {
+            return None;
+        }
+        if byte == b'"' {
+            let kind = if self.depth == 1 && self.expect_key {
+                self.expect_key = false;
+                JsonStringKind::Key
+            } else if self.depth == 1 && self.expect_type_value {
+                JsonStringKind::TypeValue
+            } else {
+                JsonStringKind::Other
+            };
+            self.token.clear();
+            self.string = Some(kind);
+            return None;
+        }
+
+        match byte {
+            b'{' | b'[' => {
+                self.depth = self.depth.saturating_add(1);
+                if self.depth == 1 {
+                    self.expect_key = byte == b'{';
+                }
+                if self.expect_type_value {
+                    self.expect_type_value = false;
+                }
+            }
+            b'}' | b']' => {
+                self.depth = self.depth.saturating_sub(1);
+                self.expect_type_value = false;
+            }
+            b':' if self.depth == 1 => {
+                self.expect_type_value = self.type_key;
+                self.type_key = false;
+            }
+            b',' if self.depth == 1 => {
+                self.expect_key = true;
+                self.type_key = false;
+                self.expect_type_value = false;
+            }
+            _ if self.expect_type_value => self.expect_type_value = false,
+            _ => {}
+        }
+        None
+    }
+
+    fn event_type(&self) -> Option<&'static str> {
+        if self.token.matches(b"response.completed") {
+            Some("response.completed")
+        } else if self.token.matches(b"response.done") {
+            Some("response.done")
+        } else if self.token.matches(b"response.incomplete") {
+            Some("response.incomplete")
+        } else {
+            None
+        }
+    }
+}
+
+impl JsonToken {
+    fn clear(&mut self) {
+        self.len = 0;
+        self.overflow = false;
+    }
+
+    fn invalidate(&mut self) {
+        self.overflow = true;
+    }
+
+    fn push(&mut self, byte: u8) {
+        if self.len < self.bytes.len() {
+            self.bytes[self.len] = byte;
+            self.len += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn matches(&self, expected: &[u8]) -> bool {
+        !self.overflow && self.len == expected.len() && &self.bytes[..self.len] == expected
+    }
+}
+
+fn trace_headers(headers: &HeaderMap) -> BTreeMap<String, Vec<String>> {
+    let mut result = BTreeMap::new();
+    for name in headers.keys() {
+        let values: Vec<_> = headers
+            .get_all(name)
+            .iter()
+            .filter_map(|value| value.to_str().ok().map(str::to_owned))
+            .collect();
+        if !values.is_empty() {
+            result.insert(name.as_str().to_owned(), values);
+        }
+    }
+    result
+}
+
 #[derive(Default)]
 struct CapturedResponse {
     usage: TokenUsage,
     response_id: Option<String>,
+    completed: bool,
 }
 
 struct UsageCapture {
     bytes: Vec<u8>,
     is_sse: bool,
+    completed: bool,
+    completion_scanner: Option<SseEventScanner>,
 }
 
 impl UsageCapture {
@@ -1615,6 +2228,8 @@ impl UsageCapture {
         Self {
             bytes: Vec::new(),
             is_sse,
+            completed: false,
+            completion_scanner: is_sse.then(|| SseEventScanner::new(false)),
         }
     }
 
@@ -1622,6 +2237,11 @@ impl UsageCapture {
         const JSON_LIMIT: usize = 8 * 1024 * 1024;
         const SSE_TAIL_LIMIT: usize = 2 * 1024 * 1024;
         if self.is_sse {
+            self.completed |= self
+                .completion_scanner
+                .as_mut()
+                .map(|scanner| scanner.push(chunk).completed)
+                .unwrap_or(false);
             self.bytes.extend_from_slice(chunk);
             if self.bytes.len() > SSE_TAIL_LIMIT {
                 let overflow = self.bytes.len() - SSE_TAIL_LIMIT;
@@ -1639,6 +2259,9 @@ impl UsageCapture {
                 .unwrap_or_default();
             if prefix.starts_with(b"data:") || prefix.starts_with(b"event:") {
                 self.is_sse = true;
+                let mut scanner = SseEventScanner::new(false);
+                self.completed |= scanner.push(&self.bytes).completed;
+                self.completion_scanner = Some(scanner);
                 if self.bytes.len() > SSE_TAIL_LIMIT {
                     let overflow = self.bytes.len() - SSE_TAIL_LIMIT;
                     self.bytes.drain(..overflow);
@@ -1648,7 +2271,10 @@ impl UsageCapture {
     }
 
     fn finish(self) -> CapturedResponse {
-        let mut captured = CapturedResponse::default();
+        let mut captured = CapturedResponse {
+            completed: self.completed,
+            ..CapturedResponse::default()
+        };
         if let Ok(value) = serde_json::from_slice::<Value>(&self.bytes) {
             merge_capture(&mut captured, &value);
         }
@@ -1666,6 +2292,10 @@ impl UsageCapture {
 }
 
 fn merge_capture(captured: &mut CapturedResponse, value: &Value) {
+    captured.completed |= matches!(
+        value.get("type").and_then(Value::as_str),
+        Some("response.completed" | "response.done")
+    );
     let response = value.get("response").unwrap_or(value);
     if let Some(id) = response.get("id").and_then(Value::as_str) {
         captured.response_id = Some(id.to_owned());
