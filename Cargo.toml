@@ -9,6 +9,7 @@ axum = { version = "0.8", features = ["http2"] }
 async-compression = { version = "0.4", features = ["brotli", "gzip", "tokio", "zlib", "zstd"] }
 bytes = "1"
 futures-util = "0.3"
+mimalloc = "0.1"
 notify = "8"
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider", "stream", "socks", "http2"] }
 rquickjs = "0.12.1"
