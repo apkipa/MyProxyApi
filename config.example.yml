@@ -16,6 +16,10 @@ api_keys:
 websocket:
   managed: true
 
+# 暂存 response.created / response.in_progress，使流在实际输出前仍可按失败规则重试。
+responses:
+  retry_before_output: true
+
 session_affinity:
   ttl_seconds: 86400
 
@@ -53,7 +57,7 @@ rules:
           value: true
         - field: error.kind
           op: in
-          value: [connect, network]
+          value: [connect, network, premature_eof]
     action:
       type: short_failure
       interval_seconds: 1.0

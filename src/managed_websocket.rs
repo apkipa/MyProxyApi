@@ -645,6 +645,7 @@ async fn process_turn(
                     upstream_debug_kind,
                     reusable,
                     record.debug_capture.as_mut(),
+                    config.responses.retry_before_output,
                     &mut emitted,
                 )
                 .await
@@ -660,6 +661,7 @@ async fn process_turn(
                     query,
                     upstream_request,
                     record.debug_capture.as_mut(),
+                    config.responses.retry_before_output,
                     &mut emitted,
                 )
                 .await
@@ -723,6 +725,59 @@ async fn process_turn(
                 }
                 Err(mut failure) => {
                     if failure.downstream_closed {
+                        if let Some(capture) = failure.capture.take() {
+                            if capture.terminal {
+                                let status = capture.status.unwrap_or(if provider.websockets {
+                                    101
+                                } else {
+                                    200
+                                });
+                                let latency_ms =
+                                    capture.terminal_latency_ms.unwrap_or(failure.latency_ms);
+                                state
+                                    .runtime
+                                    .provider_succeeded(&provider.id, status, latency_ms)
+                                    .await;
+                                state
+                                    .runtime
+                                    .bind_sessions(
+                                        &session_keys,
+                                        &provider.id,
+                                        config.session_affinity.ttl_seconds,
+                                    )
+                                    .await;
+                                if let Some(response_id) = capture.response_id.as_deref() {
+                                    state
+                                        .runtime
+                                        .bind_response(
+                                            response_id,
+                                            &provider.id,
+                                            config.session_affinity.ttl_seconds,
+                                        )
+                                        .await;
+                                }
+                                record.provider_id = Some(provider.id.clone());
+                                record.attempts.push(attempt_record(
+                                    &provider.id,
+                                    provider_attempt,
+                                    "success",
+                                    Some(status),
+                                    None,
+                                    latency_ms,
+                                ));
+                                record.finished_at = now_unix();
+                                record.status = status;
+                                record.success = true;
+                                apply_turn_capture(&mut record, &capture);
+                                state
+                                    .runtime
+                                    .finish_request(record, config.history_limit)
+                                    .await;
+                                session.complete(provider_request, &capture);
+                                return false;
+                            }
+                            apply_turn_capture(&mut record, &capture);
+                        }
                         record.provider_id = Some(provider.id.clone());
                         record.attempts.push(attempt_record(
                             &provider.id,
@@ -732,9 +787,6 @@ async fn process_turn(
                             Some(failure.kind),
                             failure.latency_ms,
                         ));
-                        if let Some(capture) = failure.capture.take() {
-                            apply_turn_capture(&mut record, &capture);
-                        }
                         finish_failed_record(state, record, config.history_limit, 499).await;
                         return false;
                     }
@@ -977,6 +1029,7 @@ async fn execute_websocket_turn(
     request_debug_kind: &'static str,
     reusable: Option<HttpWebSocket>,
     mut debug_capture: Option<&mut DebugCaptureBuilder>,
+    retry_before_output: bool,
     emitted: &mut bool,
 ) -> Result<TurnSuccess, TurnFailure> {
     let started = Instant::now();
@@ -1030,7 +1083,12 @@ async fn execute_websocket_turn(
     .await?
     .map_err(|error| TurnFailure::network("network", error.to_string(), elapsed_ms(started)))?;
 
-    let mut capture = TurnCapture::default();
+    let mut capture = TurnCapture {
+        status: Some(101),
+        ..TurnCapture::default()
+    };
+    let mut pending = Vec::new();
+    let mut pending_bytes = 0usize;
     loop {
         let next = match await_with_downstream(
             upstream.next_frame(),
@@ -1087,21 +1145,49 @@ async fn execute_websocket_turn(
                 }
                 let value = serde_json::from_slice::<Value>(bytes).ok();
                 if let Some(value) = value.as_ref() {
-                    capture.observe(value);
+                    capture.observe(value, elapsed_ms(started));
                     if is_error_event(value) {
                         return Err(TurnFailure::event(value, *emitted, elapsed_ms(started))
                             .with_capture(capture));
                     }
                 }
-                if downstream.send(message).await.is_err() {
-                    return Err(TurnFailure::downstream(*emitted, elapsed_ms(started))
+                if retry_before_output
+                    && !*emitted
+                    && value.as_ref().is_some_and(is_lifecycle_event)
+                    && pending_bytes.saturating_add(message.payload().len()) <= 1024 * 1024
+                {
+                    pending_bytes = pending_bytes.saturating_add(message.payload().len());
+                    pending.push(message);
+                    continue;
+                }
+                for pending_message in pending.drain(..) {
+                    if let Err(timed_out) =
+                        send_downstream_until(downstream, pending_message, deadline).await
+                    {
+                        return Err(TurnFailure::downstream_write(
+                            *emitted,
+                            elapsed_ms(started),
+                            timed_out,
+                        )
                         .with_capture(capture));
+                    }
+                    *emitted = true;
+                }
+                if let Err(timed_out) = send_downstream_until(downstream, message, deadline).await {
+                    return Err(TurnFailure::downstream_write(
+                        *emitted,
+                        elapsed_ms(started),
+                        timed_out,
+                    )
+                    .with_capture(capture));
                 }
                 *emitted = true;
                 if capture.terminal {
                     return Ok(TurnSuccess {
                         status: 101,
-                        latency_ms: elapsed_ms(started),
+                        latency_ms: capture
+                            .terminal_latency_ms
+                            .unwrap_or_else(|| elapsed_ms(started)),
                         capture,
                         upstream: Some(upstream),
                     });
@@ -1135,6 +1221,7 @@ async fn execute_http_turn(
     query: Option<&str>,
     request: Value,
     mut debug_capture: Option<&mut DebugCaptureBuilder>,
+    retry_before_output: bool,
     emitted: &mut bool,
 ) -> Result<TurnSuccess, TurnFailure> {
     let started = Instant::now();
@@ -1317,26 +1404,37 @@ async fn execute_http_turn(
                 elapsed_ms(started),
             )
         })?;
+        if is_error_event(&response_value) {
+            return Err(TurnFailure::event(
+                &response_value,
+                *emitted,
+                elapsed_ms(started),
+            ));
+        }
         let event = if response_value.get("type").is_some() {
             response_value
         } else {
             json!({ "type": "response.completed", "response": response_value })
         };
-        let mut capture = TurnCapture::default();
-        capture.observe(&event);
-        if downstream
-            .send(Frame::text(event.to_string()))
-            .await
-            .is_err()
+        let mut capture = TurnCapture {
+            status: Some(status.as_u16()),
+            ..TurnCapture::default()
+        };
+        capture.observe(&event, elapsed_ms(started));
+        if let Err(timed_out) =
+            send_downstream_until(downstream, Frame::text(event.to_string()), deadline).await
         {
             return Err(
-                TurnFailure::downstream(*emitted, elapsed_ms(started)).with_capture(capture)
+                TurnFailure::downstream_write(*emitted, elapsed_ms(started), timed_out)
+                    .with_capture(capture),
             );
         }
         *emitted = true;
         return Ok(TurnSuccess {
             status: status.as_u16(),
-            latency_ms: elapsed_ms(started),
+            latency_ms: capture
+                .terminal_latency_ms
+                .unwrap_or_else(|| elapsed_ms(started)),
             capture,
             upstream: None,
         });
@@ -1358,7 +1456,12 @@ async fn execute_http_turn(
             response_content_type.as_deref(),
         )
     });
-    let mut capture = TurnCapture::default();
+    let mut capture = TurnCapture {
+        status: Some(status.as_u16()),
+        ..TurnCapture::default()
+    };
+    let mut pending = Vec::new();
+    let mut pending_bytes = 0usize;
     loop {
         if read_buffer.capacity() == 0 {
             read_buffer.reserve(16 * 1024);
@@ -1399,22 +1502,51 @@ async fn execute_http_turn(
             }
             let value = serde_json::from_str::<Value>(&data).ok();
             if let Some(value) = value.as_ref() {
-                capture.observe(value);
+                capture.observe(value, elapsed_ms(started));
                 if is_error_event(value) {
                     return Err(TurnFailure::event(value, *emitted, elapsed_ms(started))
                         .with_capture(capture));
                 }
             }
-            if downstream.send(Frame::text(data)).await.is_err() {
-                return Err(
-                    TurnFailure::downstream(*emitted, elapsed_ms(started)).with_capture(capture)
-                );
+            if retry_before_output
+                && !*emitted
+                && value.as_ref().is_some_and(is_lifecycle_event)
+                && pending_bytes.saturating_add(data.len()) <= 1024 * 1024
+            {
+                pending_bytes = pending_bytes.saturating_add(data.len());
+                pending.push(data);
+                continue;
+            }
+            for pending_data in pending.drain(..) {
+                if let Err(timed_out) =
+                    send_downstream_until(downstream, Frame::text(pending_data), deadline).await
+                {
+                    return Err(TurnFailure::downstream_write(
+                        *emitted,
+                        elapsed_ms(started),
+                        timed_out,
+                    )
+                    .with_capture(capture));
+                }
+                *emitted = true;
+            }
+            if let Err(timed_out) =
+                send_downstream_until(downstream, Frame::text(data), deadline).await
+            {
+                return Err(TurnFailure::downstream_write(
+                    *emitted,
+                    elapsed_ms(started),
+                    timed_out,
+                )
+                .with_capture(capture));
             }
             *emitted = true;
             if capture.terminal {
                 return Ok(TurnSuccess {
                     status: status.as_u16(),
-                    latency_ms: elapsed_ms(started),
+                    latency_ms: capture
+                        .terminal_latency_ms
+                        .unwrap_or_else(|| elapsed_ms(started)),
                     capture,
                     upstream: None,
                 });
@@ -1425,22 +1557,51 @@ async fn execute_http_turn(
         if data != "[DONE]" {
             let value = serde_json::from_str::<Value>(&data).ok();
             if let Some(value) = value.as_ref() {
-                capture.observe(value);
+                capture.observe(value, elapsed_ms(started));
                 if is_error_event(value) {
                     return Err(TurnFailure::event(value, *emitted, elapsed_ms(started))
                         .with_capture(capture));
                 }
             }
-            if downstream.send(Frame::text(data)).await.is_err() {
-                return Err(
-                    TurnFailure::downstream(*emitted, elapsed_ms(started)).with_capture(capture)
-                );
+            if retry_before_output
+                && !*emitted
+                && value.as_ref().is_some_and(is_lifecycle_event)
+                && pending_bytes.saturating_add(data.len()) <= 1024 * 1024
+            {
+                pending_bytes = pending_bytes.saturating_add(data.len());
+                pending.push(data);
+                continue;
+            }
+            for pending_data in pending.drain(..) {
+                if let Err(timed_out) =
+                    send_downstream_until(downstream, Frame::text(pending_data), deadline).await
+                {
+                    return Err(TurnFailure::downstream_write(
+                        *emitted,
+                        elapsed_ms(started),
+                        timed_out,
+                    )
+                    .with_capture(capture));
+                }
+                *emitted = true;
+            }
+            if let Err(timed_out) =
+                send_downstream_until(downstream, Frame::text(data), deadline).await
+            {
+                return Err(TurnFailure::downstream_write(
+                    *emitted,
+                    elapsed_ms(started),
+                    timed_out,
+                )
+                .with_capture(capture));
             }
             *emitted = true;
             if capture.terminal {
                 return Ok(TurnSuccess {
                     status: status.as_u16(),
-                    latency_ms: elapsed_ms(started),
+                    latency_ms: capture
+                        .terminal_latency_ms
+                        .unwrap_or_else(|| elapsed_ms(started)),
                     capture,
                     upstream: None,
                 });
@@ -1562,6 +1723,8 @@ fn websocket_failure(error: WebSocketError) -> ConnectFailure {
 struct TurnCapture {
     usage: TokenUsage,
     response_id: Option<String>,
+    status: Option<u16>,
+    terminal_latency_ms: Option<u64>,
     output: Vec<Value>,
     output_by_index: BTreeMap<i64, Value>,
     output_fallback: Vec<Value>,
@@ -1569,7 +1732,7 @@ struct TurnCapture {
 }
 
 impl TurnCapture {
-    fn observe(&mut self, value: &Value) {
+    fn observe(&mut self, value: &Value, at_ms: u64) {
         let event_type = value
             .get("type")
             .and_then(Value::as_str)
@@ -1598,6 +1761,9 @@ impl TurnCapture {
             event_type,
             "response.completed" | "response.done" | "response.incomplete"
         ) {
+            if !self.terminal {
+                self.terminal_latency_ms = Some(at_ms);
+            }
             if self.output.is_empty() {
                 self.output = self
                     .output_by_index
@@ -1641,6 +1807,18 @@ struct TurnFailure {
     latency_ms: u64,
 }
 
+async fn send_downstream_until(
+    downstream: &mut DownstreamSender,
+    frame: Frame,
+    deadline: Instant,
+) -> Result<(), bool> {
+    match tokio::time::timeout_at(deadline.into(), downstream.send(frame)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(false),
+        Err(_) => Err(true),
+    }
+}
+
 impl TurnFailure {
     fn local(message: String) -> Self {
         Self::network("body", message, 0)
@@ -1672,6 +1850,22 @@ impl TurnFailure {
             downstream_closed: true,
             emitted,
             ..Self::network("downstream", "下游 WebSocket 已关闭".to_owned(), latency_ms)
+        }
+    }
+
+    fn downstream_write(emitted: bool, latency_ms: u64, timed_out: bool) -> Self {
+        if timed_out {
+            Self {
+                downstream_closed: true,
+                emitted,
+                ..Self::network(
+                    "downstream",
+                    "向下游 WebSocket 发送数据超时".to_owned(),
+                    latency_ms,
+                )
+            }
+        } else {
+            Self::downstream(emitted, latency_ms)
         }
     }
 
@@ -1725,10 +1919,12 @@ fn extract_error_info(body: &str) -> ErrorInfo {
     };
     let error = value
         .get("error")
+        .filter(|error| !error.is_null())
         .or_else(|| {
             value
                 .get("response")
                 .and_then(|response| response.get("error"))
+                .filter(|error| !error.is_null())
         })
         .unwrap_or(&value);
     ErrorInfo {
@@ -1754,6 +1950,13 @@ fn is_error_event(value: &Value) -> bool {
     matches!(
         value.get("type").and_then(Value::as_str),
         Some("error" | "response.failed")
+    )
+}
+
+fn is_lifecycle_event(value: &Value) -> bool {
+    matches!(
+        value.get("type").and_then(Value::as_str),
+        Some("response.created" | "response.in_progress")
     )
 }
 
@@ -1851,12 +2054,17 @@ async fn acknowledge_split_close(downstream_rx: &mut DownstreamReceiver) {
 }
 
 async fn send_error_event(downstream: &mut DownstreamSender, message: &str) -> bool {
-    downstream
-        .send(Frame::text(
-            json!({ "type": "error", "error": { "message": message } }).to_string(),
-        ))
-        .await
-        .is_ok()
+    // TODO: 评估是否需要将失败后的下游错误事件发送上限改为独立的全局配置。
+    matches!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            downstream.send(Frame::text(
+                json!({ "type": "error", "error": { "message": message } }).to_string(),
+            )),
+        )
+        .await,
+        Ok(Ok(()))
+    )
 }
 
 async fn finish_failed_record(

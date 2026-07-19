@@ -28,6 +28,7 @@ use yawc::{
 const WEBSOCKET_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const WEBSOCKET_MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PENDING_PASSTHROUGH_TURNS: usize = 64;
+const WEBSOCKET_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub async fn responses(
     State(state): State<AppState>,
@@ -216,7 +217,13 @@ async fn handle_passthrough_socket(
                             OpCode::Binary => Frame::binary(rewritten.into_bytes()),
                             _ => Frame::text(rewritten),
                         };
-                        match upstream.send(first_upstream).await {
+                        match send_websocket_until(
+                            &mut upstream,
+                            first_upstream,
+                            Some(started + Duration::from_secs(provider.timeout_seconds)),
+                        )
+                        .await
+                        {
                             Ok(()) => {
                                 tracing::info!(
                                     provider = %provider.id,
@@ -238,10 +245,10 @@ async fn handle_passthrough_socket(
                                 )
                                 .await
                             }
-                            Err(error) => AttemptOutcome::Failed {
+                            Err((kind, error)) => AttemptOutcome::Failed {
                                 capture: WebSocketCapture::default(),
                                 failure: AttemptFailure::transport(
-                                    "network",
+                                    kind,
                                     format!("发送首个 WebSocket 消息失败: {error}"),
                                     true,
                                     elapsed_ms(started),
@@ -548,7 +555,12 @@ async fn relay(
         tokio::pin!(timeout);
         tokio::select! {
             _ = &mut timeout => {
-                let _ = upstream.send(Frame::close(CloseCode::Normal, "")).await;
+                let _ = send_websocket_until(
+                    upstream,
+                    Frame::close(CloseCode::Normal, ""),
+                    None,
+                )
+                .await;
                 let replayable = !connection_committed
                     && active_replayable
                     && !active_emitted
@@ -582,7 +594,12 @@ async fn relay(
                         match message.opcode() {
                             OpCode::Text | OpCode::Binary => {
                                 if message.payload().len() > WEBSOCKET_MAX_MESSAGE_BYTES {
-                                    let _ = upstream.send(Frame::close(CloseCode::Normal, "")).await;
+                                    let _ = send_websocket_until(
+                                        upstream,
+                                        Frame::close(CloseCode::Normal, ""),
+                                        None,
+                                    )
+                                    .await;
                                     send_error(downstream, "WebSocket 消息解压后大小超过限制").await;
                                     finish_active_passthrough_client_closed(
                                         state,
@@ -616,9 +633,12 @@ async fn relay(
                                                 .saturating_add(message.payload().len())
                                                 > WEBSOCKET_MAX_MESSAGE_BYTES)
                                     {
-                                        let _ = upstream
-                                            .send(Frame::close(CloseCode::Normal, ""))
-                                            .await;
+                                        let _ = send_websocket_until(
+                                            upstream,
+                                            Frame::close(CloseCode::Normal, ""),
+                                            None,
+                                        )
+                                        .await;
                                         send_error(
                                             downstream,
                                             "等待处理的 WebSocket 请求数量或总大小超过限制",
@@ -705,7 +725,9 @@ async fn relay(
                                     );
                                     active_replayable = false;
                                 }
-                                if let Err(error) = upstream.send(message).await {
+                                if let Err((kind, error)) =
+                                    send_websocket_until(upstream, message, active_deadline).await
+                                {
                                     if active_record.is_none() {
                                         send_error(
                                             downstream,
@@ -725,12 +747,12 @@ async fn relay(
                                         &mut pending_turns,
                                         false,
                                         502,
-                                        "network",
+                                        kind,
                                         &format!("向上游发送 WebSocket 消息失败: {error}"),
                                     )
                                     .await;
                                     let mut failure = AttemptFailure::transport(
-                                        "network",
+                                        kind,
                                         format!("向上游发送 WebSocket 消息失败: {error}"),
                                         replayable,
                                         elapsed_ms(active_started),
@@ -743,7 +765,7 @@ async fn relay(
                                 }
                             }
                             OpCode::Close => {
-                                let _ = upstream.send(message).await;
+                                let _ = send_websocket_until(upstream, message, None).await;
                                 acknowledge_received_close(downstream).await;
                                 finish_active_passthrough_client_closed(
                                     state,
@@ -772,7 +794,12 @@ async fn relay(
                         }
                     }
                     Err(_) => {
-                        let _ = upstream.send(Frame::close(CloseCode::Normal, "")).await;
+                        let _ = send_websocket_until(
+                            upstream,
+                            Frame::close(CloseCode::Normal, ""),
+                            None,
+                        )
+                        .await;
                         finish_active_passthrough_client_closed(
                             state,
                             config.history_limit,
@@ -804,7 +831,12 @@ async fn relay(
                         if matches!(message.opcode(), OpCode::Text | OpCode::Binary)
                             && message.payload().len() > WEBSOCKET_MAX_MESSAGE_BYTES
                         {
-                            let _ = upstream.send(Frame::close(CloseCode::Size, "")).await;
+                            let _ = send_websocket_until(
+                                upstream,
+                                Frame::close(CloseCode::Size, ""),
+                                None,
+                            )
+                            .await;
                             if active_record.is_none() {
                                 send_error(
                                     downstream,
@@ -853,17 +885,24 @@ async fn relay(
                                 if let Some(value) = websocket_json(&message) {
                                     if is_error_event(&value) {
                                         if active_record.is_none() {
-                                            let _ = downstream.send(message).await;
-                                            let _ = upstream
-                                                .send(Frame::close(CloseCode::Normal, ""))
-                                                .await;
+                                            let _ =
+                                                send_websocket_until(downstream, message, None).await;
+                                            let _ = send_websocket_until(
+                                                upstream,
+                                                Frame::close(CloseCode::Normal, ""),
+                                                None,
+                                            )
+                                            .await;
                                             return AttemptOutcome::Handled;
                                         }
                                         let body = value.to_string();
                                         let info = extract_error_info(&body);
-                                        let _ = upstream
-                                            .send(Frame::close(CloseCode::Normal, ""))
-                                            .await;
+                                        let _ = send_websocket_until(
+                                            upstream,
+                                            Frame::close(CloseCode::Normal, ""),
+                                            None,
+                                        )
+                                        .await;
                                         let replayable = !connection_committed
                                             && active_replayable
                                             && !active_emitted
@@ -898,10 +937,38 @@ async fn relay(
                                         };
                                     }
                                 }
-                                if downstream.send(message).await.is_err() {
-                                    let _ = upstream
-                                        .send(Frame::close(CloseCode::Normal, ""))
-                                        .await;
+                                let completed_record = active_capture
+                                    .terminal
+                                    .then(|| {
+                                        active_record
+                                            .take()
+                                            .map(|record| (record, elapsed_ms(active_started)))
+                                    })
+                                    .flatten();
+                                let completed_turn = completed_record.is_some();
+                                let downstream_result =
+                                    send_websocket_until(downstream, message, active_deadline).await;
+                                if let Some((record, upstream_latency_ms)) = completed_record {
+                                    finish_passthrough_success(
+                                        state,
+                                        config,
+                                        provider,
+                                        record,
+                                        &active_capture,
+                                        &active_session_keys,
+                                        active_attempt,
+                                        upstream_latency_ms,
+                                    )
+                                    .await;
+                                    connection_committed = true;
+                                }
+                                if downstream_result.is_err() {
+                                    let _ = send_websocket_until(
+                                        upstream,
+                                        Frame::close(CloseCode::Normal, ""),
+                                        None,
+                                    )
+                                    .await;
                                     finish_active_passthrough_client_closed(
                                         state,
                                         config.history_limit,
@@ -928,22 +995,7 @@ async fn relay(
                                 if active_record.is_some() {
                                     active_emitted = true;
                                 }
-                                if active_capture.terminal && active_record.is_some() {
-                                    let record = active_record
-                                        .take()
-                                        .expect("terminal websocket event has an active request");
-                                    finish_passthrough_success(
-                                        state,
-                                        config,
-                                        provider,
-                                        record,
-                                        &active_capture,
-                                        &active_session_keys,
-                                        active_attempt,
-                                        active_started,
-                                    )
-                                    .await;
-                                    connection_committed = true;
+                                if completed_turn {
                                     if let Some(turn) = pending_turns.pop_front() {
                                         pending_turn_bytes = pending_turn_bytes
                                             .saturating_sub(turn.queued_bytes);
@@ -967,7 +1019,7 @@ async fn relay(
                                 let code = message.close_code();
                                 let reason = message.close_reason().ok().flatten().unwrap_or_default();
                                 if active_record.is_none() {
-                                    let _ = downstream.send(message).await;
+                                    let _ = send_websocket_until(downstream, message, None).await;
                                     acknowledge_received_close(upstream).await;
                                     return AttemptOutcome::Handled;
                                 }
@@ -1109,9 +1161,8 @@ async fn finish_passthrough_success(
     capture: &WebSocketCapture,
     session_keys: &[String],
     attempt: u32,
-    started: Instant,
+    latency_ms: u64,
 ) {
-    let latency_ms = elapsed_ms(started);
     state
         .runtime
         .provider_succeeded(&provider.id, 101, latency_ms)
@@ -1251,6 +1302,22 @@ fn apply_capture(record: &mut RequestRecord, capture: &WebSocketCapture) {
     record.total_tokens = capture.usage.total_tokens;
 }
 
+async fn send_websocket_until(
+    socket: &mut HttpWebSocket,
+    frame: Frame,
+    deadline: Option<Instant>,
+) -> Result<(), (&'static str, String)> {
+    let result = match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline.into(), socket.send(frame)).await,
+        None => tokio::time::timeout(WEBSOCKET_CLEANUP_TIMEOUT, socket.send(frame)).await,
+    };
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(("network", error.to_string())),
+        Err(_) => Err(("timeout", "WebSocket 发送超时".to_owned())),
+    }
+}
+
 async fn send_attempt_failure(socket: &mut HttpWebSocket, failure: &mut AttemptFailure) {
     if let Some((opcode, payload)) = failure.event.take() {
         let frame = if opcode == OpCode::Binary {
@@ -1258,16 +1325,16 @@ async fn send_attempt_failure(socket: &mut HttpWebSocket, failure: &mut AttemptF
         } else {
             Frame::text(payload)
         };
-        let _ = socket.send(frame).await;
+        let _ = send_websocket_until(socket, frame, None).await;
     } else {
         let payload = json!({
             "type": "error",
             "error": { "message": failure.message }
         })
         .to_string();
-        let _ = socket.send(Frame::text(payload)).await;
+        let _ = send_websocket_until(socket, Frame::text(payload), None).await;
     }
-    let _ = socket.send(Frame::close(CloseCode::Normal, "")).await;
+    let _ = send_websocket_until(socket, Frame::close(CloseCode::Normal, ""), None).await;
 }
 
 async fn finish_failed_websocket(
@@ -1290,8 +1357,8 @@ async fn send_error(socket: &mut HttpWebSocket, message: &str) {
         "error": { "message": message }
     })
     .to_string();
-    let _ = socket.send(Frame::text(payload)).await;
-    let _ = socket.send(Frame::close(CloseCode::Normal, "")).await;
+    let _ = send_websocket_until(socket, Frame::text(payload), None).await;
+    let _ = send_websocket_until(socket, Frame::close(CloseCode::Normal, ""), None).await;
 }
 
 fn first_action(config: &AppConfig, facts: &FailureFacts<'_>) -> RuleAction {

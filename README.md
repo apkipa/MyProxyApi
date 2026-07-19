@@ -150,6 +150,8 @@ HTTP 流式请求还会附加一条 `stream_trace` 调试消息，记录上游�
 
 Responses 流观察到 `response.completed` 或 `response.done` 后锁定本次调用成功，但不会主动结束上游流；后续非空数据继续透明转发。完成后的下游关闭或传输错误只写入日志与 Debug，不会覆盖成功、触发失败规则或标记长失败。0 字节 chunk 直接忽略。
 
+`responses.retry_before_output` 默认开启。普通 HTTP Responses 与托管 WebSocket turn 都会先暂存 `response.created` / `response.in_progress`；在实际输出前收到 `error` 或 `response.failed` 时，丢弃暂存事件并按失败规则处理。关闭后生命周期事件立即透传，流内失败仍会被正确统计。暂存固定上限为 1 MiB，超限后立即透传并不再重试。无论是否允许重试，普通 HTTP 的提供商 `timeout_seconds` 都覆盖从发起请求到首次实际输出；开始实际输出后，它作为相邻上游数据包之间的最大静默间隔，防止半截流永久挂起。首次输出前结束使用 `error.kind = premature_eof`。
+
 ## 规则
 
 支持字段：
@@ -176,6 +178,8 @@ when:
 - `short_failure`：固定等待 `interval_seconds` 后重试同一提供商，支持精确到毫秒的小数秒（例如 `0.25`）；总尝试达到 `max_attempts` 后标记长失败 `long_failure_seconds`。
 - `long_failure`：立即标记提供商长失败 `duration_seconds` 并切换下一候选。
 - `pass_through`：立即透传错误，可用于提前终止后续规则。
+
+Web UI 新建规则时提供常见瞬时错误、服务过载、请求限流和 HTTP 服务端错误模板；模板只生成普通可编辑规则，不引入额外的隐藏匹配逻辑。
 
 ## 模型映射
 

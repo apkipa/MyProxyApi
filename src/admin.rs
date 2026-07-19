@@ -83,6 +83,7 @@ pub struct SettingsView {
     management_key_set: bool,
     api_keys: Vec<ApiKeyView>,
     websocket: crate::config::WebSocketConfig,
+    responses: crate::config::ResponsesConfig,
     session_affinity: crate::config::SessionAffinityConfig,
     history_limit: usize,
     log_limit: usize,
@@ -106,6 +107,8 @@ pub struct SettingsInput {
     api_keys: Vec<ApiKeyInput>,
     #[serde(default)]
     websocket: crate::config::WebSocketConfig,
+    #[serde(default)]
+    responses: crate::config::ResponsesConfig,
     session_affinity: crate::config::SessionAffinityConfig,
     history_limit: usize,
     log_limit: usize,
@@ -329,6 +332,7 @@ pub async fn put_config(State(state): State<AppState>, Json(input): Json<ConfigI
         management: current.management,
         api_keys: current.api_keys,
         websocket: current.websocket,
+        responses: current.responses,
         session_affinity: current.session_affinity,
         history_limit: current.history_limit,
         log_limit: current.log_limit,
@@ -412,6 +416,7 @@ pub async fn put_settings(
         },
         api_keys,
         websocket: input.websocket,
+        responses: input.responses,
         session_affinity: input.session_affinity,
         history_limit: input.history_limit,
         log_limit: input.log_limit,
@@ -998,6 +1003,7 @@ fn settings_view(state: &AppState, config: &AppConfig) -> SettingsView {
             })
             .collect(),
         websocket: config.websocket.clone(),
+        responses: config.responses.clone(),
         session_affinity: config.session_affinity.clone(),
         history_limit: config.history_limit,
         log_limit: config.log_limit,

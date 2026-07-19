@@ -18,7 +18,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bytes::{Bytes, BytesMut};
-use futures_util::StreamExt;
+use futures_util::{stream, StreamExt};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -26,7 +26,7 @@ use std::io::{Cursor, Error as IoError, ErrorKind};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 use tokio_util::io::StreamReader;
 
 pub(crate) const MAX_DECODED_ERROR_BYTES: usize = 16 * 1024 * 1024;
@@ -406,7 +406,7 @@ async fn proxy_inner(
             let result =
                 tokio::time::timeout(Duration::from_secs(provider.timeout_seconds), send).await;
 
-            let upstream = match result {
+            let mut upstream = match result {
                 Ok(Ok(response)) => response,
                 timed_result => {
                     let latency_ms = elapsed_ms(started);
@@ -627,8 +627,237 @@ async fn proxy_inner(
                     latency_ms,
                     "upstream responses stream started"
                 );
+                let output_timeout =
+                    Duration::from_secs(provider.timeout_seconds).saturating_sub(started.elapsed());
+                let idle_timeout = Duration::from_secs(provider.timeout_seconds);
+                let (initial_chunks, first_output_timeout) = if endpoint == ProxyEndpoint::Responses
+                    && stream_requested
+                    && config.responses.retry_before_output
+                {
+                    match preflight_response(&mut upstream, &content_codings, output_timeout).await
+                    {
+                        StreamPreflight::Ready {
+                            chunks,
+                            output_started,
+                        } => (
+                            chunks,
+                            (!output_started).then(|| {
+                                Duration::from_secs(provider.timeout_seconds)
+                                    .saturating_sub(started.elapsed())
+                            }),
+                        ),
+                        StreamPreflight::Failed {
+                            chunks,
+                            observed,
+                            kind,
+                            error,
+                        } => {
+                            let message = error
+                                .message
+                                .clone()
+                                .unwrap_or_else(|| "上游返回 response.failed".to_owned());
+                            let latency_ms = elapsed_ms(started);
+                            let facts = FailureFacts {
+                                provider_id: &provider.id,
+                                provider_name: provider.display_name(),
+                                provider_base_url: &provider.base_url,
+                                provider_priority: provider.priority,
+                                model: &model,
+                                stream: true,
+                                attempt: provider_attempt,
+                                status: Some(status.as_u16()),
+                                error_kind: kind,
+                                error_code: error.code.as_deref(),
+                                error_type: error.error_type.as_deref(),
+                                error_message: error.message.as_deref(),
+                                http_body: None,
+                                headers: Some(upstream.headers()),
+                            };
+                            let action = first_action(&config, &facts);
+                            if kind != "response"
+                                || !matches!(&action, RuleAction::PassThrough { .. })
+                            {
+                                if let Some(capture) = record.debug_capture.as_mut() {
+                                    capture.push_bytes(
+                                        "upstream_to_proxy",
+                                        "response",
+                                        Some(provider.display_name()),
+                                        Some(status.as_u16()),
+                                        Some("text/event-stream"),
+                                        &observed,
+                                    );
+                                }
+                            }
+                            match action {
+                                RuleAction::ShortFailure {
+                                    interval_seconds,
+                                    max_attempts,
+                                    ..
+                                } if provider_attempt < max_attempts => {
+                                    state
+                                        .runtime
+                                        .provider_failed(
+                                            &provider.id,
+                                            Some(status.as_u16()),
+                                            message.clone(),
+                                            latency_ms,
+                                        )
+                                        .await;
+                                    state.runtime.provider_short_retry(&provider.id).await;
+                                    record.attempts.push(attempt_record(
+                                        &provider.id,
+                                        provider_attempt,
+                                        "short_retry",
+                                        Some(status.as_u16()),
+                                        Some(kind),
+                                        latency_ms,
+                                    ));
+                                    tokio::time::sleep(retry_interval_duration(interval_seconds))
+                                        .await;
+                                    continue;
+                                }
+                                RuleAction::ShortFailure {
+                                    long_failure_seconds,
+                                    ..
+                                } => {
+                                    state
+                                        .runtime
+                                        .provider_failed(
+                                            &provider.id,
+                                            Some(status.as_u16()),
+                                            message.clone(),
+                                            latency_ms,
+                                        )
+                                        .await;
+                                    record.attempts.push(attempt_record(
+                                        &provider.id,
+                                        provider_attempt,
+                                        "long_failure",
+                                        Some(status.as_u16()),
+                                        Some(kind),
+                                        latency_ms,
+                                    ));
+                                    state
+                                        .runtime
+                                        .mark_long_failure(
+                                            &provider.id,
+                                            long_failure_seconds,
+                                            message.clone(),
+                                        )
+                                        .await;
+                                    last_failure = Some(BufferedResponse::gateway(
+                                        StatusCode::BAD_GATEWAY,
+                                        message,
+                                        provider.id.clone(),
+                                        total_attempts,
+                                    ));
+                                    break;
+                                }
+                                RuleAction::LongFailure { duration_seconds } => {
+                                    state
+                                        .runtime
+                                        .provider_failed(
+                                            &provider.id,
+                                            Some(status.as_u16()),
+                                            message.clone(),
+                                            latency_ms,
+                                        )
+                                        .await;
+                                    record.attempts.push(attempt_record(
+                                        &provider.id,
+                                        provider_attempt,
+                                        "long_failure",
+                                        Some(status.as_u16()),
+                                        Some(kind),
+                                        latency_ms,
+                                    ));
+                                    state
+                                        .runtime
+                                        .mark_long_failure(
+                                            &provider.id,
+                                            duration_seconds,
+                                            message.clone(),
+                                        )
+                                        .await;
+                                    last_failure = Some(BufferedResponse::gateway(
+                                        StatusCode::BAD_GATEWAY,
+                                        message,
+                                        provider.id.clone(),
+                                        total_attempts,
+                                    ));
+                                    break;
+                                }
+                                RuleAction::PassThrough { duration_seconds } => {
+                                    if kind == "response" {
+                                        return stream_response(
+                                            upstream,
+                                            chunks,
+                                            state.clone(),
+                                            provider,
+                                            provider_attempt,
+                                            total_attempts,
+                                            started,
+                                            session_keys,
+                                            config,
+                                            content_codings,
+                                            preserve_content_encoding,
+                                            true,
+                                            None,
+                                            idle_timeout,
+                                            record,
+                                        );
+                                    }
+                                    state
+                                        .runtime
+                                        .provider_failed(
+                                            &provider.id,
+                                            Some(status.as_u16()),
+                                            message.clone(),
+                                            latency_ms,
+                                        )
+                                        .await;
+                                    record.attempts.push(attempt_record(
+                                        &provider.id,
+                                        provider_attempt,
+                                        "pass_through",
+                                        Some(status.as_u16()),
+                                        Some(kind),
+                                        latency_ms,
+                                    ));
+                                    state
+                                        .runtime
+                                        .mark_long_failure(
+                                            &provider.id,
+                                            duration_seconds,
+                                            message.clone(),
+                                        )
+                                        .await;
+                                    record.provider_id = Some(provider.id.clone());
+                                    let response = BufferedResponse::gateway(
+                                        StatusCode::BAD_GATEWAY,
+                                        message,
+                                        provider.id.clone(),
+                                        total_attempts,
+                                    );
+                                    return finish_failed_buffered(
+                                        state,
+                                        record,
+                                        response.into_response(),
+                                        config.history_limit,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                } else if endpoint == ProxyEndpoint::Responses {
+                    (Vec::new(), Some(output_timeout))
+                } else {
+                    (Vec::new(), None)
+                };
                 return stream_response(
                     upstream,
+                    initial_chunks,
                     state.clone(),
                     provider,
                     provider_attempt,
@@ -639,6 +868,8 @@ async fn proxy_inner(
                     content_codings,
                     preserve_content_encoding,
                     endpoint == ProxyEndpoint::Responses,
+                    first_output_timeout,
+                    idle_timeout,
                     record,
                 );
             }
@@ -882,6 +1113,613 @@ fn first_action(config: &AppConfig, facts: &FailureFacts<'_>) -> RuleAction {
         .unwrap_or_else(RuleAction::implicit_pass_through)
 }
 
+enum StreamPreflight {
+    Ready {
+        chunks: Vec<Bytes>,
+        output_started: bool,
+    },
+    Failed {
+        chunks: Vec<Bytes>,
+        observed: Bytes,
+        kind: &'static str,
+        error: ErrorInfo,
+    },
+}
+
+async fn preflight_response(
+    upstream: &mut reqwest::Response,
+    content_codings: &[ContentCoding],
+    timeout: Duration,
+) -> StreamPreflight {
+    const LIMIT: usize = 1024 * 1024;
+    let mut chunks = Vec::new();
+    let mut observed = BytesMut::new();
+    let mut scanner = BootstrapSseScanner::default();
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    if content_codings.is_empty() {
+        loop {
+            let item = match tokio::time::timeout_at(deadline, upstream.chunk()).await {
+                Ok(item) => item,
+                Err(_) => {
+                    return StreamPreflight::Failed {
+                        chunks,
+                        observed: observed.freeze(),
+                        kind: "timeout",
+                        error: ErrorInfo {
+                            message: Some("等待上游首次实际输出超时".to_owned()),
+                            ..ErrorInfo::default()
+                        },
+                    }
+                }
+            };
+            match item {
+                Ok(Some(chunk)) => {
+                    observed.extend_from_slice(&chunk);
+                    let decision = scanner.push(&chunk);
+                    chunks.push(chunk);
+                    match decision {
+                        Some(Ok(())) => {
+                            return StreamPreflight::Ready {
+                                chunks,
+                                output_started: true,
+                            }
+                        }
+                        Some(Err(error)) => {
+                            return StreamPreflight::Failed {
+                                chunks,
+                                observed: observed.freeze(),
+                                kind: "response",
+                                error,
+                            }
+                        }
+                        None if observed.len() < LIMIT => {}
+                        None => {
+                            return StreamPreflight::Ready {
+                                chunks,
+                                output_started: false,
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    match scanner
+                        .finish()
+                        .or_else(|| inspect_bootstrap_event(&observed))
+                    {
+                        Some(Ok(())) => {
+                            return StreamPreflight::Ready {
+                                chunks,
+                                output_started: true,
+                            }
+                        }
+                        Some(Err(error)) => {
+                            return StreamPreflight::Failed {
+                                chunks,
+                                observed: observed.freeze(),
+                                kind: "response",
+                                error,
+                            }
+                        }
+                        None => {}
+                    }
+                    return StreamPreflight::Failed {
+                        chunks,
+                        observed: observed.freeze(),
+                        kind: "premature_eof",
+                        error: ErrorInfo {
+                            message: Some("上游 SSE 在首次实际输出前结束".to_owned()),
+                            ..ErrorInfo::default()
+                        },
+                    };
+                }
+                Err(error) => {
+                    return StreamPreflight::Failed {
+                        chunks,
+                        observed: observed.freeze(),
+                        kind: if error.is_timeout() {
+                            "timeout"
+                        } else {
+                            "network"
+                        },
+                        error: ErrorInfo {
+                            message: Some(compact_error(&error.to_string())),
+                            ..ErrorInfo::default()
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    let (encoded_sender, encoded_receiver) = mpsc::unbounded_channel::<Result<Bytes, IoError>>();
+    let (decoded_sender, mut decoded_receiver) = mpsc::channel::<Result<Bytes, String>>(8);
+    let codings = content_codings.to_vec();
+    let decode_task = tokio::spawn(async move {
+        let stream = UnboundedReceiverStream::new(encoded_receiver);
+        let reader = StreamReader::new(stream);
+        let mut reader = decoded_reader(reader, &codings);
+        let mut buffer = BytesMut::with_capacity(16 * 1024);
+        loop {
+            if buffer.capacity() == 0 {
+                buffer.reserve(16 * 1024);
+            }
+            match reader.read_buf(&mut buffer).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    if decoded_sender
+                        .send(Ok(buffer.split().freeze()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = decoded_sender
+                        .send(Err(compact_error(&error.to_string())))
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+    let mut encoded_sender = Some(encoded_sender);
+    let mut upstream_ended = false;
+    let mut encoded_bytes = 0usize;
+
+    loop {
+        enum Next {
+            Upstream(Result<Option<Bytes>, reqwest::Error>),
+            Decoded(Option<Result<Bytes, String>>),
+        }
+        let next = match tokio::time::timeout_at(deadline, async {
+            if upstream_ended {
+                Next::Decoded(decoded_receiver.recv().await)
+            } else {
+                tokio::select! {
+                    item = upstream.chunk() => Next::Upstream(item),
+                    item = decoded_receiver.recv() => Next::Decoded(item),
+                }
+            }
+        })
+        .await
+        {
+            Ok(next) => next,
+            Err(_) => {
+                decode_task.abort();
+                return StreamPreflight::Failed {
+                    chunks,
+                    observed: observed.freeze(),
+                    kind: "timeout",
+                    error: ErrorInfo {
+                        message: Some("等待上游首次实际输出超时".to_owned()),
+                        ..ErrorInfo::default()
+                    },
+                };
+            }
+        };
+        match next {
+            Next::Upstream(Ok(Some(chunk))) => {
+                encoded_bytes = encoded_bytes.saturating_add(chunk.len());
+                chunks.push(chunk.clone());
+                if encoded_bytes > LIMIT {
+                    decode_task.abort();
+                    return StreamPreflight::Ready {
+                        chunks,
+                        output_started: false,
+                    };
+                }
+                if encoded_sender
+                    .as_ref()
+                    .is_none_or(|sender| sender.send(Ok(chunk)).is_err())
+                {
+                    decode_task.abort();
+                    return StreamPreflight::Failed {
+                        chunks,
+                        observed: observed.freeze(),
+                        kind: "body",
+                        error: ErrorInfo {
+                            message: Some("上游响应解码任务提前结束".to_owned()),
+                            ..ErrorInfo::default()
+                        },
+                    };
+                }
+            }
+            Next::Upstream(Ok(None)) => {
+                upstream_ended = true;
+                encoded_sender.take();
+            }
+            Next::Upstream(Err(error)) => {
+                decode_task.abort();
+                return StreamPreflight::Failed {
+                    chunks,
+                    observed: observed.freeze(),
+                    kind: if error.is_timeout() {
+                        "timeout"
+                    } else {
+                        "network"
+                    },
+                    error: ErrorInfo {
+                        message: Some(compact_error(&error.to_string())),
+                        ..ErrorInfo::default()
+                    },
+                };
+            }
+            Next::Decoded(Some(Ok(chunk))) => {
+                observed.extend_from_slice(&chunk);
+                match scanner.push(&chunk) {
+                    Some(Ok(())) => {
+                        decode_task.abort();
+                        return StreamPreflight::Ready {
+                            chunks,
+                            output_started: true,
+                        };
+                    }
+                    Some(Err(error)) => {
+                        decode_task.abort();
+                        return StreamPreflight::Failed {
+                            chunks,
+                            observed: observed.freeze(),
+                            kind: "response",
+                            error,
+                        };
+                    }
+                    None if observed.len() < LIMIT => {}
+                    None => {
+                        decode_task.abort();
+                        return StreamPreflight::Ready {
+                            chunks,
+                            output_started: false,
+                        };
+                    }
+                }
+            }
+            Next::Decoded(Some(Err(message))) => {
+                decode_task.abort();
+                return StreamPreflight::Failed {
+                    chunks,
+                    observed: observed.freeze(),
+                    kind: "body",
+                    error: ErrorInfo {
+                        message: Some(message),
+                        ..ErrorInfo::default()
+                    },
+                };
+            }
+            Next::Decoded(None) => {
+                match scanner
+                    .finish()
+                    .or_else(|| inspect_bootstrap_event(&observed))
+                {
+                    Some(Ok(())) => {
+                        return StreamPreflight::Ready {
+                            chunks,
+                            output_started: true,
+                        }
+                    }
+                    Some(Err(error)) => {
+                        return StreamPreflight::Failed {
+                            chunks,
+                            observed: observed.freeze(),
+                            kind: "response",
+                            error,
+                        }
+                    }
+                    None => {}
+                }
+                return StreamPreflight::Failed {
+                    chunks,
+                    observed: observed.freeze(),
+                    kind: "premature_eof",
+                    error: ErrorInfo {
+                        message: Some("上游 SSE 在首次实际输出前结束".to_owned()),
+                        ..ErrorInfo::default()
+                    },
+                };
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct BootstrapSseScanner {
+    line: Vec<u8>,
+    data: Vec<u8>,
+    previous_was_cr: bool,
+}
+
+impl BootstrapSseScanner {
+    fn push(&mut self, bytes: &[u8]) -> Option<Result<(), ErrorInfo>> {
+        for &byte in bytes {
+            if byte == b'\r' {
+                if let Some(result) = self.finish_line() {
+                    return Some(result);
+                }
+                self.previous_was_cr = true;
+                continue;
+            }
+            if byte == b'\n' {
+                if self.previous_was_cr {
+                    self.previous_was_cr = false;
+                } else if let Some(result) = self.finish_line() {
+                    return Some(result);
+                }
+                continue;
+            }
+            self.previous_was_cr = false;
+            self.line.push(byte);
+        }
+        None
+    }
+
+    fn finish(&mut self) -> Option<Result<(), ErrorInfo>> {
+        if !self.line.is_empty() {
+            if let Some(result) = self.finish_line() {
+                return Some(result);
+            }
+        }
+        self.finish_event()
+    }
+
+    fn finish_line(&mut self) -> Option<Result<(), ErrorInfo>> {
+        if self.line.is_empty() {
+            return self.finish_event();
+        }
+        let line = self
+            .line
+            .iter()
+            .position(|byte| !matches!(byte, b' ' | b'\t'))
+            .map(|index| &self.line[index..])
+            .unwrap_or_default();
+        if let Some(payload) = line.strip_prefix(b"data:") {
+            if !self.data.is_empty() {
+                self.data.push(b'\n');
+            }
+            self.data
+                .extend_from_slice(payload.strip_prefix(b" ").unwrap_or(payload));
+        }
+        self.line.clear();
+        None
+    }
+
+    fn finish_event(&mut self) -> Option<Result<(), ErrorInfo>> {
+        if self.data.is_empty() {
+            return None;
+        }
+        let result = inspect_bootstrap_event(&self.data);
+        self.data.clear();
+        result
+    }
+}
+
+#[derive(Default)]
+struct ResponseSseScanner {
+    data: Vec<u8>,
+    json: JsonTypeScanner,
+    event_type: Option<&'static str>,
+    event_overflow: bool,
+    line_state: SseLineState,
+    line_prefix_index: usize,
+    line_has_content: bool,
+    skip_payload_space: bool,
+    event_has_data: bool,
+    previous_was_cr: bool,
+    completed: bool,
+    completed_at_ms: Option<u64>,
+    output_started: bool,
+    failure: Option<ErrorInfo>,
+    usage: TokenUsage,
+    response_id: Option<String>,
+}
+
+impl ResponseSseScanner {
+    fn push(&mut self, bytes: &[u8], at_ms: u64) {
+        const DATA_PREFIX: &[u8] = b"data:";
+        for &byte in bytes {
+            if byte == b'\r' {
+                self.finish_line(at_ms);
+                self.previous_was_cr = true;
+                continue;
+            }
+            if byte == b'\n' {
+                if self.previous_was_cr {
+                    self.previous_was_cr = false;
+                } else {
+                    self.finish_line(at_ms);
+                }
+                continue;
+            }
+            self.previous_was_cr = false;
+            self.line_has_content = true;
+            match self.line_state {
+                SseLineState::Prefix => {
+                    if self.line_prefix_index == 0 && matches!(byte, b' ' | b'\t') {
+                        continue;
+                    }
+                    if DATA_PREFIX.get(self.line_prefix_index) == Some(&byte) {
+                        self.line_prefix_index += 1;
+                        if self.line_prefix_index == DATA_PREFIX.len() {
+                            self.line_state = SseLineState::Payload;
+                            self.skip_payload_space = true;
+                            if self.event_has_data {
+                                self.push_data_byte(b'\n');
+                            }
+                            self.event_has_data = true;
+                        }
+                    } else {
+                        self.line_state = SseLineState::Ignore;
+                    }
+                }
+                SseLineState::Payload => {
+                    if self.skip_payload_space {
+                        self.skip_payload_space = false;
+                        if byte == b' ' {
+                            continue;
+                        }
+                    }
+                    self.push_data_byte(byte);
+                }
+                SseLineState::Ignore => {}
+            }
+        }
+    }
+
+    fn finish(&mut self, at_ms: u64) {
+        if self.line_has_content {
+            self.finish_line(at_ms);
+        }
+        self.finish_event(at_ms);
+    }
+
+    fn finish_line(&mut self, at_ms: u64) {
+        if !self.line_has_content {
+            self.finish_event(at_ms);
+        }
+        self.line_state = SseLineState::Prefix;
+        self.line_prefix_index = 0;
+        self.line_has_content = false;
+        self.skip_payload_space = false;
+    }
+
+    fn push_data_byte(&mut self, byte: u8) {
+        if self.event_type.is_none() {
+            self.event_type = self.json.push(byte);
+        } else {
+            let _ = self.json.push(byte);
+        }
+        if self.data.len() < MAX_DECODED_ERROR_BYTES {
+            self.data.push(byte);
+        } else {
+            self.event_overflow = true;
+        }
+    }
+
+    fn finish_event(&mut self, at_ms: u64) {
+        if !self.event_has_data {
+            return;
+        }
+        if !self.event_overflow && self.data == b"[DONE]" {
+            self.output_started = true;
+            self.reset_event();
+            return;
+        }
+        let value = (!self.event_overflow)
+            .then(|| serde_json::from_slice::<Value>(&self.data).ok())
+            .flatten();
+        if let Some(value) = value.as_ref() {
+            self.usage.observe_event(value);
+            let response = value.get("response").unwrap_or(value);
+            if let Some(id) = response.get("id").and_then(Value::as_str) {
+                self.response_id = Some(id.to_owned());
+            }
+        }
+        let event_type = value
+            .as_ref()
+            .and_then(|value| value.get("type"))
+            .and_then(Value::as_str)
+            .and_then(known_response_event_type)
+            .or(self.event_type);
+        match event_type {
+            Some("response.created" | "response.in_progress") => {}
+            Some("response.completed" | "response.done") => {
+                self.output_started = true;
+                if !self.completed {
+                    self.completed = true;
+                    self.completed_at_ms = Some(at_ms);
+                    self.failure = None;
+                }
+            }
+            Some("error" | "response.failed") if !self.completed => {
+                self.failure = Some(
+                    value
+                        .as_ref()
+                        .map(|value| {
+                            value
+                                .get("error")
+                                .filter(|error| !error.is_null())
+                                .or_else(|| {
+                                    value
+                                        .get("response")
+                                        .and_then(|response| response.get("error"))
+                                        .filter(|error| !error.is_null())
+                                })
+                                .map(error_info_from_value)
+                                .unwrap_or_default()
+                        })
+                        .unwrap_or_default(),
+                );
+            }
+            Some(_) | None => self.output_started = true,
+        }
+        self.reset_event();
+    }
+
+    fn reset_event(&mut self) {
+        self.data.clear();
+        self.json.reset();
+        self.event_type = None;
+        self.event_overflow = false;
+        self.event_has_data = false;
+    }
+}
+
+fn known_response_event_type(value: &str) -> Option<&'static str> {
+    match value {
+        "response.completed" => Some("response.completed"),
+        "response.done" => Some("response.done"),
+        "response.incomplete" => Some("response.incomplete"),
+        "response.failed" => Some("response.failed"),
+        "error" => Some("error"),
+        "response.created" => Some("response.created"),
+        "response.in_progress" => Some("response.in_progress"),
+        _ => None,
+    }
+}
+
+fn inspect_bootstrap_event(data: &[u8]) -> Option<Result<(), ErrorInfo>> {
+    if data == b"[DONE]" {
+        return Some(Ok(()));
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(data) else {
+        return None;
+    };
+    if value.get("type").is_none() {
+        return Some(Ok(()));
+    }
+    match value.get("type").and_then(Value::as_str) {
+        Some("response.created" | "response.in_progress") => None,
+        Some("error" | "response.failed") => {
+            let error = value
+                .get("error")
+                .filter(|error| !error.is_null())
+                .or_else(|| {
+                    value
+                        .get("response")
+                        .and_then(|response| response.get("error"))
+                        .filter(|error| !error.is_null())
+                })
+                .unwrap_or(&value);
+            Some(Err(error_info_from_value(error)))
+        }
+        // TODO: 评估是否需要只将文本、reasoning、output item 和 tool call 等
+        // 语义输出视为关闭重试窗口；目前任何其他有 type 的事件都会开始透传。
+        Some(_) => Some(Ok(())),
+        None => None,
+    }
+}
+
+fn error_info_from_value(error: &Value) -> ErrorInfo {
+    ErrorInfo {
+        code: error.get("code").and_then(value_as_string),
+        error_type: error.get("type").and_then(value_as_string),
+        message: error
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    }
+}
+
 fn long_failure_duration(action: &RuleAction) -> u64 {
     match action {
         RuleAction::ShortFailure {
@@ -893,9 +1731,21 @@ fn long_failure_duration(action: &RuleAction) -> u64 {
     }
 }
 
+async fn send_body_with_timeout(
+    sender: &mpsc::Sender<Result<Bytes, IoError>>,
+    item: Result<Bytes, IoError>,
+    timeout: Duration,
+) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, sender.send(item)).await,
+        Ok(Ok(()))
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_response(
     upstream: reqwest::Response,
+    initial_chunks: Vec<Bytes>,
     state: AppState,
     provider: ProviderConfig,
     provider_attempt: u32,
@@ -906,6 +1756,8 @@ fn stream_response(
     content_codings: Vec<ContentCoding>,
     preserve_content_encoding: bool,
     manage_response_routing: bool,
+    first_output_timeout: Option<Duration>,
+    idle_timeout: Duration,
     mut record: RequestRecord,
 ) -> Response {
     let status = upstream.status();
@@ -920,9 +1772,12 @@ fn stream_response(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.contains("text/event-stream"));
     let response_content_type = header_content_type(upstream.headers());
-    let mut stream = upstream.bytes_stream();
+    let mut stream = stream::iter(initial_chunks.into_iter().map(Ok::<Bytes, reqwest::Error>))
+        .chain(upstream.bytes_stream());
     let (sender, receiver) = mpsc::channel::<Result<Bytes, IoError>>(8);
     let response_provider_id = provider.id.clone();
+    let first_output_deadline =
+        first_output_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
 
     tokio::spawn(async move {
         let provider_id = provider.id.clone();
@@ -949,7 +1804,60 @@ fn stream_response(
         let mut client_closed = false;
         let captured = if content_codings.is_empty() {
             let mut capture = UsageCapture::new(is_sse);
-            while let Some(item) = stream.next().await {
+            loop {
+                let item = if !capture.output_started {
+                    if let Some(deadline) = first_output_deadline {
+                        match tokio::time::timeout_at(deadline, stream.next()).await {
+                            Ok(item) => item,
+                            Err(_) => {
+                                let message = "等待上游首次实际输出超时".to_owned();
+                                failure = Some(("timeout", message.clone()));
+                                let _ = send_body_with_timeout(
+                                    &sender,
+                                    Err(IoError::other(message)),
+                                    idle_timeout,
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                    } else {
+                        match tokio::time::timeout(idle_timeout, stream.next()).await {
+                            Ok(item) => item,
+                            Err(_) => {
+                                let message = "上游响应流静默超时".to_owned();
+                                failure = Some(("timeout", message.clone()));
+                                if !capture.completed() {
+                                    let _ = send_body_with_timeout(
+                                        &sender,
+                                        Err(IoError::other(message)),
+                                        idle_timeout,
+                                    )
+                                    .await;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    match tokio::time::timeout(idle_timeout, stream.next()).await {
+                        Ok(item) => item,
+                        Err(_) => {
+                            let message = "上游响应流静默超时".to_owned();
+                            failure = Some(("timeout", message.clone()));
+                            if !capture.completed() {
+                                let _ = send_body_with_timeout(
+                                    &sender,
+                                    Err(IoError::other(message)),
+                                    idle_timeout,
+                                )
+                                .await;
+                            }
+                            break;
+                        }
+                    }
+                };
+                let Some(item) = item else { break };
                 match item {
                     Ok(chunk) => {
                         let chunk_at_ms = elapsed_ms(started);
@@ -965,7 +1873,7 @@ fn stream_response(
                             }
                             continue;
                         }
-                        capture.push(&chunk);
+                        capture.push(&chunk, chunk_at_ms);
                         if let (Some(debug), Some(index)) =
                             (record.debug_capture.as_mut(), debug_response_index)
                         {
@@ -973,7 +1881,9 @@ fn stream_response(
                         }
                         let chunk_bytes = chunk.len();
                         if let Some(trace) = stream_trace.as_mut() {
-                            let closed = sender.send(Ok(chunk.clone())).await.is_err();
+                            let closed =
+                                !send_body_with_timeout(&sender, Ok(chunk.clone()), idle_timeout)
+                                    .await;
                             trace.chunks.record(
                                 "upstream_to_downstream",
                                 chunk_at_ms,
@@ -985,7 +1895,7 @@ fn stream_response(
                                 client_closed = true;
                                 break;
                             }
-                        } else if sender.send(Ok(chunk)).await.is_err() {
+                        } else if !send_body_with_timeout(&sender, Ok(chunk), idle_timeout).await {
                             client_closed = true;
                             break;
                         }
@@ -998,21 +1908,26 @@ fn stream_response(
                         };
                         let message = compact_error(&error.to_string());
                         failure = Some((kind, message.clone()));
-                        if !capture.completed {
-                            let _ = sender.send(Err(IoError::other(message))).await;
+                        if !capture.completed() {
+                            let _ = send_body_with_timeout(
+                                &sender,
+                                Err(IoError::other(message)),
+                                idle_timeout,
+                            )
+                            .await;
                         }
                         break;
                     }
                 }
             }
-            capture.finish()
+            capture.finish(elapsed_ms(started))
         } else {
             let (encoded_sender, encoded_receiver) = mpsc::channel::<Result<Bytes, IoError>>(8);
             let decoded_output = (!preserve_content_encoding).then(|| sender.clone());
             let decoded_trace = stream_trace
                 .as_ref()
                 .map(|_| StreamChunkCollector::new(is_sse));
-            let decode_task = tokio::spawn(decode_response_stream(
+            let mut decode_task = tokio::spawn(decode_response_stream(
                 encoded_receiver,
                 content_codings,
                 decoded_output,
@@ -1021,10 +1936,41 @@ fn stream_response(
                 debug_response_index,
                 started,
                 decoded_trace,
+                first_output_deadline,
+                idle_timeout,
             ));
             let mut decoder_stopped = false;
+            let mut early_decode_outcome = None;
 
-            while let Some(item) = stream.next().await {
+            loop {
+                let item = match tokio::time::timeout(idle_timeout, async {
+                    tokio::select! {
+                        outcome = &mut decode_task => {
+                            early_decode_outcome = Some(outcome);
+                            None
+                        }
+                        item = stream.next() => item,
+                    }
+                })
+                .await
+                {
+                    Ok(item) => item,
+                    Err(_) => {
+                        let message = "上游响应流静默超时".to_owned();
+                        failure = Some(("timeout", message.clone()));
+                        let _ = send_body_with_timeout(
+                            &encoded_sender,
+                            Err(IoError::other(message)),
+                            idle_timeout,
+                        )
+                        .await;
+                        break;
+                    }
+                };
+                if early_decode_outcome.is_some() {
+                    break;
+                }
+                let Some(item) = item else { break };
                 match item {
                     Ok(chunk) => {
                         let chunk_at_ms = elapsed_ms(started);
@@ -1041,20 +1987,43 @@ fn stream_response(
                             }
                             continue;
                         }
-                        if encoded_sender.send(Ok(chunk.clone())).await.is_err() {
-                            if let Some(trace) = stream_trace.as_mut() {
-                                trace.chunks.record(
-                                    "upstream_encoded",
-                                    chunk_at_ms,
-                                    chunk_bytes,
-                                    &[],
-                                    "decoder_closed",
-                                );
+                        match tokio::time::timeout(
+                            idle_timeout,
+                            encoded_sender.send(Ok(chunk.clone())),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => {
+                                if let Some(trace) = stream_trace.as_mut() {
+                                    trace.chunks.record(
+                                        "upstream_encoded",
+                                        chunk_at_ms,
+                                        chunk_bytes,
+                                        &[],
+                                        "decoder_closed",
+                                    );
+                                }
+                                decoder_stopped = true;
+                                break;
                             }
-                            decoder_stopped = true;
-                            break;
+                            Err(_) => {
+                                if let Some(trace) = stream_trace.as_mut() {
+                                    trace.chunks.record(
+                                        "upstream_encoded",
+                                        chunk_at_ms,
+                                        chunk_bytes,
+                                        &[],
+                                        "downstream_timeout",
+                                    );
+                                }
+                                client_closed = true;
+                                break;
+                            }
                         }
-                        if preserve_content_encoding && sender.send(Ok(chunk)).await.is_err() {
+                        if preserve_content_encoding
+                            && !send_body_with_timeout(&sender, Ok(chunk), idle_timeout).await
+                        {
                             if let Some(trace) = stream_trace.as_mut() {
                                 trace.chunks.record(
                                     "upstream_encoded",
@@ -1089,16 +2058,23 @@ fn stream_response(
                         };
                         let message = compact_error(&error.to_string());
                         failure = Some((kind, message.clone()));
-                        let _ = encoded_sender
-                            .send(Err(IoError::other(message.clone())))
-                            .await;
+                        let _ = send_body_with_timeout(
+                            &encoded_sender,
+                            Err(IoError::other(message.clone())),
+                            idle_timeout,
+                        )
+                        .await;
                         break;
                     }
                 }
             }
             drop(encoded_sender);
 
-            match decode_task.await {
+            let decode_outcome = match early_decode_outcome {
+                Some(outcome) => outcome,
+                None => decode_task.await,
+            };
+            match decode_outcome {
                 Ok(outcome) => {
                     let DecodedStreamOutcome {
                         captured,
@@ -1113,24 +2089,30 @@ fn stream_response(
                     {
                         trace.merge(decoded_trace);
                     }
-                    if let Some(message) = error {
+                    if let Some((kind, message)) = error {
                         tracing::warn!(provider = %provider_id, %message, "failed to decode upstream response body");
                         if failure.is_none() {
-                            failure = Some(("body", message.clone()));
+                            failure = Some((kind, message.clone()));
                         }
                         if preserve_content_encoding && !client_closed && !captured.completed {
-                            let _ = sender
-                                .send(Err(IoError::new(ErrorKind::InvalidData, message)))
-                                .await;
+                            let _ = send_body_with_timeout(
+                                &sender,
+                                Err(IoError::new(ErrorKind::InvalidData, message)),
+                                idle_timeout,
+                            )
+                            .await;
                         }
                     } else if decoder_client_closed && failure.is_none() {
                         client_closed = true;
                     } else if decoder_stopped && failure.is_none() && !client_closed {
                         let message = "上游响应解码任务提前结束".to_owned();
                         failure = Some(("body", message.clone()));
-                        let _ = sender
-                            .send(Err(IoError::new(ErrorKind::InvalidData, message)))
-                            .await;
+                        let _ = send_body_with_timeout(
+                            &sender,
+                            Err(IoError::new(ErrorKind::InvalidData, message)),
+                            idle_timeout,
+                        )
+                        .await;
                     }
                     captured
                 }
@@ -1138,7 +2120,9 @@ fn stream_response(
                     let message = compact_error(&error.to_string());
                     failure = Some(("body", message.clone()));
                     tracing::error!(%error, provider = %provider_id, "response decoder task failed");
-                    let _ = sender.send(Err(IoError::other(message))).await;
+                    let _ =
+                        send_body_with_timeout(&sender, Err(IoError::other(message)), idle_timeout)
+                            .await;
                     CapturedResponse::default()
                 }
             }
@@ -1156,6 +2140,20 @@ fn stream_response(
             record.total_tokens = captured.usage.total_tokens;
         }
         record.provider_id = Some(provider_id.clone());
+
+        if failure.is_none() && !captured.completed {
+            if let Some(error) = captured.failure.as_ref() {
+                failure = Some((
+                    "response",
+                    error
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| "上游返回 response.failed".to_owned()),
+                ));
+            } else if is_sse && !captured.output_started {
+                failure = Some(("premature_eof", "上游 SSE 在首次实际输出前结束".to_owned()));
+            }
+        }
 
         if let (Some(debug), Some(trace)) = (record.debug_capture.as_mut(), stream_trace) {
             let failure = failure
@@ -1205,9 +2203,19 @@ fn stream_response(
                     attempt: provider_attempt,
                     status: Some(status.as_u16()),
                     error_kind: kind,
-                    error_code: None,
-                    error_type: None,
-                    error_message: Some(&message),
+                    error_code: captured
+                        .failure
+                        .as_ref()
+                        .and_then(|error| error.code.as_deref()),
+                    error_type: captured
+                        .failure
+                        .as_ref()
+                        .and_then(|error| error.error_type.as_deref()),
+                    error_message: captured
+                        .failure
+                        .as_ref()
+                        .and_then(|error| error.message.as_deref())
+                        .or(Some(&message)),
                     http_body: None,
                     headers: Some(&rule_headers),
                 };
@@ -1244,7 +2252,9 @@ fn stream_response(
             record.status = 499;
             record.success = false;
         } else {
-            let latency_ms = elapsed_ms(started);
+            let latency_ms = captured
+                .completed_at_ms
+                .unwrap_or_else(|| elapsed_ms(started));
             if manage_response_routing {
                 state
                     .runtime
@@ -1308,7 +2318,7 @@ struct DecodedStreamOutcome {
     captured: CapturedResponse,
     debug_capture: Option<DebugCaptureBuilder>,
     client_closed: bool,
-    error: Option<String>,
+    error: Option<(&'static str, String)>,
     stream_trace: Option<StreamChunkCollector>,
 }
 
@@ -1322,6 +2332,8 @@ async fn decode_response_stream(
     debug_response_index: Option<usize>,
     started: Instant,
     mut stream_trace: Option<StreamChunkCollector>,
+    first_output_deadline: Option<tokio::time::Instant>,
+    downstream_timeout: Duration,
 ) -> DecodedStreamOutcome {
     let stream = ReceiverStream::new(receiver);
     let reader = StreamReader::new(stream);
@@ -1335,19 +2347,45 @@ async fn decode_response_stream(
         if buffer.capacity() == 0 {
             buffer.reserve(16 * 1024);
         }
-        match reader.read_buf(&mut buffer).await {
+        let read = if !capture.output_started {
+            if let Some(deadline) = first_output_deadline {
+                match tokio::time::timeout_at(deadline, reader.read_buf(&mut buffer)).await {
+                    Ok(read) => read,
+                    Err(_) => {
+                        let message = "等待上游首次实际输出超时".to_owned();
+                        if let Some(sender) = output.as_mut() {
+                            let _ = send_body_with_timeout(
+                                sender,
+                                Err(IoError::other(message.clone())),
+                                downstream_timeout,
+                            )
+                            .await;
+                        }
+                        failure = Some(("timeout", message));
+                        break;
+                    }
+                }
+            } else {
+                reader.read_buf(&mut buffer).await
+            }
+        } else {
+            reader.read_buf(&mut buffer).await
+        };
+        match read {
             Ok(0) => break,
             Ok(_) => {
                 let chunk_at_ms = elapsed_ms(started);
                 let chunk = buffer.split().freeze();
-                capture.push(&chunk);
+                capture.push(&chunk, chunk_at_ms);
                 if let (Some(debug), Some(index)) = (debug_capture.as_mut(), debug_response_index) {
                     debug.append_bytes(index, &chunk);
                 }
                 if let Some(sender) = output.as_mut() {
                     let chunk_bytes = chunk.len();
                     if let Some(trace) = stream_trace.as_mut() {
-                        let closed = sender.send(Ok(chunk.clone())).await.is_err();
+                        let closed =
+                            !send_body_with_timeout(sender, Ok(chunk.clone()), downstream_timeout)
+                                .await;
                         trace.record(
                             "decoded_to_downstream",
                             chunk_at_ms,
@@ -1359,7 +2397,7 @@ async fn decode_response_stream(
                             client_closed = true;
                             break;
                         }
-                    } else if sender.send(Ok(chunk)).await.is_err() {
+                    } else if !send_body_with_timeout(sender, Ok(chunk), downstream_timeout).await {
                         client_closed = true;
                         break;
                     }
@@ -1375,21 +2413,24 @@ async fn decode_response_stream(
             }
             Err(error) => {
                 let message = compact_error(&error.to_string());
-                if !capture.completed {
+                if !capture.completed() {
                     if let Some(sender) = output.as_mut() {
-                        let _ = sender
-                            .send(Err(IoError::new(ErrorKind::InvalidData, message.clone())))
-                            .await;
+                        let _ = send_body_with_timeout(
+                            sender,
+                            Err(IoError::new(ErrorKind::InvalidData, message.clone())),
+                            downstream_timeout,
+                        )
+                        .await;
                     }
                 }
-                failure = Some(message);
+                failure = Some(("body", message));
                 break;
             }
         }
     }
 
     DecodedStreamOutcome {
-        captured: capture.finish(),
+        captured: capture.finish(elapsed_ms(started)),
         debug_capture,
         client_closed,
         error: failure,
@@ -1406,6 +2447,19 @@ async fn finish_buffered(
     record.finished_at = now_unix();
     record.status = response.status().as_u16();
     record.success = response.status().is_success();
+    state.runtime.finish_request(record, history_limit).await;
+    response
+}
+
+async fn finish_failed_buffered(
+    state: &AppState,
+    mut record: RequestRecord,
+    response: Response,
+    history_limit: usize,
+) -> Response {
+    record.finished_at = now_unix();
+    record.status = response.status().as_u16();
+    record.success = false;
     state.runtime.finish_request(record, history_limit).await;
     response
 }
@@ -2164,6 +3218,10 @@ impl JsonTypeScanner {
             Some("response.done")
         } else if self.token.matches(b"response.incomplete") {
             Some("response.incomplete")
+        } else if self.token.matches(b"response.failed") {
+            Some("response.failed")
+        } else if self.token.matches(b"error") {
+            Some("error")
         } else {
             None
         }
@@ -2214,13 +3272,16 @@ struct CapturedResponse {
     usage: TokenUsage,
     response_id: Option<String>,
     completed: bool,
+    completed_at_ms: Option<u64>,
+    output_started: bool,
+    failure: Option<ErrorInfo>,
 }
 
 struct UsageCapture {
     bytes: Vec<u8>,
     is_sse: bool,
-    completed: bool,
-    completion_scanner: Option<SseEventScanner>,
+    response_scanner: Option<ResponseSseScanner>,
+    output_started: bool,
 }
 
 impl UsageCapture {
@@ -2228,20 +3289,25 @@ impl UsageCapture {
         Self {
             bytes: Vec::new(),
             is_sse,
-            completed: false,
-            completion_scanner: is_sse.then(|| SseEventScanner::new(false)),
+            response_scanner: is_sse.then(ResponseSseScanner::default),
+            output_started: false,
         }
     }
 
-    fn push(&mut self, chunk: &[u8]) {
+    fn completed(&self) -> bool {
+        self.response_scanner
+            .as_ref()
+            .is_some_and(|scanner| scanner.completed)
+    }
+
+    fn push(&mut self, chunk: &[u8], at_ms: u64) {
         const JSON_LIMIT: usize = 8 * 1024 * 1024;
         const SSE_TAIL_LIMIT: usize = 2 * 1024 * 1024;
         if self.is_sse {
-            self.completed |= self
-                .completion_scanner
-                .as_mut()
-                .map(|scanner| scanner.push(chunk).completed)
-                .unwrap_or(false);
+            if let Some(scanner) = self.response_scanner.as_mut() {
+                scanner.push(chunk, at_ms);
+                self.output_started |= scanner.output_started;
+            }
             self.bytes.extend_from_slice(chunk);
             if self.bytes.len() > SSE_TAIL_LIMIT {
                 let overflow = self.bytes.len() - SSE_TAIL_LIMIT;
@@ -2259,44 +3325,81 @@ impl UsageCapture {
                 .unwrap_or_default();
             if prefix.starts_with(b"data:") || prefix.starts_with(b"event:") {
                 self.is_sse = true;
-                let mut scanner = SseEventScanner::new(false);
-                self.completed |= scanner.push(&self.bytes).completed;
-                self.completion_scanner = Some(scanner);
+                let mut scanner = ResponseSseScanner::default();
+                scanner.push(&self.bytes, at_ms);
+                self.output_started |= scanner.output_started;
+                self.response_scanner = Some(scanner);
                 if self.bytes.len() > SSE_TAIL_LIMIT {
                     let overflow = self.bytes.len() - SSE_TAIL_LIMIT;
                     self.bytes.drain(..overflow);
                 }
+            } else if !prefix.is_empty() {
+                self.output_started = true;
             }
         }
     }
 
-    fn finish(self) -> CapturedResponse {
+    fn finish(mut self, at_ms: u64) -> CapturedResponse {
+        if let Some(scanner) = self.response_scanner.as_mut() {
+            scanner.finish(at_ms);
+        }
         let mut captured = CapturedResponse {
-            completed: self.completed,
+            output_started: self.output_started,
             ..CapturedResponse::default()
         };
+        if let Some(scanner) = self.response_scanner {
+            captured.completed = scanner.completed;
+            captured.completed_at_ms = scanner.completed_at_ms;
+            captured.output_started |= scanner.output_started;
+            captured.failure = scanner.failure;
+            captured.usage = scanner.usage;
+            captured.response_id = scanner.response_id;
+        }
         if let Ok(value) = serde_json::from_slice::<Value>(&self.bytes) {
             merge_capture(&mut captured, &value);
         }
-        for value in String::from_utf8_lossy(&self.bytes)
-            .lines()
-            .filter_map(|line| line.trim_start().strip_prefix("data:"))
-            .map(str::trim)
-            .filter(|data| !data.is_empty() && *data != "[DONE]")
-            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
-        {
-            merge_capture(&mut captured, &value);
+        if captured.completed && captured.completed_at_ms.is_none() {
+            captured.completed_at_ms = Some(at_ms);
         }
         captured
     }
 }
 
 fn merge_capture(captured: &mut CapturedResponse, value: &Value) {
-    captured.completed |= matches!(
-        value.get("type").and_then(Value::as_str),
-        Some("response.completed" | "response.done")
-    );
+    let event_type = value.get("type").and_then(Value::as_str);
     let response = value.get("response").unwrap_or(value);
+    captured.completed |= matches!(event_type, Some("response.completed" | "response.done"))
+        || response.get("status").and_then(Value::as_str) == Some("completed");
+    let failed = matches!(event_type, Some("error" | "response.failed"));
+    captured.output_started |= !matches!(
+        event_type,
+        Some("response.created" | "response.in_progress" | "error" | "response.failed")
+    ) && !failed;
+    if !captured.completed && failed {
+        let error = if event_type == Some("response.failed") {
+            value
+                .get("response")
+                .and_then(|response| response.get("error"))
+                .filter(|error| !error.is_null())
+                .or_else(|| value.get("error").filter(|error| !error.is_null()))
+        } else {
+            response
+                .get("error")
+                .filter(|error| !error.is_null())
+                .or_else(|| value.get("error").filter(|error| !error.is_null()))
+                .or(Some(value))
+        };
+        if let Some(error) = error {
+            captured.failure = Some(ErrorInfo {
+                code: error.get("code").and_then(value_as_string),
+                error_type: error.get("type").and_then(value_as_string),
+                message: error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            });
+        }
+    }
     if let Some(id) = response.get("id").and_then(Value::as_str) {
         captured.response_id = Some(id.to_owned());
     }

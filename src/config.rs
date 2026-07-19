@@ -15,6 +15,7 @@ pub struct AppConfig {
     pub management: ManagementConfig,
     pub api_keys: Vec<String>,
     pub websocket: WebSocketConfig,
+    pub responses: ResponsesConfig,
     pub session_affinity: SessionAffinityConfig,
     pub history_limit: usize,
     pub log_limit: usize,
@@ -32,6 +33,7 @@ impl Default for AppConfig {
             management: ManagementConfig::default(),
             api_keys: Vec::new(),
             websocket: WebSocketConfig::default(),
+            responses: ResponsesConfig::default(),
             session_affinity: SessionAffinityConfig::default(),
             history_limit: 1000,
             log_limit: 2000,
@@ -82,6 +84,20 @@ impl Default for DebugConfig {
 #[serde(default)]
 pub struct WebSocketConfig {
     pub managed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResponsesConfig {
+    pub retry_before_output: bool,
+}
+
+impl Default for ResponsesConfig {
+    fn default() -> Self {
+        Self {
+            retry_before_output: true,
+        }
+    }
 }
 
 impl Default for WebSocketConfig {

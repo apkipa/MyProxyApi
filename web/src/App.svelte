@@ -35,6 +35,8 @@
   let config = { extractors: { refresh_interval_seconds: 300, templates: [] }, rules: [], providers: [] }
   let stats = { gateway: {}, providers: [] }
   let history = []
+  let historyPage = 1
+  const HISTORY_PAGE_SIZE = 100
   let logs = []
   let settings = {
     config_path: '',
@@ -44,6 +46,7 @@
     management_key: '',
     api_keys: [],
     websocket: { managed: true },
+    responses: { retry_before_output: true },
     session_affinity: { ttl_seconds: 86400 },
     history_limit: 1000,
     log_limit: 2000,
@@ -91,6 +94,7 @@
   let loadingDebugRequestId = null
   let debugCaptureModalOpen = false
   let debugCapture = null
+  let ruleTemplate = 'transient'
   let debugMessageIndex = 0
 
   $: statsById = Object.fromEntries((stats.providers || []).map((provider) => [provider.id, provider]))
@@ -108,6 +112,9 @@
     return !needle || `${entry.level} ${entry.target} ${entry.message} ${entry.fields}`.toLowerCase().includes(needle)
   })
   $: selectedDebugMessage = debugCapture?.messages?.[debugMessageIndex] || null
+  $: historyPageCount = Math.max(1, Math.ceil(history.length / HISTORY_PAGE_SIZE))
+  $: if (historyPage > historyPageCount) historyPage = historyPageCount
+  $: visibleHistory = history.slice((historyPage - 1) * HISTORY_PAGE_SIZE, historyPage * HISTORY_PAGE_SIZE)
 
   onMount(() => {
     managementKey = sessionStorage.getItem('myproxy_management_key') || ''
@@ -182,6 +189,9 @@
       ...nextSettings,
       websocket: {
         managed: nextSettings.websocket?.managed ?? true
+      },
+      responses: {
+        retry_before_output: nextSettings.responses?.retry_before_output ?? true
       },
       debug: {
         capture_messages: nextSettings.debug?.capture_messages ?? false,
@@ -606,14 +616,39 @@
     draft = { ...draft }
   }
 
-  function defaultPredicate() {
-    return { field: 'http.status', op: 'in', value: [429, 500, 502, 503, 504] }
-  }
-
   function addRule() {
+    const templates = {
+      transient: {
+        name: 'transient-error',
+        when: { any: [
+          { field: 'http.status', op: 'in', value: [408, 409, 429, 500, 502, 503, 504] },
+          { field: 'timeout', op: 'eq', value: true },
+          { field: 'error.kind', op: 'in', value: ['connect', 'network', 'premature_eof'] }
+        ] }
+      },
+      overloaded: {
+        name: 'server-overloaded',
+        when: { field: 'error.code', op: 'eq', value: 'server_is_overloaded' }
+      },
+      rate_limit: {
+        name: 'rate-limited',
+        when: { any: [
+          { field: 'http.status', op: 'eq', value: 429 },
+          { field: 'error.code', op: 'in', value: ['rate_limit_exceeded', 'too_many_requests'] }
+        ] }
+      },
+      server_error: {
+        name: 'server-error',
+        when: { field: 'http.status', op: 'in', value: [500, 502, 503, 504, 529] }
+      },
+      blank: { name: `rule-${config.rules.length + 1}`, when: true }
+    }
+    const selected = structuredClone(templates[ruleTemplate] || templates.transient)
+    const baseName = selected.name
+    let suffix = 2
+    while (config.rules.some((rule) => rule.name === selected.name)) selected.name = `${baseName}-${suffix++}`
     config.rules = [...config.rules, {
-      name: `rule-${config.rules.length + 1}`,
-      when: { any: [defaultPredicate()] },
+      ...selected,
       action: { type: 'short_failure', interval_seconds: 1, max_attempts: 3, long_failure_seconds: 300 }
     }]
     config = { ...config }
@@ -695,6 +730,7 @@
           management_key: nextManagementKey || undefined,
           api_keys: settings.api_keys.map((entry) => ({ value: entry.value })),
           websocket: settings.websocket,
+          responses: settings.responses,
           debug: settings.debug,
           advanced_priority: settings.advanced_priority,
           extractors: settings.extractors,
@@ -1085,7 +1121,7 @@
     {:else if activeTab === 'rules'}
       <section class="section-head">
         <div><h2>有序失败规则</h2><p>从上到下首条命中生效；透传错误同时将提供商标记为长失败。</p></div>
-        <div class="head-actions"><button class="quiet compact" on:click={addRule}>添加规则</button><button class="primary compact" on:click={() => saveConfig('规则已保存')}>保存规则</button></div>
+        <div class="head-actions"><select class="rule-template-select" bind:value={ruleTemplate} aria-label="新建规则模板"><option value="transient">常见瞬时错误</option><option value="overloaded">服务过载</option><option value="rate_limit">请求限流</option><option value="server_error">HTTP 服务端错误</option><option value="blank">空白规则</option></select><button class="quiet compact" on:click={addRule}>添加规则</button><button class="primary compact" on:click={() => saveConfig('规则已保存')}>保存规则</button></div>
       </section>
       <div class="rule-list">
         {#each config.rules as rule, index}
@@ -1121,10 +1157,10 @@
         {/each}
       </div>
     {:else if activeTab === 'requests'}
-      <section class="section-head"><div><h2>最近请求</h2><p>仅保存在内存中，重启后清空。</p></div></section>
+      <section class="section-head"><div><h2>最近请求</h2><p>仅保存在内存中，重启后清空。</p></div><div class="history-pagination"><span>{history.length ? `${(historyPage - 1) * HISTORY_PAGE_SIZE + 1}–${Math.min(historyPage * HISTORY_PAGE_SIZE, history.length)} / ${history.length}` : '0 / 0'}</span><button class="quiet compact" disabled={historyPage <= 1} on:click={() => historyPage -= 1}>上一页</button><button class="quiet compact" disabled={historyPage >= historyPageCount} on:click={() => historyPage += 1}>下一页</button></div></section>
       <div class="table-wrap">
         <table class="request-table"><thead><tr><th>时间</th><th>模型</th><th>提供商</th><th>状态</th><th>上游调用</th><th>输入</th><th>输出</th><th>思考</th><th>缓存</th><th>读缓存</th><th>写缓存</th><th>总计</th><th>消息</th></tr></thead>
-          <tbody>{#each history as request (request.id)}
+          <tbody>{#each visibleHistory as request (request.id)}
             <tr>
               <td>{formatTime(request.finished_at)}</td><td><code>{request.model || '—'}</code></td><td>{providerNameById[request.provider_id] || '—'}</td>
               <td><span class:danger={!request.success} class="status">{request.status}</span></td>
@@ -1251,6 +1287,15 @@
           </section>
 
           <section class="settings-card">
+            <h3>Responses 重试</h3>
+            <div class="provider-option-row">
+              <span>实际输出前允许重试</span>
+              <button type="button" class:checked={settings.responses.retry_before_output} class="switch" aria-label="实际输出前允许重试" aria-pressed={settings.responses.retry_before_output} on:click={() => { settings.responses.retry_before_output = !settings.responses.retry_before_output; settings = { ...settings } }}><span></span></button>
+            </div>
+            <p class="settings-note">暂存 created / in_progress；流内失败仍由有序失败规则决定是否重试。</p>
+          </section>
+
+          <section class="settings-card">
             <h3>模型目录</h3>
             <button class="quiet model-catalog-refresh" disabled={refreshingModelCatalog} on:click={refreshFullModelCatalog}>
               <span class="icon-frame" class:spin-icon={refreshingModelCatalog}><RefreshCw size={16} /></span>
@@ -1311,7 +1356,8 @@
         <label>显示名称<input bind:value={draft.name} placeholder="Provider" /></label>
         <label>Base URL<input bind:value={draft.base_url} placeholder="https://api.example.com/v1" /></label>
         <label>API Key<SecretInput bind:value={draft.api_key} placeholder={draft.api_key_set ? '已设置，留空保持' : '必填'} /></label>
-        <div class="form-grid two"><label>优先级<input type="number" bind:value={draft.priority} /></label><label>响应头超时（秒）<input type="number" min="1" bind:value={draft.timeout_seconds} /></label></div>
+        <div class="form-grid two"><label>优先级<input type="number" bind:value={draft.priority} /></label><label>提供商超时（秒）<input type="number" min="1" bind:value={draft.timeout_seconds} /></label></div>
+        <p class="hint">普通 HTTP 覆盖到首次实际输出，之后作为流静默上限；托管模式覆盖完整 turn。</p>
         <label>提供商代理地址<input bind:value={draft.proxy_url} placeholder="http://、https://、socks5:// 或 direct" /></label>
         <div class="test-model-field">
           <label>测试模型
