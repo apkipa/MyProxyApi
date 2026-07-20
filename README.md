@@ -135,7 +135,7 @@ WebSocket 协议栈使用 yawc，并启用 RFC 7692 `permessage-deflate`。Ping/
 例如：
 
 ```js
-provider.priority + (extractor.result?.keyMultiplier ?? 0)
+provider.priority + 1 / (extractor.result?.keyMultiplier || Infinity)
 ```
 
 公式在配置或提取缓存变化时重新计算，请求热路径只读取内存缓存。公式运行限制为 5ms、64MiB 内存和 256KiB 栈，不能访问网络、文件或环境变量；运行失败时回退到原始 `provider.priority` 并记录错误。Web UI 可按有效优先级、用户优先级、提供商名称或配置顺序查看提供商。
@@ -144,13 +144,13 @@ provider.priority + (extractor.result?.keyMultiplier ?? 0)
 
 `debug.capture_messages` 默认关闭。开启后，程序按 `message_limit` 保留最近请求的客户端请求与上游响应，单请求最多保存 `max_bytes_per_request` 字节；超过上限时接口会明确返回截断标记。
 
-完整消息只保存在内存，不进入普通 history 响应，也不会写入磁盘。内容可能包含提示词和模型输出，只能通过管理密钥保护的 Web UI 或 `/api/debug/messages/{request_id}` 读取。关闭开关会立即清空已捕获内容。
+完整消息以独立的 zstd 流实时压缩后保存在内存，不进入普通 history 响应，也不会写入磁盘；读取时按原始捕获长度限长解压，并保持原 JSON 结构流式发送。内容可能包含提示词和模型输出，只能通过管理密钥保护的 Web UI 或 `/api/debug/messages/{request_id}` 读取。关闭开关会立即清空已捕获内容。
 
 HTTP 流式请求还会附加一条 `stream_trace` 调试消息，记录上游响应头、压缩处理方式、chunk 序号/大小/相对时间、下游发送结果以及终止事件所在 chunk；最多记录 4096 个 chunk，超出部分只累计数量与字节数。
 
 Responses 流观察到 `response.completed` 或 `response.done` 后锁定本次调用成功，但不会主动结束上游流；后续非空数据继续透明转发。完成后的下游关闭或传输错误只写入日志与 Debug，不会覆盖成功、触发失败规则或标记长失败。0 字节 chunk 直接忽略。
 
-`responses.retry_before_output` 默认开启。普通 HTTP Responses 与托管 WebSocket turn 都会先暂存 `response.created` / `response.in_progress`；在实际输出前收到 `error` 或 `response.failed` 时，丢弃暂存事件并按失败规则处理。关闭后生命周期事件立即透传，流内失败仍会被正确统计。暂存固定上限为 1 MiB，超限后立即透传并不再重试。无论是否允许重试，普通 HTTP 的提供商 `timeout_seconds` 都覆盖从发起请求到首次实际输出；开始实际输出后，它作为相邻上游数据包之间的最大静默间隔，防止半截流永久挂起。首次输出前结束使用 `error.kind = premature_eof`。
+`responses.retry_before_output` 默认开启。普通 HTTP Responses 与托管 WebSocket turn 都会先暂存 `response.created`、`response.in_progress` 和 `keepalive`；在实际输出前收到 `error` 或 `response.failed` 时，丢弃暂存事件并按失败规则处理。关闭后这些事件立即透传，流内失败仍会被正确统计。暂存固定上限为 1 MiB，keepalive 同样计入上限；超限后立即透传并不再重试。无论是否允许重试，普通 HTTP 的提供商 `timeout_seconds` 都覆盖从发起请求到首次实际输出；开始实际输出后，它作为相邻上游数据包之间的最大静默间隔，防止半截流永久挂起。首次输出前结束使用 `error.kind = premature_eof`。
 
 ## 规则
 

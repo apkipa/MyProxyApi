@@ -88,7 +88,7 @@ struct RuntimeData {
     providers: HashMap<String, ProviderRuntime>,
     sessions: HashMap<String, SessionEntry>,
     history: VecDeque<RequestRecord>,
-    debug_captures: VecDeque<DebugCapture>,
+    debug_captures: VecDeque<Arc<DebugCapture>>,
     next_request_id: u64,
 }
 
@@ -204,7 +204,7 @@ struct ProviderRuntime {
     last_error: Option<String>,
     long_failure: Option<LongFailure>,
     extractor: ExtractorSnapshot,
-    extractor_debug: Option<DebugCapture>,
+    extractor_debug: Option<Arc<DebugCapture>>,
 }
 
 #[derive(Clone, Debug)]
@@ -289,7 +289,7 @@ pub struct RuntimeSnapshot {
     pub providers: HashMap<String, ProviderSnapshot>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct RequestRecord {
     pub id: u64,
     pub started_at: u64,
@@ -313,6 +313,33 @@ pub struct RequestRecord {
     pub attempts: Vec<AttemptRecord>,
     #[serde(skip)]
     pub debug_capture: Option<DebugCaptureBuilder>,
+}
+
+impl Clone for RequestRecord {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+            model: self.model.clone(),
+            stream: self.stream,
+            provider_id: self.provider_id.clone(),
+            status: self.status,
+            success: self.success,
+            debug_capture_available: self.debug_capture_available,
+            usage_reported: self.usage_reported,
+            usage_expected: self.usage_expected,
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            cached_tokens: self.cached_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_creation_tokens: self.cache_creation_tokens,
+            total_tokens: self.total_tokens,
+            attempts: self.attempts.clone(),
+            debug_capture: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -392,15 +419,23 @@ impl RuntimeStore {
     }
 
     pub async fn finish_request(&self, mut record: RequestRecord, history_limit: usize) {
+        let debug_builder = record.debug_capture.take();
         let debug_capture = if self.debug_capture_enabled.load(Ordering::Relaxed)
             && self.debug_capture_limit.load(Ordering::Relaxed) > 0
         {
-            record.debug_capture.take().map(DebugCaptureBuilder::finish)
+            debug_builder.map(DebugCaptureBuilder::finish).map(Arc::new)
+        } else {
+            None
+        };
+        let mut inner = self.inner.write().await;
+        let debug_capture = if self.debug_capture_enabled.load(Ordering::Relaxed)
+            && self.debug_capture_limit.load(Ordering::Relaxed) > 0
+        {
+            debug_capture
         } else {
             None
         };
         record.debug_capture_available = debug_capture.is_some();
-        let mut inner = self.inner.write().await;
         inner.gateway.in_flight = inner.gateway.in_flight.saturating_sub(1);
         let client_closed = record
             .attempts
@@ -637,7 +672,7 @@ impl RuntimeStore {
     ) {
         let mut inner = self.inner.write().await;
         let runtime = inner.providers.entry(id.to_owned()).or_default();
-        runtime.extractor_debug = debug;
+        runtime.extractor_debug = debug.map(Arc::new);
         let extractor = &mut runtime.extractor;
         extractor.status = "success";
         extractor.data = data;
@@ -656,7 +691,7 @@ impl RuntimeStore {
     ) {
         let mut inner = self.inner.write().await;
         let runtime = inner.providers.entry(id.to_owned()).or_default();
-        runtime.extractor_debug = debug;
+        runtime.extractor_debug = debug.map(Arc::new);
         let extractor = &mut runtime.extractor;
         extractor.status = "error";
         extractor.error = Some(error);
@@ -671,7 +706,7 @@ impl RuntimeStore {
         runtime.extractor_debug = None;
     }
 
-    pub async fn extractor_debug(&self, id: &str) -> Option<DebugCapture> {
+    pub async fn extractor_debug(&self, id: &str) -> Option<Arc<DebugCapture>> {
         self.inner
             .read()
             .await
@@ -870,7 +905,7 @@ impl RuntimeStore {
         }
     }
 
-    pub async fn debug_capture(&self, request_id: u64) -> Option<DebugCapture> {
+    pub async fn debug_capture(&self, request_id: u64) -> Option<Arc<DebugCapture>> {
         self.inner
             .read()
             .await

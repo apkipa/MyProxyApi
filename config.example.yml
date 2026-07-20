@@ -16,7 +16,7 @@ api_keys:
 websocket:
   managed: true
 
-# 暂存 response.created / response.in_progress，使流在实际输出前仍可按失败规则重试。
+# 暂存 response.created / response.in_progress / keepalive，使流在实际输出前仍可按失败规则重试。
 responses:
   retry_before_output: true
 
@@ -37,7 +37,7 @@ debug:
 # 公式可以读取 provider 与内存中的 extractor 数据；计算失败时回退到 provider.priority。
 advanced_priority:
   enabled: false
-  formula: provider.priority
+  formula: provider.priority + 1 / (extractor.result?.keyMultiplier || Infinity)
 
 # 提取结果只缓存在内存中。0 表示关闭后台自动刷新。
 extractors:

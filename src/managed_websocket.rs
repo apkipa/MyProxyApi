@@ -1956,7 +1956,7 @@ fn is_error_event(value: &Value) -> bool {
 fn is_lifecycle_event(value: &Value) -> bool {
     matches!(
         value.get("type").and_then(Value::as_str),
-        Some("response.created" | "response.in_progress")
+        Some("response.created" | "response.in_progress" | "keepalive")
     )
 }
 

@@ -57,7 +57,8 @@ impl Default for AdvancedPriorityConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            formula: "provider.priority".to_owned(),
+            formula: "provider.priority + 1 / (extractor.result?.keyMultiplier || Infinity)"
+                .to_owned(),
         }
     }
 }

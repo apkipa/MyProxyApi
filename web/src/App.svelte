@@ -51,7 +51,7 @@
     history_limit: 1000,
     log_limit: 2000,
     debug: { capture_messages: false, message_limit: 20, max_bytes_per_request: 33554432 },
-    advanced_priority: { enabled: false, formula: 'provider.priority' },
+    advanced_priority: { enabled: false, formula: 'provider.priority + 1 / (extractor.result?.keyMultiplier || Infinity)' },
     extractors: { refresh_interval_seconds: 300, templates: [] },
     extractor_builtins: []
   }
@@ -119,10 +119,14 @@
   onMount(() => {
     managementKey = sessionStorage.getItem('myproxy_management_key') || ''
     document.addEventListener('visibilitychange', handleVisibilityChange)
+    window.addEventListener('pageshow', handlePageActivation)
+    window.addEventListener('focus', handlePageActivation)
     if (managementKey) login()
     return () => {
       clearTimeout(pollTimer)
       document.removeEventListener('visibilitychange', handleVisibilityChange)
+      window.removeEventListener('pageshow', handlePageActivation)
+      window.removeEventListener('focus', handlePageActivation)
     }
   })
 
@@ -200,7 +204,7 @@
       },
       advanced_priority: {
         enabled: nextSettings.advanced_priority?.enabled ?? false,
-        formula: nextSettings.advanced_priority?.formula || 'provider.priority'
+        formula: nextSettings.advanced_priority?.formula || 'provider.priority + 1 / (extractor.result?.keyMultiplier || Infinity)'
       },
       extractors: nextSettings.extractors || { refresh_interval_seconds: 300, templates: [] },
       extractor_builtins: nextSettings.extractor_builtins || [],
@@ -223,6 +227,16 @@
   function handleVisibilityChange() {
     clearTimeout(pollTimer)
     if (!authenticated || document.visibilityState === 'hidden') return
+    refreshRuntimeIfDue()
+  }
+
+  function handlePageActivation() {
+    if (!authenticated || document.visibilityState === 'hidden') return
+    clearTimeout(pollTimer)
+    refreshRuntimeIfDue()
+  }
+
+  function refreshRuntimeIfDue() {
     const elapsed = Date.now() - lastRuntimeRefreshAt
     if (!lastRuntimeRefreshAt || elapsed >= RUNTIME_REFRESH_INTERVAL_MS) refreshRuntime()
     else scheduleRuntimeRefresh(RUNTIME_REFRESH_INTERVAL_MS - elapsed)
@@ -241,10 +255,10 @@
         stats = nextStats
         history = nextHistory
         logs = nextLogs
+        lastRuntimeRefreshAt = Date.now()
       } catch (error) {
         if (error.message.includes('管理密钥')) logout()
       } finally {
-        lastRuntimeRefreshAt = Date.now()
         refreshRuntimePromise = null
         scheduleRuntimeRefresh()
       }
@@ -758,7 +772,7 @@
         },
         advanced_priority: {
           enabled: next.advanced_priority?.enabled ?? false,
-          formula: next.advanced_priority?.formula || 'provider.priority'
+          formula: next.advanced_priority?.formula || 'provider.priority + 1 / (extractor.result?.keyMultiplier || Infinity)'
         },
         api_keys: next.api_keys.map((entry) => ({ value: entry.value || '' }))
       }
@@ -1292,7 +1306,7 @@
               <span>实际输出前允许重试</span>
               <button type="button" class:checked={settings.responses.retry_before_output} class="switch" aria-label="实际输出前允许重试" aria-pressed={settings.responses.retry_before_output} on:click={() => { settings.responses.retry_before_output = !settings.responses.retry_before_output; settings = { ...settings } }}><span></span></button>
             </div>
-            <p class="settings-note">暂存 created / in_progress；流内失败仍由有序失败规则决定是否重试。</p>
+            <p class="settings-note">暂存 created / in_progress / keepalive；流内失败仍由有序失败规则决定是否重试。</p>
           </section>
 
           <section class="settings-card">
@@ -1318,7 +1332,7 @@
               <span>启用高级优先级</span>
               <button type="button" class:checked={settings.advanced_priority.enabled} class="switch" aria-label="启用高级优先级" aria-pressed={settings.advanced_priority.enabled} on:click={() => { settings.advanced_priority.enabled = !settings.advanced_priority.enabled; settings = { ...settings } }}><span></span></button>
             </div>
-            <label>计算公式<textarea class="priority-formula" bind:value={settings.advanced_priority.formula} spellcheck="false" autocomplete="off" placeholder="provider.priority"></textarea></label>
+            <label>计算公式<textarea class="priority-formula" bind:value={settings.advanced_priority.formula} spellcheck="false" autocomplete="off" placeholder="provider.priority + 1 / (extractor.result?.keyMultiplier || Infinity)"></textarea></label>
             <p class="settings-note">公式失败时回退到该提供商的用户优先级，并在提供商优先级处显示错误提示。</p>
           </section>
 
@@ -1476,7 +1490,7 @@ extractor.updatedAt
 extractor.errorAt</pre>
         <h3>示例</h3>
         <pre>provider.priority +
-  (extractor.result?.keyMultiplier ?? 0)</pre>
+  1 / (extractor.result?.keyMultiplier || Infinity)</pre>
         <p><code>extractor.result</code> 是第一条提取结果；只有模板确实返回多条结果时才需要使用 <code>extractor.data</code> 数组。提取处于 loading 时不会触发优先级重算。</p>
         <p>公式在受限 QuickJS 环境中运行，没有网络、文件或环境变量 API。单次执行限制为 5ms，错误时回退到 <code>provider.priority</code>。</p>
       </div>

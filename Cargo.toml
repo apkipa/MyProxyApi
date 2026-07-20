@@ -6,6 +6,7 @@ license = "MIT"
 
 [dependencies]
 axum = { version = "0.8", features = ["http2"] }
+async-stream = "0.3"
 async-compression = { version = "0.4", features = ["brotli", "gzip", "tokio", "zlib", "zstd"] }
 bytes = "1"
 futures-util = "0.3"
@@ -25,6 +26,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4"] }
 yawc = { version = "0.3.3", features = ["axum", "reqwest"] }
+zstd = { version = "0.13", default-features = false }
 
 [profile.release]
 lto = "thin"

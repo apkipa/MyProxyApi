@@ -1688,7 +1688,7 @@ fn inspect_bootstrap_event(data: &[u8]) -> Option<Result<(), ErrorInfo>> {
         return Some(Ok(()));
     }
     match value.get("type").and_then(Value::as_str) {
-        Some("response.created" | "response.in_progress") => None,
+        Some("response.created" | "response.in_progress" | "keepalive") => None,
         Some("error" | "response.failed") => {
             let error = value
                 .get("error")

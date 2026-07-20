@@ -10,8 +10,9 @@ use crate::state::{
     build_provider_client, build_provider_clients, provider_by_id, AppState, GatewayStats,
     ProviderSnapshot,
 };
+use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, Request, State};
-use axum::http::header::RETRY_AFTER;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -551,7 +553,7 @@ pub async fn get_history(State(state): State<AppState>) -> Response {
 
 pub async fn get_debug_messages(State(state): State<AppState>, Path(id): Path<u64>) -> Response {
     match state.runtime.debug_capture(id).await {
-        Some(capture) => Json(capture).into_response(),
+        Some(capture) => debug_stream_response(capture),
         None => api_error(StatusCode::NOT_FOUND, "该请求没有可用的调试消息".to_owned()),
     }
 }
@@ -561,12 +563,59 @@ pub async fn get_extractor_debug(
     Path(id): Path<String>,
 ) -> Response {
     match state.runtime.extractor_debug(&id).await {
-        Some(capture) => Json(capture).into_response(),
+        Some(capture) => debug_stream_response(capture),
         None => api_error(
             StatusCode::NOT_FOUND,
             "该提供商没有可用的提取器调试信息".to_owned(),
         ),
     }
+}
+
+fn debug_stream_response(capture: Arc<crate::debug_capture::DebugCapture>) -> Response {
+    let mut response = Response::new(Body::from_stream(capture.into_json_stream()));
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn json_with_debug_response(
+    value: serde_json::Value,
+    debug: Option<crate::debug_capture::DebugCapture>,
+) -> Response {
+    let Some(debug) = debug else {
+        let mut value = value;
+        if let Some(object) = value.as_object_mut() {
+            object.insert("debug".to_owned(), serde_json::Value::Null);
+        }
+        return Json(value).into_response();
+    };
+    let mut prefix = match serde_json::to_vec(&value) {
+        Ok(prefix) => prefix,
+        Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    if prefix.pop() != Some(b'}') {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "提取器测试响应不是 JSON 对象".to_owned(),
+        );
+    }
+    if prefix.len() > 1 {
+        prefix.push(b',');
+    }
+    prefix.extend_from_slice(b"\"debug\":");
+    let stream = Arc::new(debug).into_json_stream_with(prefix, b"}".to_vec());
+    let mut response = Response::new(Body::from_stream(stream));
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 pub async fn get_logs(State(state): State<AppState>) -> Response {
@@ -850,8 +899,10 @@ pub async fn test_extractor(
                     %error,
                     "provider extractor test returned invalid result"
                 );
-                Json(json!({ "ok": false, "error": error, "data": data, "debug": debug }))
-                    .into_response()
+                json_with_debug_response(
+                    json!({ "ok": false, "error": error, "data": data }),
+                    debug,
+                )
             } else {
                 tracing::info!(
                     provider = %provider.display_name(),
@@ -859,7 +910,7 @@ pub async fn test_extractor(
                     items = data.len(),
                     "provider extractor test succeeded"
                 );
-                Json(json!({ "ok": true, "data": data, "debug": debug })).into_response()
+                json_with_debug_response(json!({ "ok": true, "data": data }), debug)
             }
         }
         Err(error) => {
@@ -869,7 +920,7 @@ pub async fn test_extractor(
                 %error,
                 "provider extractor test failed"
             );
-            Json(json!({ "ok": false, "error": error, "debug": debug })).into_response()
+            json_with_debug_response(json!({ "ok": false, "error": error }), debug)
         }
     }
 }
