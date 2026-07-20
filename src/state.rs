@@ -89,10 +89,12 @@ struct RuntimeData {
     recent: RecentStatistics,
     providers: HashMap<String, ProviderRuntime>,
     sessions: HashMap<String, SessionEntry>,
+    active_requests: HashSet<u64>,
     history: VecDeque<RequestRecord>,
     debug_captures: VecDeque<Arc<DebugCapture>>,
     next_request_id: u64,
     next_history_sequence: u64,
+    next_extractor_operation_id: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -208,6 +210,7 @@ struct ProviderRuntime {
     long_failure: Option<LongFailure>,
     extractor: ExtractorSnapshot,
     extractor_debug: Option<Arc<DebugCapture>>,
+    extractor_operation_id: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -318,6 +321,102 @@ pub struct RequestRecord {
     pub attempts: Vec<AttemptRecord>,
     #[serde(skip)]
     pub debug_capture: Option<DebugCaptureBuilder>,
+    #[serde(skip)]
+    pub request_guard: Option<RequestGuard>,
+}
+
+#[derive(Debug)]
+pub struct RequestGuard {
+    runtime: Arc<RuntimeStore>,
+    request_id: u64,
+    started_at: u64,
+    history_limit: usize,
+    completed: bool,
+}
+
+impl RequestGuard {
+    pub fn request_id(&self) -> u64 {
+        self.request_id
+    }
+
+    fn complete(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let runtime = Arc::clone(&self.runtime);
+        let request_id = self.request_id;
+        let started_at = self.started_at;
+        let history_limit = self.history_limit;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                runtime
+                    .abandon_request(request_id, started_at, history_limit)
+                    .await;
+            });
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ExtractorGuard {
+    runtime: Arc<RuntimeStore>,
+    provider_id: String,
+    operation_id: u64,
+    completed: bool,
+}
+
+impl ExtractorGuard {
+    pub async fn succeeded(
+        &mut self,
+        data: Vec<ExtractedInfo>,
+        updated_at: u64,
+        debug: Option<DebugCapture>,
+    ) {
+        self.runtime
+            .finish_extractor_success(
+                &self.provider_id,
+                self.operation_id,
+                data,
+                updated_at,
+                debug,
+            )
+            .await;
+        self.completed = true;
+    }
+
+    pub async fn failed(&mut self, error: String, updated_at: u64, debug: Option<DebugCapture>) {
+        self.runtime
+            .finish_extractor_failure(
+                &self.provider_id,
+                self.operation_id,
+                error,
+                updated_at,
+                debug,
+            )
+            .await;
+        self.completed = true;
+    }
+}
+
+impl Drop for ExtractorGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let runtime = Arc::clone(&self.runtime);
+        let provider_id = self.provider_id.clone();
+        let operation_id = self.operation_id;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle
+                .spawn(async move { runtime.abandon_extractor(&provider_id, operation_id).await });
+        }
+    }
 }
 
 impl RequestRecord {
@@ -357,6 +456,7 @@ impl Clone for RequestRecord {
             total_tokens: self.total_tokens,
             attempts: self.attempts.clone(),
             debug_capture: None,
+            request_guard: None,
         }
     }
 }
@@ -426,10 +526,12 @@ impl RuntimeStore {
                 recent: RecentStatistics::default(),
                 providers: HashMap::new(),
                 sessions: HashMap::new(),
+                active_requests: HashSet::new(),
                 history: VecDeque::new(),
                 debug_captures: VecDeque::new(),
                 next_request_id: 1,
                 next_history_sequence: 1,
+                next_extractor_operation_id: 1,
             }),
             logs: StdMutex::new(VecDeque::new()),
             next_log_id: AtomicU64::new(1),
@@ -452,16 +554,24 @@ impl RuntimeStore {
         }
     }
 
-    pub async fn begin_request(&self) -> u64 {
+    pub async fn begin_request(self: &Arc<Self>, history_limit: usize) -> RequestGuard {
         let mut inner = self.inner.write().await;
         let id = inner.next_request_id;
         inner.next_request_id = inner.next_request_id.saturating_add(1);
         inner.gateway.requests += 1;
         inner.gateway.in_flight += 1;
-        id
+        inner.active_requests.insert(id);
+        RequestGuard {
+            runtime: Arc::clone(self),
+            request_id: id,
+            started_at: now_unix(),
+            history_limit,
+            completed: false,
+        }
     }
 
     pub async fn finish_request(&self, mut record: RequestRecord, history_limit: usize) {
+        let mut request_guard = record.request_guard.take();
         let debug_builder = record.debug_capture.take();
         let debug_capture = if self.debug_capture_enabled.load(Ordering::Relaxed)
             && self.debug_capture_limit.load(Ordering::Relaxed) > 0
@@ -471,6 +581,15 @@ impl RuntimeStore {
             None
         };
         let mut inner = self.inner.write().await;
+        if !inner.active_requests.remove(&record.id) {
+            if let Some(guard) = request_guard.as_mut() {
+                guard.complete();
+            }
+            return;
+        }
+        if let Some(guard) = request_guard.as_mut() {
+            guard.complete();
+        }
         let debug_capture = if self.debug_capture_enabled.load(Ordering::Relaxed)
             && self.debug_capture_limit.load(Ordering::Relaxed) > 0
         {
@@ -604,6 +723,61 @@ impl RuntimeStore {
         }
     }
 
+    async fn abandon_request(&self, request_id: u64, started_at: u64, history_limit: usize) {
+        let mut inner = self.inner.write().await;
+        if !inner.active_requests.remove(&request_id) {
+            return;
+        }
+        let finished_at = now_unix();
+        inner.gateway.in_flight = inner.gateway.in_flight.saturating_sub(1);
+        inner.gateway.failures = inner.gateway.failures.saturating_add(1);
+        inner.recent.gateway.record(finished_at, false);
+        if history_limit == 0 {
+            return;
+        }
+        let history_sequence = inner.next_history_sequence;
+        inner.next_history_sequence = inner.next_history_sequence.saturating_add(1);
+        let record = RequestRecord {
+            id: request_id,
+            history_sequence,
+            started_at,
+            finished_at,
+            model: String::new(),
+            stream: false,
+            provider_id: None,
+            status: 499,
+            success: false,
+            debug_capture_available: false,
+            usage_reported: false,
+            usage_expected: false,
+            input_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 0,
+            attempts: vec![AttemptRecord::new(
+                "",
+                0,
+                "aborted",
+                None,
+                Some("task_cancelled"),
+                0,
+            )],
+            debug_capture: None,
+            request_guard: None,
+        };
+        inner.history.push_front(record);
+        while inner.history.len() > history_limit {
+            if let Some(removed) = inner.history.pop_back() {
+                inner
+                    .debug_captures
+                    .retain(|capture| capture.request_id != removed.id);
+            }
+        }
+    }
+
     pub async fn provider_available(&self, id: &str) -> bool {
         let mut inner = self.inner.write().await;
         let runtime = inner.providers.entry(id.to_owned()).or_default();
@@ -701,22 +875,39 @@ impl RuntimeStore {
             .short_retries += 1;
     }
 
-    pub async fn extractor_started(&self, id: &str) {
+    pub async fn extractor_started(self: &Arc<Self>, id: &str) -> ExtractorGuard {
         let mut inner = self.inner.write().await;
-        let extractor = &mut inner.providers.entry(id.to_owned()).or_default().extractor;
+        let operation_id = inner.next_extractor_operation_id;
+        inner.next_extractor_operation_id = inner.next_extractor_operation_id.saturating_add(1);
+        let runtime = inner.providers.entry(id.to_owned()).or_default();
+        runtime.extractor_operation_id = Some(operation_id);
+        let extractor = &mut runtime.extractor;
         extractor.status = "loading";
         extractor.error = None;
+        ExtractorGuard {
+            runtime: Arc::clone(self),
+            provider_id: id.to_owned(),
+            operation_id,
+            completed: false,
+        }
     }
 
-    pub async fn extractor_succeeded(
+    async fn finish_extractor_success(
         &self,
         id: &str,
+        operation_id: u64,
         data: Vec<ExtractedInfo>,
         updated_at: u64,
         debug: Option<DebugCapture>,
     ) {
         let mut inner = self.inner.write().await;
-        let runtime = inner.providers.entry(id.to_owned()).or_default();
+        let Some(runtime) = inner.providers.get_mut(id) else {
+            return;
+        };
+        if runtime.extractor_operation_id != Some(operation_id) {
+            return;
+        }
+        runtime.extractor_operation_id = None;
         runtime.extractor_debug = debug.map(Arc::new);
         let extractor = &mut runtime.extractor;
         extractor.status = "success";
@@ -727,15 +918,22 @@ impl RuntimeStore {
         extractor.debug_available = runtime.extractor_debug.is_some();
     }
 
-    pub async fn extractor_failed(
+    async fn finish_extractor_failure(
         &self,
         id: &str,
+        operation_id: u64,
         error: String,
         updated_at: u64,
         debug: Option<DebugCapture>,
     ) {
         let mut inner = self.inner.write().await;
-        let runtime = inner.providers.entry(id.to_owned()).or_default();
+        let Some(runtime) = inner.providers.get_mut(id) else {
+            return;
+        };
+        if runtime.extractor_operation_id != Some(operation_id) {
+            return;
+        }
+        runtime.extractor_operation_id = None;
         runtime.extractor_debug = debug.map(Arc::new);
         let extractor = &mut runtime.extractor;
         extractor.status = "error";
@@ -744,9 +942,24 @@ impl RuntimeStore {
         extractor.debug_available = runtime.extractor_debug.is_some();
     }
 
+    async fn abandon_extractor(&self, id: &str, operation_id: u64) {
+        let mut inner = self.inner.write().await;
+        let Some(runtime) = inner.providers.get_mut(id) else {
+            return;
+        };
+        if runtime.extractor_operation_id != Some(operation_id) {
+            return;
+        }
+        runtime.extractor_operation_id = None;
+        runtime.extractor.status = "error";
+        runtime.extractor.error = Some("提取器任务被取消".to_owned());
+        runtime.extractor.error_at = Some(now_unix());
+    }
+
     pub async fn extractor_clear(&self, id: &str) {
         let mut inner = self.inner.write().await;
         let runtime = inner.providers.entry(id.to_owned()).or_default();
+        runtime.extractor_operation_id = None;
         runtime.extractor = ExtractorSnapshot::default();
         runtime.extractor_debug = None;
     }
@@ -951,9 +1164,9 @@ impl RuntimeStore {
     }
 
     pub async fn configure_debug_capture(&self, enabled: bool, limit: usize) {
+        let mut inner = self.inner.write().await;
         self.debug_capture_enabled.store(enabled, Ordering::Relaxed);
         self.debug_capture_limit.store(limit, Ordering::Relaxed);
-        let mut inner = self.inner.write().await;
         if !enabled || limit == 0 {
             inner.debug_captures.clear();
             for record in &mut inner.history {
@@ -1021,9 +1234,7 @@ impl RuntimeStore {
     pub fn logs_after(&self, after_cursor: u64) -> (Vec<LogEntry>, u64, bool) {
         let logs = self.logs.lock().unwrap_or_else(|error| error.into_inner());
         let latest_cursor = logs.front().map_or(0, |entry| entry.sequence);
-        let oldest_cursor = logs
-            .back()
-            .map_or(latest_cursor, |entry| entry.sequence);
+        let oldest_cursor = logs.back().map_or(latest_cursor, |entry| entry.sequence);
         let reset = cursor_requires_reset(after_cursor, oldest_cursor, latest_cursor);
         let entries = logs
             .iter()

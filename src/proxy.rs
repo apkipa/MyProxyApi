@@ -30,6 +30,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 use tokio_util::io::StreamReader;
+use tokio_util::task::AbortOnDropHandle;
 
 pub(crate) const MAX_DECODED_ERROR_BYTES: usize = 16 * 1024 * 1024;
 
@@ -69,7 +70,8 @@ async fn proxy_http_endpoint(
         return gateway_error(StatusCode::UNAUTHORIZED, "无效的 API Key", None, 0);
     }
 
-    let request_id = state.runtime.begin_request().await;
+    let request_guard = state.runtime.begin_request(config.history_limit).await;
+    let request_id = request_guard.request_id();
     let started_at = now_unix();
     let mut debug_capture = config.debug.capture_messages.then(|| {
         DebugCaptureBuilder::new(
@@ -96,7 +98,14 @@ async fn proxy_http_endpoint(
         Ok(value) => value,
         Err(_) => {
             let response = gateway_error(StatusCode::BAD_REQUEST, "请求体必须是 JSON", None, 0);
-            let record = empty_record(request_id, started_at, "", false, debug_capture);
+            let record = empty_record(
+                request_id,
+                started_at,
+                "",
+                false,
+                debug_capture,
+                request_guard,
+            );
             return finish_buffered(&state, record, response, config.history_limit).await;
         }
     };
@@ -130,7 +139,14 @@ async fn proxy_http_endpoint(
             }
         }
     }
-    let mut record = empty_record(request_id, started_at, &model, stream, debug_capture);
+    let mut record = empty_record(
+        request_id,
+        started_at,
+        &model,
+        stream,
+        debug_capture,
+        request_guard,
+    );
     record.usage_expected = endpoint == ProxyEndpoint::Responses;
     let (forward_body, forward_json) = match endpoint {
         ProxyEndpoint::Responses => (body, parsed),
@@ -1093,7 +1109,7 @@ async fn preflight_response(
     let (encoded_sender, encoded_receiver) = mpsc::unbounded_channel::<Result<Bytes, IoError>>();
     let (decoded_sender, mut decoded_receiver) = mpsc::channel::<Result<Bytes, String>>(8);
     let codings = content_codings.to_vec();
-    let decode_task = tokio::spawn(async move {
+    let decode_task = AbortOnDropHandle::new(tokio::spawn(async move {
         let stream = UnboundedReceiverStream::new(encoded_receiver);
         let reader = StreamReader::new(stream);
         let mut reader = decoded_reader(reader, &codings);
@@ -1121,7 +1137,7 @@ async fn preflight_response(
                 }
             }
         }
-    });
+    }));
     let mut encoded_sender = Some(encoded_sender);
     let mut upstream_ended = false;
     let mut encoded_bytes = 0usize;
@@ -1752,7 +1768,7 @@ fn stream_response(
             let decoded_trace = stream_trace
                 .as_ref()
                 .map(|_| StreamChunkCollector::new(is_sse));
-            let mut decode_task = tokio::spawn(decode_response_stream(
+            let mut decode_task = AbortOnDropHandle::new(tokio::spawn(decode_response_stream(
                 encoded_receiver,
                 content_codings,
                 decoded_output,
@@ -1763,7 +1779,7 @@ fn stream_response(
                 decoded_trace,
                 first_output_deadline,
                 idle_timeout,
-            ));
+            )));
             let mut decoder_stopped = false;
             let mut early_decode_outcome = None;
 
@@ -2288,6 +2304,7 @@ fn empty_record(
     model: &str,
     stream: bool,
     debug_capture: Option<DebugCaptureBuilder>,
+    request_guard: crate::state::RequestGuard,
 ) -> RequestRecord {
     RequestRecord {
         id,
@@ -2311,6 +2328,7 @@ fn empty_record(
         total_tokens: 0,
         attempts: Vec::new(),
         debug_capture,
+        request_guard: Some(request_guard),
     }
 }
 

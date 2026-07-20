@@ -34,7 +34,9 @@ pub fn validate_formula(formula: &str) -> Result<(), String> {
     runtime.set_memory_limit(MEMORY_LIMIT);
     runtime.set_max_stack_size(STACK_LIMIT);
     let started = Instant::now();
-    runtime.set_interrupt_handler(Some(Box::new(move || started.elapsed() >= TIME_LIMIT)));
+    let _interrupt_guard = crate::javascript::install_interrupt_handler(&runtime, move || {
+        started.elapsed() >= TIME_LIMIT
+    });
     let context =
         Context::full(&runtime).map_err(|error| format!("创建优先级 Context 失败: {error}"))?;
     context.with(|context| {
@@ -78,9 +80,10 @@ pub fn evaluate_formula(
         .map_err(|error| format!("编码高级优先级上下文失败: {error}"))?;
     with_formula_runtime(|engine| {
         let started = Instant::now();
-        engine
-            .runtime
-            .set_interrupt_handler(Some(Box::new(move || started.elapsed() >= TIME_LIMIT)));
+        let _interrupt_guard =
+            crate::javascript::install_interrupt_handler(&engine.runtime, move || {
+                started.elapsed() >= TIME_LIMIT
+            });
         let result = (|| {
             let FormulaRuntime {
                 functions, context, ..
@@ -128,7 +131,6 @@ pub fn evaluate_formula(
                     .map_err(|error| format!("计算有效优先级失败: {error}"))
             })
         })();
-        engine.runtime.set_interrupt_handler(None);
         result
     })
 }

@@ -482,7 +482,7 @@ pub async fn refresh_provider(state: &AppState, provider_id: &str) -> ExtractorR
             attempted_at: None,
         };
     }
-    state.runtime.extractor_started(provider_id).await;
+    let mut extractor_guard = state.runtime.extractor_started(provider_id).await;
     let client = state.clients.read().await.get(provider_id).cloned();
     let execution = match client {
         Some(client) => {
@@ -506,9 +506,8 @@ pub async fn refresh_provider(state: &AppState, provider_id: &str) -> ExtractorR
         Ok(data) => {
             if let Some(error) = result_failure(&data) {
                 tracing::warn!(provider = %provider_id, %error, "provider extractor refresh returned invalid result");
-                state
-                    .runtime
-                    .extractor_failed(provider_id, error.clone(), updated_at, debug)
+                extractor_guard
+                    .failed(error.clone(), updated_at, debug)
                     .await;
                 crate::priority::recompute_provider(state, provider_id).await;
                 return ExtractorRefresh {
@@ -521,9 +520,8 @@ pub async fn refresh_provider(state: &AppState, provider_id: &str) -> ExtractorR
                     attempted_at: Some(updated_at),
                 };
             }
-            state
-                .runtime
-                .extractor_succeeded(provider_id, data.clone(), updated_at, debug)
+            extractor_guard
+                .succeeded(data.clone(), updated_at, debug)
                 .await;
             crate::priority::recompute_provider(state, provider_id).await;
             ExtractorRefresh {
@@ -538,9 +536,8 @@ pub async fn refresh_provider(state: &AppState, provider_id: &str) -> ExtractorR
         }
         Err(error) => {
             tracing::warn!(provider = %provider_id, %error, "provider extractor refresh failed");
-            state
-                .runtime
-                .extractor_failed(provider_id, error.clone(), updated_at, debug)
+            extractor_guard
+                .failed(error.clone(), updated_at, debug)
                 .await;
             crate::priority::recompute_provider(state, provider_id).await;
             ExtractorRefresh {
@@ -828,9 +825,9 @@ fn with_runtime<T>(
     runtime.set_memory_limit(EXTRACTOR_MEMORY_LIMIT);
     runtime.set_max_stack_size(EXTRACTOR_STACK_LIMIT);
     let started = Instant::now();
-    runtime.set_interrupt_handler(Some(Box::new(move || {
+    let _interrupt_guard = crate::javascript::install_interrupt_handler(&runtime, move || {
         started.elapsed() >= EXTRACTOR_TIME_LIMIT
-    })));
+    });
     let context =
         Context::full(&runtime).map_err(|error| format!("创建 QuickJS Context 失败: {error}"))?;
     context.with(|context| callback(&context))

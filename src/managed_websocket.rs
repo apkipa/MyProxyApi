@@ -513,7 +513,8 @@ async fn process_turn(
         .sticky_provider(&session_keys, config.session_affinity.ttl_seconds)
         .await;
     let candidates = ranked_candidates(state, &config, &model, sticky.as_deref(), false).await;
-    let request_id = state.runtime.begin_request().await;
+    let request_guard = state.runtime.begin_request(config.history_limit).await;
+    let request_id = request_guard.request_id();
     let mut debug_capture = config.debug.capture_messages.then(|| {
         DebugCaptureBuilder::new(
             request_id,
@@ -554,6 +555,7 @@ async fn process_turn(
         total_tokens: 0,
         attempts: Vec::new(),
         debug_capture,
+        request_guard: Some(request_guard),
     };
 
     if candidates.is_empty() {

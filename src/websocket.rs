@@ -128,12 +128,14 @@ async fn handle_passthrough_socket(
         .sticky_provider(&session_keys, config.session_affinity.ttl_seconds)
         .await;
     let candidates = ranked_candidates(&state, &config, &model, sticky.as_deref(), true).await;
-    let request_id = state.runtime.begin_request().await;
+    let request_guard = state.runtime.begin_request(config.history_limit).await;
+    let request_id = request_guard.request_id();
     let mut active_record = Some(passthrough_record(
         request_id,
         &model,
         &config,
         &first_message,
+        request_guard,
     ));
 
     if candidates.is_empty() {
@@ -615,7 +617,9 @@ async fn relay(
                                         .unwrap_or(&current_model)
                                         .to_owned();
                                     current_model = requested_model.clone();
-                                    let request_id = state.runtime.begin_request().await;
+                                    let request_guard =
+                                        state.runtime.begin_request(config.history_limit).await;
+                                    let request_id = request_guard.request_id();
                                     state.runtime.provider_attempt(&provider.id).await;
                                     let turn_session_keys =
                                         extract_session_keys(incoming_headers, &request);
@@ -634,6 +638,7 @@ async fn relay(
                                             &requested_model,
                                             config,
                                             &message,
+                                            request_guard,
                                         ),
                                         session_keys: turn_session_keys,
                                         attempt: 1,
@@ -1050,6 +1055,7 @@ fn passthrough_record(
     model: &str,
     config: &AppConfig,
     message: &Frame,
+    request_guard: crate::state::RequestGuard,
 ) -> RequestRecord {
     let mut debug_capture = config.debug.capture_messages.then(|| {
         DebugCaptureBuilder::new(
@@ -1090,6 +1096,7 @@ fn passthrough_record(
         total_tokens: 0,
         attempts: Vec::new(),
         debug_capture,
+        request_guard: Some(request_guard),
     }
 }
 

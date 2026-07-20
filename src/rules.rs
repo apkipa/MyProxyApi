@@ -452,9 +452,10 @@ fn evaluate_javascript(source: &str, facts: &FailureFacts<'_>) -> Result<bool, S
         .map_err(|error| format!("序列化 JavaScript 条件上下文失败: {error}"))?;
     with_javascript_runtime(|engine| {
         let started = Instant::now();
-        engine.runtime.set_interrupt_handler(Some(Box::new(move || {
-            started.elapsed() >= JAVASCRIPT_TIME_LIMIT
-        })));
+        let _interrupt_guard =
+            crate::javascript::install_interrupt_handler(&engine.runtime, move || {
+                started.elapsed() >= JAVASCRIPT_TIME_LIMIT
+            });
         let result = (|| {
             let JavaScriptRuntime {
                 functions, context, ..
@@ -496,7 +497,6 @@ fn evaluate_javascript(source: &str, facts: &FailureFacts<'_>) -> Result<bool, S
                     .map_err(|error| format!("JavaScript 条件执行失败: {error}"))
             })
         })();
-        engine.runtime.set_interrupt_handler(None);
         result
     })
 }

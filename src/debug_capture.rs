@@ -150,9 +150,7 @@ impl DebugCaptureBuilder {
             message.captured_bytes = message.captured_bytes.saturating_add(take);
             self.captured_bytes = self.captured_bytes.saturating_add(take);
         } else {
-            self.captured_bytes = self
-                .captured_bytes
-                .saturating_sub(message.captured_bytes);
+            self.captured_bytes = self.captured_bytes.saturating_sub(message.captured_bytes);
             message.encoder = None;
             message.captured_bytes = 0;
             message.truncated = true;

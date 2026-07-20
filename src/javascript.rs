@@ -1,4 +1,25 @@
-use rquickjs::{CatchResultExt, Context};
+use rquickjs::{CatchResultExt, Context, Runtime};
+
+#[must_use]
+pub struct InterruptHandlerGuard {
+    runtime: Runtime,
+}
+
+impl Drop for InterruptHandlerGuard {
+    fn drop(&mut self) {
+        self.runtime.set_interrupt_handler(None);
+    }
+}
+
+pub fn install_interrupt_handler<F>(runtime: &Runtime, handler: F) -> InterruptHandlerGuard
+where
+    F: FnMut() -> bool + Send + 'static,
+{
+    runtime.set_interrupt_handler(Some(Box::new(handler)));
+    InterruptHandlerGuard {
+        runtime: runtime.clone(),
+    }
+}
 
 pub fn harden_context(context: &Context) -> Result<(), String> {
     context.with(|context| {
