@@ -1,9 +1,11 @@
 use crate::config::{AppConfig, ProviderConfig};
 use crate::debug_capture::DebugCaptureBuilder;
-use crate::model::resolve_upstream_model;
 use crate::proxy::authorized;
-use crate::routing::extract_session_keys;
-use crate::rules::{retry_interval_duration, FailureFacts, RuleAction};
+use crate::response_event::{ResponseErrorInfo as ErrorInfo, ResponseEventKind};
+use crate::routing::{extract_session_keys, ranked_candidates};
+use crate::rules::{
+    failure_disposition, first_action, long_failure_duration, FailureDisposition, FailureFacts,
+};
 use crate::state::{
     build_provider_websocket_client, now_unix, AppState, AttemptRecord, RequestRecord,
 };
@@ -125,61 +127,7 @@ async fn handle_passthrough_socket(
         .runtime
         .sticky_provider(&session_keys, config.session_affinity.ttl_seconds)
         .await;
-    let mut candidates = Vec::new();
-
-    for (index, provider) in config.providers.iter().enumerate() {
-        if !provider.enabled || !provider.websockets {
-            continue;
-        }
-        if let Some(upstream_model) = resolve_upstream_model(provider, &model) {
-            candidates.push(Candidate {
-                effective_priority: f64::from(provider.priority),
-                provider: provider.clone(),
-                upstream_model,
-                config_index: index,
-            });
-        }
-    }
-    let priorities = state
-        .runtime
-        .provider_routing_priorities(
-            candidates
-                .iter()
-                .map(|candidate| (candidate.provider.id.as_str(), candidate.effective_priority)),
-        )
-        .await;
-    let mut priorities = priorities.into_iter();
-    candidates.retain_mut(|candidate| {
-        let priority = priorities
-            .next()
-            .expect("routing priority count matches candidates");
-        let Some(priority) = priority else {
-            return false;
-        };
-        candidate.effective_priority = priority;
-        true
-    });
-    candidates.sort_by(|left, right| {
-        right
-            .effective_priority
-            .total_cmp(&left.effective_priority)
-            .then_with(|| {
-                let left_sticky = sticky.as_deref() == Some(left.provider.id.as_str());
-                let right_sticky = sticky.as_deref() == Some(right.provider.id.as_str());
-                right_sticky.cmp(&left_sticky)
-            })
-            .then_with(|| left.config_index.cmp(&right.config_index))
-    });
-
-    if candidates.is_empty() {
-        send_error(
-            &mut downstream,
-            "无可用提供商：没有已启用、未处于长失败且支持该模型的提供商",
-        )
-        .await;
-        return;
-    }
-
+    let candidates = ranked_candidates(&state, &config, &model, sticky.as_deref(), true).await;
     let request_id = state.runtime.begin_request().await;
     let mut active_record = Some(passthrough_record(
         request_id,
@@ -187,6 +135,25 @@ async fn handle_passthrough_socket(
         &config,
         &first_message,
     ));
+
+    if candidates.is_empty() {
+        send_error(
+            &mut downstream,
+            "无可用提供商：没有已启用、未处于长失败且支持该模型的提供商",
+        )
+        .await;
+        let mut record = active_record
+            .take()
+            .expect("websocket request has an active record");
+        record.finished_at = now_unix();
+        record.status = 503;
+        state
+            .runtime
+            .finish_request(record, config.history_limit)
+            .await;
+        return;
+    }
+
     let mut total_attempts = 0usize;
     let mut last_error = "WebSocket 上游连接失败".to_owned();
 
@@ -303,7 +270,7 @@ async fn handle_passthrough_socket(
                             failure.latency_ms,
                         )
                         .await;
-                    let error_info = extract_error_info(&failure.body);
+                    let error_info = ErrorInfo::from_json_str(&failure.body);
                     let facts = FailureFacts {
                         provider_id: &provider.id,
                         provider_name: provider.display_name(),
@@ -320,7 +287,7 @@ async fn handle_passthrough_socket(
                         http_body: (!failure.body.is_empty()).then_some(failure.body.as_str()),
                         headers: None,
                     };
-                    let action = first_action(&config, &facts);
+                    let action = first_action(&config.rules, &facts);
 
                     if !failure.replayable {
                         let duration = long_failure_duration(&action);
@@ -328,7 +295,7 @@ async fn handle_passthrough_socket(
                             .runtime
                             .mark_long_failure(&provider.id, duration, failure.message.clone())
                             .await;
-                        record.attempts.push(attempt_record(
+                        record.attempts.push(AttemptRecord::new(
                             &provider.id,
                             failure_attempt,
                             "pass_through",
@@ -349,14 +316,10 @@ async fn handle_passthrough_socket(
                         return;
                     }
 
-                    match action {
-                        RuleAction::ShortFailure {
-                            interval_seconds,
-                            max_attempts,
-                            ..
-                        } if failure_attempt < max_attempts => {
+                    match failure_disposition(&action, failure_attempt) {
+                        FailureDisposition::Retry { interval } => {
                             state.runtime.provider_short_retry(&provider.id).await;
-                            record.attempts.push(attempt_record(
+                            record.attempts.push(AttemptRecord::new(
                                 &provider.id,
                                 failure_attempt,
                                 "short_retry",
@@ -365,34 +328,11 @@ async fn handle_passthrough_socket(
                                 failure.latency_ms,
                             ));
                             active_record = Some(record);
-                            tokio::time::sleep(retry_interval_duration(interval_seconds)).await;
+                            tokio::time::sleep(interval).await;
                             continue;
                         }
-                        RuleAction::ShortFailure {
-                            long_failure_seconds,
-                            ..
-                        } => {
-                            record.attempts.push(attempt_record(
-                                &provider.id,
-                                failure_attempt,
-                                "long_failure",
-                                failure.status,
-                                Some(failure.kind),
-                                failure.latency_ms,
-                            ));
-                            state
-                                .runtime
-                                .mark_long_failure(
-                                    &provider.id,
-                                    long_failure_seconds,
-                                    failure.message,
-                                )
-                                .await;
-                            active_record = Some(record);
-                            break;
-                        }
-                        RuleAction::LongFailure { duration_seconds } => {
-                            record.attempts.push(attempt_record(
+                        FailureDisposition::LongFailure { duration_seconds } => {
+                            record.attempts.push(AttemptRecord::new(
                                 &provider.id,
                                 failure_attempt,
                                 "long_failure",
@@ -407,8 +347,8 @@ async fn handle_passthrough_socket(
                             active_record = Some(record);
                             break;
                         }
-                        RuleAction::PassThrough { duration_seconds } => {
-                            record.attempts.push(attempt_record(
+                        FailureDisposition::PassThrough { duration_seconds } => {
+                            record.attempts.push(AttemptRecord::new(
                                 &provider.id,
                                 failure_attempt,
                                 "pass_through",
@@ -883,7 +823,7 @@ async fn relay(
                         match message.opcode() {
                             OpCode::Text | OpCode::Binary => {
                                 if let Some(value) = websocket_json(&message) {
-                                    if is_error_event(&value) {
+                                    if ResponseEventKind::from_value(&value).is_failure() {
                                         if active_record.is_none() {
                                             let _ =
                                                 send_websocket_until(downstream, message, None).await;
@@ -896,7 +836,7 @@ async fn relay(
                                             return AttemptOutcome::Handled;
                                         }
                                         let body = value.to_string();
-                                        let info = extract_error_info(&body);
+                                        let info = ErrorInfo::from_json_str(&body);
                                         let _ = send_websocket_until(
                                             upstream,
                                             Frame::close(CloseCode::Normal, ""),
@@ -1187,7 +1127,7 @@ async fn finish_passthrough_success(
             .await;
     }
     record.provider_id = Some(provider.id.clone());
-    record.attempts.push(attempt_record(
+    record.attempts.push(AttemptRecord::new(
         &provider.id,
         attempt,
         "success",
@@ -1218,7 +1158,7 @@ async fn finish_active_passthrough_client_closed(
         return;
     };
     record.provider_id = Some(provider.id.clone());
-    record.attempts.push(attempt_record(
+    record.attempts.push(AttemptRecord::new(
         &provider.id,
         attempt,
         "client_closed",
@@ -1263,7 +1203,7 @@ async fn finish_pending_passthrough_turns(
             }
         }
         turn.record.provider_id = Some(provider.id.clone());
-        turn.record.attempts.push(attempt_record(
+        turn.record.attempts.push(AttemptRecord::new(
             &provider.id,
             turn.attempt,
             if client_closed {
@@ -1293,14 +1233,7 @@ fn is_passthrough_turn_request(value: &Value) -> bool {
 }
 
 fn apply_capture(record: &mut RequestRecord, capture: &WebSocketCapture) {
-    record.usage_reported = capture.usage.reported;
-    record.input_tokens = capture.usage.input_tokens;
-    record.output_tokens = capture.usage.output_tokens;
-    record.reasoning_tokens = capture.usage.reasoning_tokens;
-    record.cached_tokens = capture.usage.cached_tokens;
-    record.cache_read_tokens = capture.usage.cache_read_tokens;
-    record.cache_creation_tokens = capture.usage.cache_creation_tokens;
-    record.total_tokens = capture.usage.total_tokens;
+    record.apply_usage(&capture.usage);
 }
 
 async fn send_websocket_until(
@@ -1360,26 +1293,6 @@ async fn send_error(socket: &mut HttpWebSocket, message: &str) {
     .to_string();
     let _ = send_websocket_until(socket, Frame::text(payload), None).await;
     let _ = send_websocket_until(socket, Frame::close(CloseCode::Normal, ""), None).await;
-}
-
-fn first_action(config: &AppConfig, facts: &FailureFacts<'_>) -> RuleAction {
-    config
-        .rules
-        .iter()
-        .find(|rule| rule.matches(facts))
-        .map(|rule| rule.action.clone())
-        .unwrap_or_else(RuleAction::implicit_pass_through)
-}
-
-fn long_failure_duration(action: &RuleAction) -> u64 {
-    match action {
-        RuleAction::ShortFailure {
-            long_failure_seconds,
-            ..
-        } => *long_failure_seconds,
-        RuleAction::LongFailure { duration_seconds }
-        | RuleAction::PassThrough { duration_seconds } => *duration_seconds,
-    }
 }
 
 fn websocket_protocols(headers: &HeaderMap) -> Vec<String> {
@@ -1569,10 +1482,7 @@ impl WebSocketCapture {
             self.response_id = Some(id.to_owned());
         }
         self.usage.observe_event(&value);
-        self.terminal = matches!(
-            value.get("type").and_then(Value::as_str),
-            Some("response.completed" | "response.done" | "response.incomplete")
-        );
+        self.terminal |= ResponseEventKind::from_value(&value).is_terminal();
     }
 }
 
@@ -1611,86 +1521,16 @@ impl AttemptFailure {
     }
 }
 
-#[derive(Default)]
-struct ErrorInfo {
-    code: Option<String>,
-    error_type: Option<String>,
-    message: Option<String>,
-}
-
 fn websocket_json(message: &Frame) -> Option<Value> {
     matches!(message.opcode(), OpCode::Text | OpCode::Binary)
         .then(|| serde_json::from_slice(message.payload()).ok())
         .flatten()
 }
 
-fn is_error_event(value: &Value) -> bool {
-    matches!(
-        value.get("type").and_then(Value::as_str),
-        Some("error" | "response.failed")
-    )
-}
-
-fn extract_error_info(body: &str) -> ErrorInfo {
-    let Ok(value) = serde_json::from_str::<Value>(body) else {
-        return ErrorInfo::default();
-    };
-    let error = value
-        .get("error")
-        .or_else(|| {
-            value
-                .get("response")
-                .and_then(|response| response.get("error"))
-        })
-        .unwrap_or(&value);
-    ErrorInfo {
-        code: error.get("code").and_then(value_as_string),
-        error_type: error.get("type").and_then(value_as_string),
-        message: error
-            .get("message")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| error.as_str().map(str::to_owned)),
-    }
-}
-
-fn value_as_string(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| value.as_i64().map(|value| value.to_string()))
-        .or_else(|| value.as_u64().map(|value| value.to_string()))
-}
-
-struct Candidate {
-    effective_priority: f64,
-    provider: ProviderConfig,
-    upstream_model: String,
-    config_index: usize,
-}
-
 struct ConnectFailure {
     kind: &'static str,
     status: Option<u16>,
     message: String,
-}
-
-fn attempt_record(
-    provider_id: &str,
-    attempt: u32,
-    outcome: &str,
-    status: Option<u16>,
-    error_kind: Option<&str>,
-    latency_ms: u64,
-) -> AttemptRecord {
-    AttemptRecord {
-        provider_id: provider_id.to_owned(),
-        attempt,
-        outcome: outcome.to_owned(),
-        status,
-        error_kind: error_kind.map(str::to_owned),
-        latency_ms,
-    }
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

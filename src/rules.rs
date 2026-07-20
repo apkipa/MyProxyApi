@@ -167,6 +167,55 @@ impl Rule {
     }
 }
 
+pub fn first_action(rules: &[Rule], facts: &FailureFacts<'_>) -> RuleAction {
+    rules
+        .iter()
+        .find(|rule| rule.matches(facts))
+        .map(|rule| rule.action.clone())
+        .unwrap_or_else(RuleAction::implicit_pass_through)
+}
+
+pub fn long_failure_duration(action: &RuleAction) -> u64 {
+    match action {
+        RuleAction::ShortFailure {
+            long_failure_seconds,
+            ..
+        } => *long_failure_seconds,
+        RuleAction::LongFailure { duration_seconds }
+        | RuleAction::PassThrough { duration_seconds } => *duration_seconds,
+    }
+}
+
+pub enum FailureDisposition {
+    Retry { interval: Duration },
+    LongFailure { duration_seconds: u64 },
+    PassThrough { duration_seconds: u64 },
+}
+
+pub fn failure_disposition(action: &RuleAction, attempt: u32) -> FailureDisposition {
+    match action {
+        RuleAction::ShortFailure {
+            interval_seconds,
+            max_attempts,
+            ..
+        } if attempt < *max_attempts => FailureDisposition::Retry {
+            interval: retry_interval_duration(*interval_seconds),
+        },
+        RuleAction::ShortFailure {
+            long_failure_seconds,
+            ..
+        } => FailureDisposition::LongFailure {
+            duration_seconds: *long_failure_seconds,
+        },
+        RuleAction::LongFailure { duration_seconds } => FailureDisposition::LongFailure {
+            duration_seconds: *duration_seconds,
+        },
+        RuleAction::PassThrough { duration_seconds } => FailureDisposition::PassThrough {
+            duration_seconds: *duration_seconds,
+        },
+    }
+}
+
 pub fn retry_interval_duration(seconds: f64) -> Duration {
     Duration::from_millis((seconds * 1000.0).round() as u64)
 }

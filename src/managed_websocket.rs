@@ -1,9 +1,11 @@
-use crate::config::{AppConfig, ProviderConfig};
+use crate::config::ProviderConfig;
 use crate::debug_capture::DebugCaptureBuilder;
-use crate::model::resolve_upstream_model;
 use crate::proxy::{content_codings, decode_body, decoded_reader, MAX_DECODED_ERROR_BYTES};
-use crate::routing::extract_session_keys;
-use crate::rules::{retry_interval_duration, FailureFacts, RuleAction};
+use crate::response_event::{ResponseErrorInfo as ErrorInfo, ResponseEventKind};
+use crate::routing::{extract_session_keys, ranked_candidates};
+use crate::rules::{
+    failure_disposition, first_action, long_failure_duration, FailureDisposition, FailureFacts,
+};
 use crate::state::{
     build_provider_websocket_client, now_unix, AppState, AttemptRecord, RequestRecord,
 };
@@ -110,7 +112,8 @@ pub async fn handle(
                                 http_body: None,
                                 headers: None,
                             };
-                            let duration = long_failure_duration(&first_action(&config, &facts));
+                            let duration =
+                                long_failure_duration(&first_action(&config.rules, &facts));
                             tracing::warn!(
                                 provider = %upstream.provider.id,
                                 bytes = message.payload().len(),
@@ -509,7 +512,7 @@ async fn process_turn(
         .runtime
         .sticky_provider(&session_keys, config.session_affinity.ttl_seconds)
         .await;
-    let candidates = candidates(state, &config, &model, sticky.as_deref()).await;
+    let candidates = ranked_candidates(state, &config, &model, sticky.as_deref(), false).await;
     let request_id = state.runtime.begin_request().await;
     let mut debug_capture = config.debug.capture_messages.then(|| {
         DebugCaptureBuilder::new(
@@ -698,7 +701,7 @@ async fn process_turn(
                             .await;
                     }
                     record.provider_id = Some(provider.id.clone());
-                    record.attempts.push(attempt_record(
+                    record.attempts.push(AttemptRecord::new(
                         &provider.id,
                         provider_attempt,
                         "success",
@@ -709,14 +712,7 @@ async fn process_turn(
                     record.finished_at = now_unix();
                     record.status = success.status;
                     record.success = true;
-                    record.usage_reported = success.capture.usage.reported;
-                    record.input_tokens = success.capture.usage.input_tokens;
-                    record.output_tokens = success.capture.usage.output_tokens;
-                    record.reasoning_tokens = success.capture.usage.reasoning_tokens;
-                    record.cached_tokens = success.capture.usage.cached_tokens;
-                    record.cache_read_tokens = success.capture.usage.cache_read_tokens;
-                    record.cache_creation_tokens = success.capture.usage.cache_creation_tokens;
-                    record.total_tokens = success.capture.usage.total_tokens;
+                    record.apply_usage(&success.capture.usage);
                     state
                         .runtime
                         .finish_request(record, config.history_limit)
@@ -758,7 +754,7 @@ async fn process_turn(
                                         .await;
                                 }
                                 record.provider_id = Some(provider.id.clone());
-                                record.attempts.push(attempt_record(
+                                record.attempts.push(AttemptRecord::new(
                                     &provider.id,
                                     provider_attempt,
                                     "success",
@@ -780,7 +776,7 @@ async fn process_turn(
                             apply_turn_capture(&mut record, &capture);
                         }
                         record.provider_id = Some(provider.id.clone());
-                        record.attempts.push(attempt_record(
+                        record.attempts.push(AttemptRecord::new(
                             &provider.id,
                             provider_attempt,
                             "client_closed",
@@ -813,7 +809,7 @@ async fn process_turn(
                             failure.latency_ms,
                         )
                         .await;
-                    let error_info = extract_error_info(&failure.body);
+                    let error_info = ErrorInfo::from_json_str(&failure.body);
                     let facts = FailureFacts {
                         provider_id: &provider.id,
                         provider_name: provider.display_name(),
@@ -830,14 +826,14 @@ async fn process_turn(
                         http_body: (!failure.body.is_empty()).then_some(failure.body.as_str()),
                         headers: failure.headers.as_ref(),
                     };
-                    let action = first_action(&config, &facts);
+                    let action = first_action(&config.rules, &facts);
                     if failure.emitted {
                         let duration = long_failure_duration(&action);
                         state
                             .runtime
                             .mark_long_failure(&provider.id, duration, failure.message.clone())
                             .await;
-                        record.attempts.push(attempt_record(
+                        record.attempts.push(AttemptRecord::new(
                             &provider.id,
                             provider_attempt,
                             "pass_through",
@@ -859,14 +855,10 @@ async fn process_turn(
                         .await;
                         return alive;
                     }
-                    match action {
-                        RuleAction::ShortFailure {
-                            interval_seconds,
-                            max_attempts,
-                            ..
-                        } if provider_attempt < max_attempts => {
+                    match failure_disposition(&action, provider_attempt) {
+                        FailureDisposition::Retry { interval } => {
                             state.runtime.provider_short_retry(&provider.id).await;
-                            record.attempts.push(attempt_record(
+                            record.attempts.push(AttemptRecord::new(
                                 &provider.id,
                                 provider_attempt,
                                 "short_retry",
@@ -874,35 +866,10 @@ async fn process_turn(
                                 Some(failure.kind),
                                 failure.latency_ms,
                             ));
-                            tokio::time::sleep(retry_interval_duration(interval_seconds)).await;
+                            tokio::time::sleep(interval).await;
                         }
-                        RuleAction::ShortFailure {
-                            long_failure_seconds,
-                            ..
-                        } => {
-                            record.attempts.push(attempt_record(
-                                &provider.id,
-                                provider_attempt,
-                                "long_failure",
-                                failure.status,
-                                Some(failure.kind),
-                                failure.latency_ms,
-                            ));
-                            state
-                                .runtime
-                                .mark_long_failure(
-                                    &provider.id,
-                                    long_failure_seconds,
-                                    failure.message,
-                                )
-                                .await;
-                            if let Some(capture) = failure.capture.take() {
-                                apply_turn_capture(&mut record, &capture);
-                            }
-                            break;
-                        }
-                        RuleAction::LongFailure { duration_seconds } => {
-                            record.attempts.push(attempt_record(
+                        FailureDisposition::LongFailure { duration_seconds } => {
+                            record.attempts.push(AttemptRecord::new(
                                 &provider.id,
                                 provider_attempt,
                                 "long_failure",
@@ -919,8 +886,8 @@ async fn process_turn(
                             }
                             break;
                         }
-                        RuleAction::PassThrough { duration_seconds } => {
-                            record.attempts.push(attempt_record(
+                        FailureDisposition::PassThrough { duration_seconds } => {
+                            record.attempts.push(AttemptRecord::new(
                                 &provider.id,
                                 provider_attempt,
                                 "pass_through",
@@ -961,59 +928,6 @@ async fn process_turn(
     let alive = send_error_event(downstream, &message).await;
     finish_failed_record(state, record, config.history_limit, 503).await;
     alive
-}
-
-async fn candidates(
-    state: &AppState,
-    config: &AppConfig,
-    model: &str,
-    sticky: Option<&str>,
-) -> Vec<Candidate> {
-    let mut candidates = Vec::new();
-    for (index, provider) in config.providers.iter().enumerate() {
-        if !provider.enabled {
-            continue;
-        }
-        if let Some(upstream_model) = resolve_upstream_model(provider, model) {
-            candidates.push(Candidate {
-                effective_priority: f64::from(provider.priority),
-                provider: provider.clone(),
-                upstream_model,
-                config_index: index,
-            });
-        }
-    }
-    let priorities = state
-        .runtime
-        .provider_routing_priorities(
-            candidates
-                .iter()
-                .map(|candidate| (candidate.provider.id.as_str(), candidate.effective_priority)),
-        )
-        .await;
-    let mut priorities = priorities.into_iter();
-    candidates.retain_mut(|candidate| {
-        let priority = priorities
-            .next()
-            .expect("routing priority count matches candidates");
-        let Some(priority) = priority else {
-            return false;
-        };
-        candidate.effective_priority = priority;
-        true
-    });
-    candidates.sort_by(|left, right| {
-        right
-            .effective_priority
-            .total_cmp(&left.effective_priority)
-            .then_with(|| {
-                let left_sticky = sticky == Some(left.provider.id.as_str());
-                let right_sticky = sticky == Some(right.provider.id.as_str());
-                right_sticky.cmp(&left_sticky)
-            })
-            .then_with(|| left.config_index.cmp(&right.config_index))
-    });
-    candidates
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1147,14 +1061,16 @@ async fn execute_websocket_turn(
                 let value = serde_json::from_slice::<Value>(bytes).ok();
                 if let Some(value) = value.as_ref() {
                     capture.observe(value, elapsed_ms(started));
-                    if is_error_event(value) {
+                    if ResponseEventKind::from_value(value).is_failure() {
                         return Err(TurnFailure::event(value, *emitted, elapsed_ms(started))
                             .with_capture(capture));
                     }
                 }
                 if retry_before_output
                     && !*emitted
-                    && value.as_ref().is_some_and(is_lifecycle_event)
+                    && value
+                        .as_ref()
+                        .is_some_and(|value| ResponseEventKind::from_value(value).is_lifecycle())
                     && pending_bytes.saturating_add(message.payload().len()) <= 1024 * 1024
                 {
                     pending_bytes = pending_bytes.saturating_add(message.payload().len());
@@ -1347,7 +1263,7 @@ async fn execute_http_turn(
             );
         }
         let body_text = String::from_utf8_lossy(&body).to_string();
-        let info = extract_error_info(&body_text);
+        let info = ErrorInfo::from_json_str(&body_text);
         return Err(TurnFailure {
             kind: "http",
             status: Some(status.as_u16()),
@@ -1405,7 +1321,7 @@ async fn execute_http_turn(
                 elapsed_ms(started),
             )
         })?;
-        if is_error_event(&response_value) {
+        if ResponseEventKind::from_value(&response_value).is_failure() {
             return Err(TurnFailure::event(
                 &response_value,
                 *emitted,
@@ -1504,14 +1420,16 @@ async fn execute_http_turn(
             let value = serde_json::from_str::<Value>(&data).ok();
             if let Some(value) = value.as_ref() {
                 capture.observe(value, elapsed_ms(started));
-                if is_error_event(value) {
+                if ResponseEventKind::from_value(value).is_failure() {
                     return Err(TurnFailure::event(value, *emitted, elapsed_ms(started))
                         .with_capture(capture));
                 }
             }
             if retry_before_output
                 && !*emitted
-                && value.as_ref().is_some_and(is_lifecycle_event)
+                && value
+                    .as_ref()
+                    .is_some_and(|value| ResponseEventKind::from_value(value).is_lifecycle())
                 && pending_bytes.saturating_add(data.len()) <= 1024 * 1024
             {
                 pending_bytes = pending_bytes.saturating_add(data.len());
@@ -1559,14 +1477,16 @@ async fn execute_http_turn(
             let value = serde_json::from_str::<Value>(&data).ok();
             if let Some(value) = value.as_ref() {
                 capture.observe(value, elapsed_ms(started));
-                if is_error_event(value) {
+                if ResponseEventKind::from_value(value).is_failure() {
                     return Err(TurnFailure::event(value, *emitted, elapsed_ms(started))
                         .with_capture(capture));
                 }
             }
             if retry_before_output
                 && !*emitted
-                && value.as_ref().is_some_and(is_lifecycle_event)
+                && value
+                    .as_ref()
+                    .is_some_and(|value| ResponseEventKind::from_value(value).is_lifecycle())
                 && pending_bytes.saturating_add(data.len()) <= 1024 * 1024
             {
                 pending_bytes = pending_bytes.saturating_add(data.len());
@@ -1758,10 +1678,7 @@ impl TurnCapture {
                 }
             }
         }
-        if matches!(
-            event_type,
-            "response.completed" | "response.done" | "response.incomplete"
-        ) {
+        if ResponseEventKind::from_type(Some(event_type)).is_terminal() {
             if !self.terminal {
                 self.terminal_latency_ms = Some(at_ms);
             }
@@ -1779,14 +1696,7 @@ impl TurnCapture {
 }
 
 fn apply_turn_capture(record: &mut RequestRecord, capture: &TurnCapture) {
-    record.usage_reported = capture.usage.reported;
-    record.input_tokens = capture.usage.input_tokens;
-    record.output_tokens = capture.usage.output_tokens;
-    record.reasoning_tokens = capture.usage.reasoning_tokens;
-    record.cached_tokens = capture.usage.cached_tokens;
-    record.cache_read_tokens = capture.usage.cache_read_tokens;
-    record.cache_creation_tokens = capture.usage.cache_creation_tokens;
-    record.total_tokens = capture.usage.total_tokens;
+    record.apply_usage(&capture.usage);
 }
 
 struct TurnSuccess {
@@ -1872,7 +1782,7 @@ impl TurnFailure {
 
     fn event(value: &Value, emitted: bool, latency_ms: u64) -> Self {
         let body = value.to_string();
-        let info = extract_error_info(&body);
+        let info = ErrorInfo::from_json_str(&body);
         Self {
             kind: "event",
             status: None,
@@ -1894,91 +1804,10 @@ impl TurnFailure {
     }
 }
 
-struct Candidate {
-    effective_priority: f64,
-    provider: ProviderConfig,
-    upstream_model: String,
-    config_index: usize,
-}
-
 struct ConnectFailure {
     kind: &'static str,
     status: Option<u16>,
     message: String,
-}
-
-#[derive(Default)]
-struct ErrorInfo {
-    code: Option<String>,
-    error_type: Option<String>,
-    message: Option<String>,
-}
-
-fn extract_error_info(body: &str) -> ErrorInfo {
-    let Ok(value) = serde_json::from_str::<Value>(body) else {
-        return ErrorInfo::default();
-    };
-    let error = value
-        .get("error")
-        .filter(|error| !error.is_null())
-        .or_else(|| {
-            value
-                .get("response")
-                .and_then(|response| response.get("error"))
-                .filter(|error| !error.is_null())
-        })
-        .unwrap_or(&value);
-    ErrorInfo {
-        code: error.get("code").and_then(value_as_string),
-        error_type: error.get("type").and_then(value_as_string),
-        message: error
-            .get("message")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| error.as_str().map(str::to_owned)),
-    }
-}
-
-fn value_as_string(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| value.as_i64().map(|value| value.to_string()))
-        .or_else(|| value.as_u64().map(|value| value.to_string()))
-}
-
-fn is_error_event(value: &Value) -> bool {
-    matches!(
-        value.get("type").and_then(Value::as_str),
-        Some("error" | "response.failed")
-    )
-}
-
-fn is_lifecycle_event(value: &Value) -> bool {
-    matches!(
-        value.get("type").and_then(Value::as_str),
-        Some("response.created" | "response.in_progress" | "keepalive")
-    )
-}
-
-fn first_action(config: &AppConfig, facts: &FailureFacts<'_>) -> RuleAction {
-    config
-        .rules
-        .iter()
-        .find(|rule| rule.matches(facts))
-        .map(|rule| rule.action.clone())
-        .unwrap_or_else(RuleAction::implicit_pass_through)
-}
-
-fn long_failure_duration(action: &RuleAction) -> u64 {
-    match action {
-        RuleAction::ShortFailure {
-            long_failure_seconds,
-            ..
-        } => *long_failure_seconds,
-        RuleAction::LongFailure { duration_seconds }
-        | RuleAction::PassThrough { duration_seconds } => *duration_seconds,
-    }
 }
 
 async fn await_with_downstream<F, T>(
@@ -2078,24 +1907,6 @@ async fn finish_failed_record(
     record.status = status;
     record.success = false;
     state.runtime.finish_request(record, history_limit).await;
-}
-
-fn attempt_record(
-    provider_id: &str,
-    attempt: u32,
-    outcome: &str,
-    status: Option<u16>,
-    error_kind: Option<&str>,
-    latency_ms: u64,
-) -> AttemptRecord {
-    AttemptRecord {
-        provider_id: provider_id.to_owned(),
-        attempt,
-        outcome: outcome.to_owned(),
-        status,
-        error_kind: error_kind.map(str::to_owned),
-        latency_ms,
-    }
 }
 
 #[derive(Default)]

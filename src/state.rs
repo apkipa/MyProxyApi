@@ -3,6 +3,7 @@ use crate::debug_capture::{DebugCapture, DebugCaptureBuilder};
 use crate::extractor::{ExtractedInfo, ExtractorSnapshot};
 use crate::management_auth::ManagementAuthLimiter;
 use crate::model_catalog::ModelCatalogStore;
+use crate::usage::TokenUsage;
 use reqwest::header::HeaderMap;
 use reqwest::redirect::Policy;
 use reqwest::{Client, ClientBuilder};
@@ -319,6 +320,19 @@ pub struct RequestRecord {
     pub debug_capture: Option<DebugCaptureBuilder>,
 }
 
+impl RequestRecord {
+    pub fn apply_usage(&mut self, usage: &TokenUsage) {
+        self.usage_reported = usage.reported;
+        self.input_tokens = usage.input_tokens;
+        self.output_tokens = usage.output_tokens;
+        self.reasoning_tokens = usage.reasoning_tokens;
+        self.cached_tokens = usage.cached_tokens;
+        self.cache_read_tokens = usage.cache_read_tokens;
+        self.cache_creation_tokens = usage.cache_creation_tokens;
+        self.total_tokens = usage.total_tokens;
+    }
+}
+
 impl Clone for RequestRecord {
     fn clone(&self) -> Self {
         Self {
@@ -355,6 +369,26 @@ pub struct AttemptRecord {
     pub status: Option<u16>,
     pub error_kind: Option<String>,
     pub latency_ms: u64,
+}
+
+impl AttemptRecord {
+    pub fn new(
+        provider_id: &str,
+        attempt: u32,
+        outcome: &str,
+        status: Option<u16>,
+        error_kind: Option<&str>,
+        latency_ms: u64,
+    ) -> Self {
+        Self {
+            provider_id: provider_id.to_owned(),
+            attempt,
+            outcome: outcome.to_owned(),
+            status,
+            error_kind: error_kind.map(str::to_owned),
+            latency_ms,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]

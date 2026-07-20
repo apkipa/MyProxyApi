@@ -148,7 +148,7 @@ provider.priority + 1 / (extractor.result?.keyMultiplier || Infinity)
 
 HTTP 流式请求还会附加一条 `stream_trace` 调试消息，记录上游响应头、压缩处理方式、chunk 序号/大小/相对时间、下游发送结果以及终止事件所在 chunk；最多记录 4096 个 chunk，超出部分只累计数量与字节数。
 
-Responses 流观察到 `response.completed` 或 `response.done` 后锁定本次调用成功，但不会主动结束上游流；后续非空数据继续透明转发。完成后的下游关闭或传输错误只写入日志与 Debug，不会覆盖成功、触发失败规则或标记长失败。0 字节 chunk 直接忽略。
+Responses 流观察到 `response.completed`、`response.done` 或 `response.incomplete` 后锁定本次调用为已返回的终止结果，但不会主动结束上游流；`response.incomplete` 保留原始状态和原因，不触发供应商失败降级。终止后的下游关闭或传输错误只写入日志与 Debug，不会覆盖结果、触发失败规则或标记长失败。0 字节 chunk 直接忽略。
 
 `responses.retry_before_output` 默认开启。普通 HTTP Responses 与托管 WebSocket turn 都会先暂存 `response.created`、`response.in_progress` 和 `keepalive`；在实际输出前收到 `error` 或 `response.failed` 时，丢弃暂存事件并按失败规则处理。关闭后这些事件立即透传，流内失败仍会被正确统计。暂存固定上限为 1 MiB，keepalive 同样计入上限；超限后立即透传并不再重试。无论是否允许重试，普通 HTTP 的提供商 `timeout_seconds` 都覆盖从发起请求到首次实际输出；开始实际输出后，它作为相邻上游数据包之间的最大静默间隔，防止半截流永久挂起。首次输出前结束使用 `error.kind = premature_eof`。
 

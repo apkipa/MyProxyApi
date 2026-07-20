@@ -1,9 +1,11 @@
 use crate::config::{AppConfig, ProviderConfig};
 use crate::debug_capture::DebugCaptureBuilder;
 use crate::model::resolve_upstream_model;
-use crate::routing::extract_session_keys;
+use crate::response_event::{ResponseErrorInfo as ErrorInfo, ResponseEventKind};
+use crate::routing::{extract_session_keys, ranked_candidates, Candidate};
 use crate::rules::{
-    retry_interval_duration, FailureFacts, RuleAction, DEFAULT_LONG_FAILURE_SECONDS,
+    failure_disposition, first_action, long_failure_duration, FailureDisposition, FailureFacts,
+    RuleAction, DEFAULT_LONG_FAILURE_SECONDS,
 };
 use crate::state::{now_unix, AppState, AttemptRecord, RequestRecord};
 use crate::usage::TokenUsage;
@@ -239,50 +241,7 @@ async fn proxy_inner(
             config_index: index,
         });
     } else {
-        for (index, provider) in config.providers.iter().enumerate() {
-            if !provider.enabled {
-                continue;
-            }
-            if let Some(upstream_model) = resolve_upstream_model(provider, &model) {
-                candidates.push(Candidate {
-                    effective_priority: f64::from(provider.priority),
-                    provider: provider.clone(),
-                    upstream_model,
-                    config_index: index,
-                });
-            }
-        }
-
-        let priorities =
-            state
-                .runtime
-                .provider_routing_priorities(candidates.iter().map(|candidate| {
-                    (candidate.provider.id.as_str(), candidate.effective_priority)
-                }))
-                .await;
-        let mut priorities = priorities.into_iter();
-        candidates.retain_mut(|candidate| {
-            let priority = priorities
-                .next()
-                .expect("routing priority count matches candidates");
-            let Some(priority) = priority else {
-                return false;
-            };
-            candidate.effective_priority = priority;
-            true
-        });
-
-        candidates.sort_by(|left, right| {
-            right
-                .effective_priority
-                .total_cmp(&left.effective_priority)
-                .then_with(|| {
-                    let left_sticky = sticky.as_deref() == Some(left.provider.id.as_str());
-                    let right_sticky = sticky.as_deref() == Some(right.provider.id.as_str());
-                    right_sticky.cmp(&left_sticky)
-                })
-                .then_with(|| left.config_index.cmp(&right.config_index))
-        });
+        candidates = ranked_candidates(state, &config, &model, sticky.as_deref(), false).await;
     }
 
     if candidates.is_empty() {
@@ -445,7 +404,7 @@ async fn proxy_inner(
                         total_attempts,
                     );
                     if endpoint == ProxyEndpoint::AlphaSearch {
-                        record.attempts.push(attempt_record(
+                        record.attempts.push(AttemptRecord::new(
                             &provider.id,
                             provider_attempt,
                             "pass_through",
@@ -478,16 +437,12 @@ async fn proxy_inner(
                         http_body: None,
                         headers: None,
                     };
-                    let action = first_action(&config, &facts);
+                    let action = first_action(&config.rules, &facts);
 
-                    match action {
-                        RuleAction::ShortFailure {
-                            interval_seconds,
-                            max_attempts,
-                            long_failure_seconds: _,
-                        } if provider_attempt < max_attempts => {
+                    match failure_disposition(&action, provider_attempt) {
+                        FailureDisposition::Retry { interval } => {
                             state.runtime.provider_short_retry(&provider.id).await;
-                            record.attempts.push(attempt_record(
+                            record.attempts.push(AttemptRecord::new(
                                 &provider.id,
                                 provider_attempt,
                                 "short_retry",
@@ -495,34 +450,11 @@ async fn proxy_inner(
                                 Some(error_kind),
                                 latency_ms,
                             ));
-                            tokio::time::sleep(retry_interval_duration(interval_seconds)).await;
+                            tokio::time::sleep(interval).await;
                             continue;
                         }
-                        RuleAction::ShortFailure {
-                            long_failure_seconds,
-                            ..
-                        } => {
-                            record.attempts.push(attempt_record(
-                                &provider.id,
-                                provider_attempt,
-                                "long_failure",
-                                None,
-                                Some(error_kind),
-                                latency_ms,
-                            ));
-                            state
-                                .runtime
-                                .mark_long_failure(
-                                    &provider.id,
-                                    long_failure_seconds,
-                                    message.clone(),
-                                )
-                                .await;
-                            last_failure = Some(buffered);
-                            break;
-                        }
-                        RuleAction::LongFailure { duration_seconds } => {
-                            record.attempts.push(attempt_record(
+                        FailureDisposition::LongFailure { duration_seconds } => {
+                            record.attempts.push(AttemptRecord::new(
                                 &provider.id,
                                 provider_attempt,
                                 "long_failure",
@@ -537,8 +469,8 @@ async fn proxy_inner(
                             last_failure = Some(buffered);
                             break;
                         }
-                        RuleAction::PassThrough { duration_seconds } => {
-                            record.attempts.push(attempt_record(
+                        FailureDisposition::PassThrough { duration_seconds } => {
+                            record.attempts.push(AttemptRecord::new(
                                 &provider.id,
                                 provider_attempt,
                                 "pass_through",
@@ -578,7 +510,7 @@ async fn proxy_inner(
                                 latency_ms,
                             )
                             .await;
-                        record.attempts.push(attempt_record(
+                        record.attempts.push(AttemptRecord::new(
                             &provider.id,
                             provider_attempt,
                             if endpoint == ProxyEndpoint::AlphaSearch {
@@ -673,7 +605,7 @@ async fn proxy_inner(
                                 http_body: None,
                                 headers: Some(upstream.headers()),
                             };
-                            let action = first_action(&config, &facts);
+                            let action = first_action(&config.rules, &facts);
                             if kind != "response"
                                 || !matches!(&action, RuleAction::PassThrough { .. })
                             {
@@ -688,12 +620,8 @@ async fn proxy_inner(
                                     );
                                 }
                             }
-                            match action {
-                                RuleAction::ShortFailure {
-                                    interval_seconds,
-                                    max_attempts,
-                                    ..
-                                } if provider_attempt < max_attempts => {
+                            match failure_disposition(&action, provider_attempt) {
+                                FailureDisposition::Retry { interval } => {
                                     state
                                         .runtime
                                         .provider_failed(
@@ -704,7 +632,7 @@ async fn proxy_inner(
                                         )
                                         .await;
                                     state.runtime.provider_short_retry(&provider.id).await;
-                                    record.attempts.push(attempt_record(
+                                    record.attempts.push(AttemptRecord::new(
                                         &provider.id,
                                         provider_attempt,
                                         "short_retry",
@@ -712,14 +640,10 @@ async fn proxy_inner(
                                         Some(kind),
                                         latency_ms,
                                     ));
-                                    tokio::time::sleep(retry_interval_duration(interval_seconds))
-                                        .await;
+                                    tokio::time::sleep(interval).await;
                                     continue;
                                 }
-                                RuleAction::ShortFailure {
-                                    long_failure_seconds,
-                                    ..
-                                } => {
+                                FailureDisposition::LongFailure { duration_seconds } => {
                                     state
                                         .runtime
                                         .provider_failed(
@@ -729,41 +653,7 @@ async fn proxy_inner(
                                             latency_ms,
                                         )
                                         .await;
-                                    record.attempts.push(attempt_record(
-                                        &provider.id,
-                                        provider_attempt,
-                                        "long_failure",
-                                        Some(status.as_u16()),
-                                        Some(kind),
-                                        latency_ms,
-                                    ));
-                                    state
-                                        .runtime
-                                        .mark_long_failure(
-                                            &provider.id,
-                                            long_failure_seconds,
-                                            message.clone(),
-                                        )
-                                        .await;
-                                    last_failure = Some(BufferedResponse::gateway(
-                                        StatusCode::BAD_GATEWAY,
-                                        message,
-                                        provider.id.clone(),
-                                        total_attempts,
-                                    ));
-                                    break;
-                                }
-                                RuleAction::LongFailure { duration_seconds } => {
-                                    state
-                                        .runtime
-                                        .provider_failed(
-                                            &provider.id,
-                                            Some(status.as_u16()),
-                                            message.clone(),
-                                            latency_ms,
-                                        )
-                                        .await;
-                                    record.attempts.push(attempt_record(
+                                    record.attempts.push(AttemptRecord::new(
                                         &provider.id,
                                         provider_attempt,
                                         "long_failure",
@@ -787,7 +677,7 @@ async fn proxy_inner(
                                     ));
                                     break;
                                 }
-                                RuleAction::PassThrough { duration_seconds } => {
+                                FailureDisposition::PassThrough { duration_seconds } => {
                                     if kind == "response" {
                                         return stream_response(
                                             upstream,
@@ -816,7 +706,7 @@ async fn proxy_inner(
                                             latency_ms,
                                         )
                                         .await;
-                                    record.attempts.push(attempt_record(
+                                    record.attempts.push(AttemptRecord::new(
                                         &provider.id,
                                         provider_attempt,
                                         "pass_through",
@@ -895,7 +785,7 @@ async fn proxy_inner(
                         provider.id.clone(),
                         total_attempts,
                     );
-                    record.attempts.push(attempt_record(
+                    record.attempts.push(AttemptRecord::new(
                         &provider.id,
                         provider_attempt,
                         "pass_through",
@@ -927,7 +817,7 @@ async fn proxy_inner(
                 Err(message) => Err(message.clone()),
             };
             let inspected_body = decoded_body.as_ref().unwrap_or(&response_body);
-            let error_info = extract_error_info(inspected_body);
+            let error_info = ErrorInfo::from_json_bytes(inspected_body);
             if let Some(capture) = record.debug_capture.as_mut() {
                 let content_type = header_content_type(&response_headers);
                 capture.push_bytes(
@@ -975,7 +865,7 @@ async fn proxy_inner(
                 attempts: total_attempts,
             };
             if endpoint == ProxyEndpoint::AlphaSearch {
-                record.attempts.push(attempt_record(
+                record.attempts.push(AttemptRecord::new(
                     &provider.id,
                     provider_attempt,
                     "pass_through",
@@ -1008,16 +898,12 @@ async fn proxy_inner(
                 http_body: Some(&body_text),
                 headers: Some(&response_headers),
             };
-            let action = first_action(&config, &facts);
+            let action = first_action(&config.rules, &facts);
 
-            match action {
-                RuleAction::ShortFailure {
-                    interval_seconds,
-                    max_attempts,
-                    ..
-                } if provider_attempt < max_attempts => {
+            match failure_disposition(&action, provider_attempt) {
+                FailureDisposition::Retry { interval } => {
                     state.runtime.provider_short_retry(&provider.id).await;
-                    record.attempts.push(attempt_record(
+                    record.attempts.push(AttemptRecord::new(
                         &provider.id,
                         provider_attempt,
                         "short_retry",
@@ -1025,29 +911,10 @@ async fn proxy_inner(
                         Some("http"),
                         latency_ms,
                     ));
-                    tokio::time::sleep(retry_interval_duration(interval_seconds)).await;
+                    tokio::time::sleep(interval).await;
                 }
-                RuleAction::ShortFailure {
-                    long_failure_seconds,
-                    ..
-                } => {
-                    record.attempts.push(attempt_record(
-                        &provider.id,
-                        provider_attempt,
-                        "long_failure",
-                        Some(status.as_u16()),
-                        Some("http"),
-                        latency_ms,
-                    ));
-                    state
-                        .runtime
-                        .mark_long_failure(&provider.id, long_failure_seconds, message)
-                        .await;
-                    last_failure = Some(buffered);
-                    break;
-                }
-                RuleAction::LongFailure { duration_seconds } => {
-                    record.attempts.push(attempt_record(
+                FailureDisposition::LongFailure { duration_seconds } => {
+                    record.attempts.push(AttemptRecord::new(
                         &provider.id,
                         provider_attempt,
                         "long_failure",
@@ -1062,8 +929,8 @@ async fn proxy_inner(
                     last_failure = Some(buffered);
                     break;
                 }
-                RuleAction::PassThrough { duration_seconds } => {
-                    record.attempts.push(attempt_record(
+                FailureDisposition::PassThrough { duration_seconds } => {
+                    record.attempts.push(AttemptRecord::new(
                         &provider.id,
                         provider_attempt,
                         "pass_through",
@@ -1102,15 +969,6 @@ async fn proxy_inner(
     );
     record.status = response.status().as_u16();
     finish_buffered(state, record, response, config.history_limit).await
-}
-
-fn first_action(config: &AppConfig, facts: &FailureFacts<'_>) -> RuleAction {
-    config
-        .rules
-        .iter()
-        .find(|rule| rule.matches(facts))
-        .map(|rule| rule.action.clone())
-        .unwrap_or_else(RuleAction::implicit_pass_through)
 }
 
 enum StreamPreflight {
@@ -1614,15 +1472,14 @@ impl ResponseSseScanner {
                 self.response_id = Some(id.to_owned());
             }
         }
-        let event_type = value
+        let event_kind = value
             .as_ref()
-            .and_then(|value| value.get("type"))
-            .and_then(Value::as_str)
-            .and_then(known_response_event_type)
-            .or(self.event_type);
-        match event_type {
-            Some("response.created" | "response.in_progress") => {}
-            Some("response.completed" | "response.done") => {
+            .map(ResponseEventKind::from_value)
+            .filter(|kind| *kind != ResponseEventKind::Unknown)
+            .unwrap_or_else(|| ResponseEventKind::from_type(self.event_type));
+        match event_kind {
+            ResponseEventKind::Lifecycle => {}
+            ResponseEventKind::Completed | ResponseEventKind::Incomplete => {
                 self.output_started = true;
                 if !self.completed {
                     self.completed = true;
@@ -1630,7 +1487,7 @@ impl ResponseSseScanner {
                     self.failure = None;
                 }
             }
-            Some("error" | "response.failed") if !self.completed => {
+            ResponseEventKind::Failed if !self.completed => {
                 self.failure = Some(
                     value
                         .as_ref()
@@ -1644,13 +1501,14 @@ impl ResponseSseScanner {
                                         .and_then(|response| response.get("error"))
                                         .filter(|error| !error.is_null())
                                 })
-                                .map(error_info_from_value)
+                                .map(ErrorInfo::from_error_value)
                                 .unwrap_or_default()
                         })
                         .unwrap_or_default(),
                 );
             }
-            Some(_) | None => self.output_started = true,
+            ResponseEventKind::Failed => {}
+            ResponseEventKind::Output | ResponseEventKind::Unknown => self.output_started = true,
         }
         self.reset_event();
     }
@@ -1664,19 +1522,6 @@ impl ResponseSseScanner {
     }
 }
 
-fn known_response_event_type(value: &str) -> Option<&'static str> {
-    match value {
-        "response.completed" => Some("response.completed"),
-        "response.done" => Some("response.done"),
-        "response.incomplete" => Some("response.incomplete"),
-        "response.failed" => Some("response.failed"),
-        "error" => Some("error"),
-        "response.created" => Some("response.created"),
-        "response.in_progress" => Some("response.in_progress"),
-        _ => None,
-    }
-}
-
 fn inspect_bootstrap_event(data: &[u8]) -> Option<Result<(), ErrorInfo>> {
     if data == b"[DONE]" {
         return Some(Ok(()));
@@ -1687,9 +1532,9 @@ fn inspect_bootstrap_event(data: &[u8]) -> Option<Result<(), ErrorInfo>> {
     if value.get("type").is_none() {
         return Some(Ok(()));
     }
-    match value.get("type").and_then(Value::as_str) {
-        Some("response.created" | "response.in_progress" | "keepalive") => None,
-        Some("error" | "response.failed") => {
+    match ResponseEventKind::from_value(&value) {
+        ResponseEventKind::Lifecycle => None,
+        ResponseEventKind::Failed => {
             let error = value
                 .get("error")
                 .filter(|error| !error.is_null())
@@ -1700,34 +1545,14 @@ fn inspect_bootstrap_event(data: &[u8]) -> Option<Result<(), ErrorInfo>> {
                         .filter(|error| !error.is_null())
                 })
                 .unwrap_or(&value);
-            Some(Err(error_info_from_value(error)))
+            Some(Err(ErrorInfo::from_error_value(error)))
         }
         // TODO: 评估是否需要只将文本、reasoning、output item 和 tool call 等
         // 语义输出视为关闭重试窗口；目前任何其他有 type 的事件都会开始透传。
-        Some(_) => Some(Ok(())),
-        None => None,
-    }
-}
-
-fn error_info_from_value(error: &Value) -> ErrorInfo {
-    ErrorInfo {
-        code: error.get("code").and_then(value_as_string),
-        error_type: error.get("type").and_then(value_as_string),
-        message: error
-            .get("message")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    }
-}
-
-fn long_failure_duration(action: &RuleAction) -> u64 {
-    match action {
-        RuleAction::ShortFailure {
-            long_failure_seconds,
-            ..
-        } => *long_failure_seconds,
-        RuleAction::LongFailure { duration_seconds }
-        | RuleAction::PassThrough { duration_seconds } => *duration_seconds,
+        ResponseEventKind::Completed
+        | ResponseEventKind::Incomplete
+        | ResponseEventKind::Output => Some(Ok(())),
+        ResponseEventKind::Unknown => None,
     }
 }
 
@@ -2130,14 +1955,7 @@ fn stream_response(
 
         record.finished_at = now_unix();
         if record.usage_expected {
-            record.usage_reported = captured.usage.reported;
-            record.input_tokens = captured.usage.input_tokens;
-            record.output_tokens = captured.usage.output_tokens;
-            record.reasoning_tokens = captured.usage.reasoning_tokens;
-            record.cached_tokens = captured.usage.cached_tokens;
-            record.cache_read_tokens = captured.usage.cache_read_tokens;
-            record.cache_creation_tokens = captured.usage.cache_creation_tokens;
-            record.total_tokens = captured.usage.total_tokens;
+            record.apply_usage(&captured.usage);
         }
         record.provider_id = Some(provider_id.clone());
 
@@ -2173,9 +1991,9 @@ fn stream_response(
 
         if captured.completed {
             if let Some((kind, message)) = failure.as_ref() {
-                tracing::warn!(provider = %provider_id, %kind, %message, "stream issue after response.completed; keeping successful result");
+                tracing::warn!(provider = %provider_id, %kind, %message, "stream issue after terminal response event; keeping successful result");
             } else if client_closed {
-                tracing::info!(provider = %provider_id, "downstream closed after response.completed; keeping successful result");
+                tracing::info!(provider = %provider_id, "downstream closed after terminal response event; keeping successful result");
             }
             failure = None;
             client_closed = false;
@@ -2219,7 +2037,7 @@ fn stream_response(
                     http_body: None,
                     headers: Some(&rule_headers),
                 };
-                let action = first_action(&config, &facts);
+                let action = first_action(&config.rules, &facts);
                 state
                     .runtime
                     .mark_long_failure(
@@ -2229,7 +2047,7 @@ fn stream_response(
                     )
                     .await;
             }
-            record.attempts.push(attempt_record(
+            record.attempts.push(AttemptRecord::new(
                 &provider_id,
                 provider_attempt,
                 "pass_through",
@@ -2241,7 +2059,7 @@ fn stream_response(
             record.success = false;
             tracing::warn!(provider = %provider_id, %message, "upstream responses stream failed");
         } else if client_closed {
-            record.attempts.push(attempt_record(
+            record.attempts.push(AttemptRecord::new(
                 &provider_id,
                 provider_attempt,
                 "client_closed",
@@ -2284,7 +2102,7 @@ fn stream_response(
                     .provider_succeeded_without_recovery(&provider_id, status.as_u16(), latency_ms)
                     .await;
             }
-            record.attempts.push(attempt_record(
+            record.attempts.push(AttemptRecord::new(
                 &provider_id,
                 provider_attempt,
                 "success",
@@ -2494,31 +2312,6 @@ fn empty_record(
         attempts: Vec::new(),
         debug_capture,
     }
-}
-
-fn attempt_record(
-    provider_id: &str,
-    attempt: u32,
-    outcome: &str,
-    status: Option<u16>,
-    error_kind: Option<&str>,
-    latency_ms: u64,
-) -> AttemptRecord {
-    AttemptRecord {
-        provider_id: provider_id.to_owned(),
-        attempt,
-        outcome: outcome.to_owned(),
-        status,
-        error_kind: error_kind.map(str::to_owned),
-        latency_ms,
-    }
-}
-
-struct Candidate {
-    effective_priority: f64,
-    provider: ProviderConfig,
-    upstream_model: String,
-    config_index: usize,
 }
 
 struct BufferedResponse {
@@ -2800,36 +2593,6 @@ fn add_proxy_headers(headers: &mut HeaderMap, provider_id: &str, attempts: usize
     }
 }
 
-#[derive(Default)]
-struct ErrorInfo {
-    code: Option<String>,
-    error_type: Option<String>,
-    message: Option<String>,
-}
-
-fn extract_error_info(body: &[u8]) -> ErrorInfo {
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return ErrorInfo::default();
-    };
-    let error = value.get("error").unwrap_or(&value);
-    ErrorInfo {
-        code: error.get("code").and_then(value_as_string),
-        error_type: error.get("type").and_then(value_as_string),
-        message: error
-            .get("message")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    }
-}
-
-fn value_as_string(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| value.as_i64().map(|value| value.to_string()))
-        .or_else(|| value.as_u64().map(|value| value.to_string()))
-}
-
 const STREAM_TRACE_CHUNK_LIMIT: usize = 4096;
 const STREAM_TRACE_EVENT_LIMIT: usize = 4096;
 
@@ -3101,7 +2864,7 @@ impl SseEventScanner {
                 }
                 SseLineState::Payload => {
                     if let Some(event) = self.json.push(byte) {
-                        result.completed |= matches!(event, "response.completed" | "response.done");
+                        result.completed |= ResponseEventKind::from_type(Some(event)).is_terminal();
                         if self.capture_events {
                             if result.events.len() < STREAM_TRACE_EVENT_LIMIT {
                                 result.events.push(event);
@@ -3368,14 +3131,21 @@ impl UsageCapture {
 
 fn merge_capture(captured: &mut CapturedResponse, value: &Value) {
     let event_type = value.get("type").and_then(Value::as_str);
+    let event_kind = ResponseEventKind::from_type(event_type);
     let response = value.get("response").unwrap_or(value);
-    captured.completed |= matches!(event_type, Some("response.completed" | "response.done"))
-        || response.get("status").and_then(Value::as_str) == Some("completed");
-    let failed = matches!(event_type, Some("error" | "response.failed"));
-    captured.output_started |= !matches!(
-        event_type,
-        Some("response.created" | "response.in_progress" | "error" | "response.failed")
-    ) && !failed;
+    captured.completed |= event_kind.is_terminal()
+        || matches!(
+            response.get("status").and_then(Value::as_str),
+            Some("completed" | "incomplete")
+        );
+    let failed = event_kind.is_failure();
+    captured.output_started |= matches!(
+        event_kind,
+        ResponseEventKind::Completed
+            | ResponseEventKind::Incomplete
+            | ResponseEventKind::Output
+            | ResponseEventKind::Unknown
+    );
     if !captured.completed && failed {
         let error = if event_type == Some("response.failed") {
             value
@@ -3391,14 +3161,7 @@ fn merge_capture(captured: &mut CapturedResponse, value: &Value) {
                 .or(Some(value))
         };
         if let Some(error) = error {
-            captured.failure = Some(ErrorInfo {
-                code: error.get("code").and_then(value_as_string),
-                error_type: error.get("type").and_then(value_as_string),
-                message: error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-            });
+            captured.failure = Some(ErrorInfo::from_error_value(error));
         }
     }
     if let Some(id) = response.get("id").and_then(Value::as_str) {

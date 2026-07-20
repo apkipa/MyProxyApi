@@ -1,7 +1,71 @@
+use crate::config::{AppConfig, ProviderConfig};
+use crate::model::resolve_upstream_model;
+use crate::state::AppState;
 use axum::http::HeaderMap;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
+
+pub struct Candidate {
+    pub effective_priority: f64,
+    pub provider: ProviderConfig,
+    pub upstream_model: String,
+    pub config_index: usize,
+}
+
+pub async fn ranked_candidates(
+    state: &AppState,
+    config: &AppConfig,
+    model: &str,
+    sticky: Option<&str>,
+    require_websocket: bool,
+) -> Vec<Candidate> {
+    let mut candidates = Vec::new();
+    for (index, provider) in config.providers.iter().enumerate() {
+        if !provider.enabled || (require_websocket && !provider.websockets) {
+            continue;
+        }
+        if let Some(upstream_model) = resolve_upstream_model(provider, model) {
+            candidates.push(Candidate {
+                effective_priority: f64::from(provider.priority),
+                provider: provider.clone(),
+                upstream_model,
+                config_index: index,
+            });
+        }
+    }
+    let priorities = state
+        .runtime
+        .provider_routing_priorities(
+            candidates
+                .iter()
+                .map(|candidate| (candidate.provider.id.as_str(), candidate.effective_priority)),
+        )
+        .await;
+    let mut priorities = priorities.into_iter();
+    candidates.retain_mut(|candidate| {
+        let priority = priorities
+            .next()
+            .expect("routing priority count matches candidates");
+        let Some(priority) = priority else {
+            return false;
+        };
+        candidate.effective_priority = priority;
+        true
+    });
+    candidates.sort_by(|left, right| {
+        right
+            .effective_priority
+            .total_cmp(&left.effective_priority)
+            .then_with(|| {
+                let left_sticky = sticky == Some(left.provider.id.as_str());
+                let right_sticky = sticky == Some(right.provider.id.as_str());
+                right_sticky.cmp(&left_sticky)
+            })
+            .then_with(|| left.config_index.cmp(&right.config_index))
+    });
+    candidates
+}
 
 pub fn extract_session_keys(headers: &HeaderMap, body: &Value) -> Vec<String> {
     let mut keys = Vec::new();

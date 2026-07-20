@@ -10,6 +10,7 @@ mod model;
 mod model_catalog;
 mod priority;
 mod proxy;
+mod response_event;
 mod routing;
 mod rules;
 mod state;
