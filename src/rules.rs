@@ -1,18 +1,26 @@
 use axum::http::HeaderMap;
-use rquickjs::{CatchResultExt, Context, Function, Runtime};
+use rquickjs::{CatchResultExt, Context, Function, Persistent, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use serde_yaml::Value;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_LONG_FAILURE_SECONDS: u64 = 300;
 const JAVASCRIPT_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 const JAVASCRIPT_STACK_LIMIT: usize = 256 * 1024;
 const JAVASCRIPT_TIME_LIMIT: Duration = Duration::from_millis(5);
+const JAVASCRIPT_CACHE_LIMIT: usize = 256;
+
+struct JavaScriptRuntime {
+    functions: HashMap<String, Persistent<Function<'static>>>,
+    context: Context,
+    runtime: Runtime,
+}
 
 thread_local! {
-    static JAVASCRIPT_RUNTIME: RefCell<Option<Result<Runtime, String>>> = const { RefCell::new(None) };
+    static JAVASCRIPT_RUNTIME: RefCell<Option<Result<JavaScriptRuntime, String>>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -379,10 +387,8 @@ fn validate_javascript(source: &str) -> Result<(), String> {
     if source.trim().is_empty() {
         return Err("JavaScript 条件不能为空".to_owned());
     }
-    with_javascript_runtime(|runtime| {
-        let context = Context::full(runtime)
-            .map_err(|error| format!("创建 JavaScript 上下文失败: {error}"))?;
-        context.with(|context| {
+    with_javascript_runtime(|engine| {
+        engine.context.with(|context| {
             context
                 .eval::<Function<'_>, _>(format!("ctx => (\n{source}\n)"))
                 .catch(&context)
@@ -395,19 +401,22 @@ fn validate_javascript(source: &str) -> Result<(), String> {
 fn evaluate_javascript(source: &str, facts: &FailureFacts<'_>) -> Result<bool, String> {
     let facts = serde_json::to_string(&javascript_facts(facts))
         .map_err(|error| format!("序列化 JavaScript 条件上下文失败: {error}"))?;
-    let facts = serde_json::to_string(&facts)
-        .map_err(|error| format!("编码 JavaScript 条件上下文失败: {error}"))?;
-    with_javascript_runtime(|runtime| {
+    with_javascript_runtime(|engine| {
         let started = Instant::now();
-        runtime.set_interrupt_handler(Some(Box::new(move || {
+        engine.runtime.set_interrupt_handler(Some(Box::new(move || {
             started.elapsed() >= JAVASCRIPT_TIME_LIMIT
         })));
         let result = (|| {
-            let context = Context::full(runtime)
-                .map_err(|error| format!("创建 JavaScript 上下文失败: {error}"))?;
+            let JavaScriptRuntime {
+                functions, context, ..
+            } = engine;
             context.with(|context| {
-                let script = format!(
-                    "(() => {{\n\
+                if !functions.contains_key(source) {
+                    if functions.len() >= JAVASCRIPT_CACHE_LIMIT {
+                        functions.clear();
+                    }
+                    let script = format!(
+                        "ctxJson => {{\n\
                      'use strict';\n\
                      const deepFreeze = value => {{\n\
                        if (value && typeof value === 'object' && !Object.isFrozen(value)) {{\n\
@@ -416,23 +425,35 @@ fn evaluate_javascript(source: &str, facts: &FailureFacts<'_>) -> Result<bool, S
                        }}\n\
                        return value;\n\
                      }};\n\
-                     const ctx = deepFreeze(JSON.parse({facts}));\n\
+                     const ctx = deepFreeze(JSON.parse(ctxJson));\n\
                      return (\n{source}\n);\n\
-                     }})()"
-                );
-                context
-                    .eval::<bool, _>(script)
+                     }}"
+                    );
+                    let function = context
+                        .eval::<Function<'_>, _>(script)
+                        .catch(&context)
+                        .map_err(|error| format!("JavaScript 条件编译失败: {error}"))?;
+                    functions.insert(source.to_owned(), Persistent::save(&context, function));
+                }
+                let function = functions
+                    .get(source)
+                    .expect("cached JavaScript condition exists")
+                    .clone()
+                    .restore(&context)
+                    .map_err(|error| format!("恢复 JavaScript 条件失败: {error}"))?;
+                function
+                    .call::<_, bool>((facts.as_str(),))
                     .catch(&context)
                     .map_err(|error| format!("JavaScript 条件执行失败: {error}"))
             })
         })();
-        runtime.set_interrupt_handler(None);
+        engine.runtime.set_interrupt_handler(None);
         result
     })
 }
 
 fn with_javascript_runtime<T>(
-    callback: impl FnOnce(&Runtime) -> Result<T, String>,
+    callback: impl FnOnce(&mut JavaScriptRuntime) -> Result<T, String>,
 ) -> Result<T, String> {
     JAVASCRIPT_RUNTIME.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -441,7 +462,14 @@ fn with_javascript_runtime<T>(
                 Runtime::new().map_err(|error| format!("创建 JavaScript Runtime 失败: {error}"))?;
             runtime.set_memory_limit(JAVASCRIPT_MEMORY_LIMIT);
             runtime.set_max_stack_size(JAVASCRIPT_STACK_LIMIT);
-            Ok(runtime)
+            let context = Context::full(&runtime)
+                .map_err(|error| format!("创建 JavaScript 上下文失败: {error}"))?;
+            crate::javascript::harden_context(&context)?;
+            Ok(JavaScriptRuntime {
+                functions: HashMap::new(),
+                context,
+                runtime,
+            })
         });
         match runtime {
             Ok(runtime) => callback(runtime),

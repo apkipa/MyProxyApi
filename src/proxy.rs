@@ -2473,6 +2473,7 @@ fn empty_record(
 ) -> RequestRecord {
     RequestRecord {
         id,
+        history_sequence: 0,
         started_at,
         finished_at: 0,
         model: model.to_owned(),

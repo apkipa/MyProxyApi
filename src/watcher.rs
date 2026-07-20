@@ -59,6 +59,10 @@ async fn reload(state: &AppState) {
         tracing::warn!(%error, "config hot reload validation failed; keeping previous config");
         return;
     }
+    let previous = state.config.read().await.clone();
+    if serde_yaml::to_string(&previous).ok() == serde_yaml::to_string(&next).ok() {
+        return;
+    }
     let clients = match build_provider_clients(&next) {
         Ok(clients) => clients,
         Err(error) => {
@@ -66,8 +70,6 @@ async fn reload(state: &AppState) {
             return;
         }
     };
-
-    let previous = state.config.read().await.clone();
     state
         .runtime
         .reconcile(next.providers.iter().map(|provider| provider.id.as_str()))

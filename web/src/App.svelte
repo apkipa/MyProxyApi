@@ -89,6 +89,8 @@
   let logSearch = ''
   let pollTimer
   let lastRuntimeRefreshAt = 0
+  let historyCursor = 0
+  let logCursor = 0
   let refreshRuntimePromise = null
   let expandedRequestId = null
   let loadingDebugRequestId = null
@@ -214,6 +216,8 @@
     stats = nextStats
     history = nextHistory
     logs = nextLogs
+    historyCursor = nextHistory[0]?.cursor || 0
+    logCursor = nextLogs[0]?.cursor || 0
     lastRuntimeRefreshAt = Date.now()
     scheduleRuntimeRefresh()
   }
@@ -247,14 +251,30 @@
     if (refreshRuntimePromise) return refreshRuntimePromise
     refreshRuntimePromise = (async () => {
       try {
-        const [nextStats, nextHistory, nextLogs] = await Promise.all([
+        const [nextStats, historyDelta, logDelta] = await Promise.all([
           api('/api/stats'),
-          api('/api/history'),
-          api('/api/logs')
+          api(`/api/history/incremental?after_cursor=${historyCursor}`),
+          api(`/api/logs/incremental?after_cursor=${logCursor}`)
         ])
         stats = nextStats
+        const debugCaptureIds = new Set(historyDelta.debug_capture_ids)
+        const historyDeltaIds = new Set(historyDelta.items.map((record) => record.id))
+        const nextHistory = historyDelta.reset
+          ? historyDelta.items
+          : [...historyDelta.items, ...history.filter((record) => !historyDeltaIds.has(record.id))]
+        const logDeltaIds = new Set(logDelta.items.map((entry) => entry.cursor))
+        const nextLogs = logDelta.reset
+          ? logDelta.items
+          : [...logDelta.items, ...logs.filter((entry) => !logDeltaIds.has(entry.cursor))]
         history = nextHistory
-        logs = nextLogs
+          .slice(0, settings.history_limit)
+          .map((record) => ({
+            ...record,
+            debug_capture_available: debugCaptureIds.has(record.id)
+          }))
+        logs = nextLogs.slice(0, settings.log_limit)
+        historyCursor = historyDelta.latest_cursor
+        logCursor = logDelta.latest_cursor
         lastRuntimeRefreshAt = Date.now()
       } catch (error) {
         if (error.message.includes('管理密钥')) logout()

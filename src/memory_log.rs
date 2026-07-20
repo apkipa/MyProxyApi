@@ -26,6 +26,7 @@ where
         let mut visitor = LogVisitor::default();
         event.record(&mut visitor);
         self.runtime.push_log(LogEntry {
+            sequence: 0,
             timestamp: now_unix(),
             level: metadata.level().to_string(),
             target: metadata.target().to_owned(),

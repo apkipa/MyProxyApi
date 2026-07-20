@@ -2,6 +2,7 @@ mod admin;
 mod config;
 mod debug_capture;
 mod extractor;
+mod javascript;
 mod managed_websocket;
 mod management_auth;
 mod memory_log;
@@ -107,12 +108,14 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             )
             .route("/stats", get(admin::get_stats))
             .route("/history", get(admin::get_history))
+            .route("/history/incremental", get(admin::get_history_incremental))
             .route("/debug/messages/{id}", get(admin::get_debug_messages))
             .route(
                 "/providers/{id}/extractor-debug",
                 get(admin::get_extractor_debug),
             )
             .route("/logs", get(admin::get_logs))
+            .route("/logs/incremental", get(admin::get_logs_incremental))
             .route("/provider-models", post(admin::fetch_models_from_input))
             .route("/provider-test", post(admin::test_provider))
             .route("/provider-extractor-test", post(admin::test_extractor))

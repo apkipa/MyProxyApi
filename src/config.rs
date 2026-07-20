@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::fs;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
 pub type ConfigResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -679,19 +681,71 @@ pub fn save_raw_atomic(path: &Path, content: &str) -> ConfigResult<()> {
     {
         fs::create_dir_all(parent)?;
     }
+    let temp_path = config_temp_path(path);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| -> std::io::Result<()> {
+        let mut file = options.open(&temp_path)?;
+        file.write_all(content.as_bytes())?;
+        drop(file);
+        fs::rename(&temp_path, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result?;
+    Ok(())
+}
+
+pub async fn save_atomic_async(path: &Path, config: &AppConfig) -> ConfigResult<()> {
+    config.validate().map_err(config_error)?;
+    let yaml = serde_yaml::to_string(config)?;
+    save_raw_atomic_async(path, &yaml).await
+}
+
+pub async fn save_raw_atomic_async(path: &Path, content: &str) -> ConfigResult<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let temp_path = config_temp_path(path);
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        options.mode(0o600);
+    }
+    let mut file = match options.open(&temp_path).await {
+        Ok(file) => file,
+        Err(error) => return Err(error.into()),
+    };
+    use tokio::io::AsyncWriteExt;
+    if let Err(error) = file.write_all(content.as_bytes()).await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(error.into());
+    }
+    drop(file);
+    if let Err(error) = tokio::fs::rename(&temp_path, path).await {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn config_temp_path(path: &Path) -> PathBuf {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("config.yml");
-    let temp_path = path.with_file_name(format!(".{file_name}.tmp"));
-    fs::write(&temp_path, content)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))?;
-    }
-    fs::rename(temp_path, path)?;
-    Ok(())
+    path.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4()))
 }
 
 fn config_error(message: String) -> Box<dyn Error + Send + Sync> {

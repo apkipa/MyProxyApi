@@ -9,7 +9,7 @@ use reqwest::{Client, ClientBuilder};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, Notify, RwLock};
@@ -76,6 +76,7 @@ fn provider_client_builder(provider: &ProviderConfig) -> Result<ClientBuilder, S
 pub struct RuntimeStore {
     inner: RwLock<RuntimeData>,
     logs: StdMutex<VecDeque<LogEntry>>,
+    next_log_id: AtomicU64,
     log_limit: AtomicUsize,
     debug_capture_enabled: AtomicBool,
     debug_capture_limit: AtomicUsize,
@@ -90,6 +91,7 @@ struct RuntimeData {
     history: VecDeque<RequestRecord>,
     debug_captures: VecDeque<Arc<DebugCapture>>,
     next_request_id: u64,
+    next_history_sequence: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -292,6 +294,8 @@ pub struct RuntimeSnapshot {
 #[derive(Debug, Serialize)]
 pub struct RequestRecord {
     pub id: u64,
+    #[serde(rename = "cursor")]
+    pub history_sequence: u64,
     pub started_at: u64,
     pub finished_at: u64,
     pub model: String,
@@ -319,6 +323,7 @@ impl Clone for RequestRecord {
     fn clone(&self) -> Self {
         Self {
             id: self.id,
+            history_sequence: self.history_sequence,
             started_at: self.started_at,
             finished_at: self.finished_at,
             model: self.model.clone(),
@@ -354,6 +359,8 @@ pub struct AttemptRecord {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct LogEntry {
+    #[serde(rename = "cursor")]
+    pub sequence: u64,
     pub timestamp: u64,
     pub level: String,
     pub target: String,
@@ -388,8 +395,10 @@ impl RuntimeStore {
                 history: VecDeque::new(),
                 debug_captures: VecDeque::new(),
                 next_request_id: 1,
+                next_history_sequence: 1,
             }),
             logs: StdMutex::new(VecDeque::new()),
+            next_log_id: AtomicU64::new(1),
             log_limit: AtomicUsize::new(log_limit),
             debug_capture_enabled: AtomicBool::new(debug_capture_enabled),
             debug_capture_limit: AtomicUsize::new(debug_capture_limit),
@@ -548,6 +557,8 @@ impl RuntimeStore {
             }
         }
         if history_limit > 0 {
+            record.history_sequence = inner.next_history_sequence;
+            inner.next_history_sequence = inner.next_history_sequence.saturating_add(1);
             inner.history.push_front(record);
             while inner.history.len() > history_limit {
                 if let Some(removed) = inner.history.pop_back() {
@@ -877,6 +888,34 @@ impl RuntimeStore {
         self.inner.read().await.history.iter().cloned().collect()
     }
 
+    pub async fn history_after(
+        &self,
+        after_cursor: u64,
+    ) -> (Vec<RequestRecord>, u64, bool, Vec<u64>) {
+        let inner = self.inner.read().await;
+        let latest_cursor = inner
+            .history
+            .front()
+            .map_or(0, |record| record.history_sequence);
+        let oldest_cursor = inner
+            .history
+            .back()
+            .map_or(latest_cursor, |record| record.history_sequence);
+        let reset = cursor_requires_reset(after_cursor, oldest_cursor, latest_cursor);
+        let records = inner
+            .history
+            .iter()
+            .filter(|record| reset || record.history_sequence > after_cursor)
+            .cloned()
+            .collect();
+        let debug_capture_ids = inner
+            .debug_captures
+            .iter()
+            .map(|capture| capture.request_id)
+            .collect();
+        (records, latest_cursor, reset, debug_capture_ids)
+    }
+
     pub async fn configure_debug_capture(&self, enabled: bool, limit: usize) {
         self.debug_capture_enabled.store(enabled, Ordering::Relaxed);
         self.debug_capture_limit.store(limit, Ordering::Relaxed);
@@ -923,12 +962,13 @@ impl RuntimeStore {
         }
     }
 
-    pub fn push_log(&self, entry: LogEntry) {
+    pub fn push_log(&self, mut entry: LogEntry) {
+        let mut logs = self.logs.lock().unwrap_or_else(|error| error.into_inner());
         let limit = self.log_limit.load(Ordering::Relaxed);
         if limit == 0 {
             return;
         }
-        let mut logs = self.logs.lock().unwrap_or_else(|error| error.into_inner());
+        entry.sequence = self.next_log_id.fetch_add(1, Ordering::Relaxed);
         logs.push_front(entry);
         while logs.len() > limit {
             logs.pop_back();
@@ -943,6 +983,25 @@ impl RuntimeStore {
             .cloned()
             .collect()
     }
+
+    pub fn logs_after(&self, after_cursor: u64) -> (Vec<LogEntry>, u64, bool) {
+        let logs = self.logs.lock().unwrap_or_else(|error| error.into_inner());
+        let latest_cursor = logs.front().map_or(0, |entry| entry.sequence);
+        let oldest_cursor = logs
+            .back()
+            .map_or(latest_cursor, |entry| entry.sequence);
+        let reset = cursor_requires_reset(after_cursor, oldest_cursor, latest_cursor);
+        let entries = logs
+            .iter()
+            .filter(|entry| reset || entry.sequence > after_cursor)
+            .cloned()
+            .collect();
+        (entries, latest_cursor, reset)
+    }
+}
+
+fn cursor_requires_reset(cursor: u64, oldest: u64, latest: u64) -> bool {
+    cursor > latest || (oldest > 0 && cursor.saturating_add(1) < oldest)
 }
 
 pub fn provider_by_id<'a>(config: &'a AppConfig, id: &str) -> Option<&'a ProviderConfig> {

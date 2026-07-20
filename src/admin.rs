@@ -1,5 +1,5 @@
 use crate::config::{
-    save_atomic, save_raw_atomic, AdvancedPriorityConfig, AppConfig, ExtractorSettings,
+    save_atomic_async, save_raw_atomic_async, AdvancedPriorityConfig, AppConfig, ExtractorSettings,
     ModelMapping, ProviderConfig, ProviderExtractorConfig, ProviderModels,
 };
 use crate::extractor;
@@ -11,7 +11,7 @@ use crate::state::{
     ProviderSnapshot,
 };
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
@@ -351,7 +351,7 @@ pub async fn put_config(State(state): State<AppState>, Json(input): Json<ConfigI
         Ok(clients) => clients,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
     };
-    if let Err(error) = save_atomic(state.config_path.as_ref(), &next) {
+    if let Err(error) = save_atomic_async(state.config_path.as_ref(), &next).await {
         tracing::error!(%error, "failed to save config");
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "保存配置失败".to_owned());
     }
@@ -431,7 +431,7 @@ pub async fn put_settings(
     if let Err(error) = next.validate() {
         return api_error(StatusCode::BAD_REQUEST, error);
     }
-    if let Err(error) = save_atomic(state.config_path.as_ref(), &next) {
+    if let Err(error) = save_atomic_async(state.config_path.as_ref(), &next).await {
         tracing::error!(%error, "failed to save settings");
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "保存设置失败".to_owned());
     }
@@ -477,7 +477,7 @@ pub async fn put_raw_config(
         Ok(clients) => clients,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
     };
-    if let Err(error) = save_raw_atomic(state.config_path.as_ref(), &input.content) {
+    if let Err(error) = save_raw_atomic_async(state.config_path.as_ref(), &input.content).await {
         tracing::error!(%error, "failed to save raw config");
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -551,6 +551,42 @@ pub async fn get_history(State(state): State<AppState>) -> Response {
     Json(state.runtime.history().await).into_response()
 }
 
+#[derive(Deserialize)]
+pub struct IncrementalQuery {
+    after_cursor: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct IncrementalResponse<T> {
+    items: Vec<T>,
+    latest_cursor: u64,
+    reset: bool,
+}
+
+#[derive(Serialize)]
+struct HistoryIncrementalResponse {
+    items: Vec<crate::state::RequestRecord>,
+    latest_cursor: u64,
+    reset: bool,
+    debug_capture_ids: Vec<u64>,
+}
+
+pub async fn get_history_incremental(
+    State(state): State<AppState>,
+    Query(query): Query<IncrementalQuery>,
+) -> Response {
+    let after_cursor = query.after_cursor.unwrap_or(0);
+    let (items, latest_cursor, reset, debug_capture_ids) =
+        state.runtime.history_after(after_cursor).await;
+    Json(HistoryIncrementalResponse {
+        items,
+        latest_cursor,
+        reset,
+        debug_capture_ids,
+    })
+    .into_response()
+}
+
 pub async fn get_debug_messages(State(state): State<AppState>, Path(id): Path<u64>) -> Response {
     match state.runtime.debug_capture(id).await {
         Some(capture) => debug_stream_response(capture),
@@ -622,6 +658,20 @@ pub async fn get_logs(State(state): State<AppState>) -> Response {
     Json(state.runtime.logs()).into_response()
 }
 
+pub async fn get_logs_incremental(
+    State(state): State<AppState>,
+    Query(query): Query<IncrementalQuery>,
+) -> Response {
+    let after_cursor = query.after_cursor.unwrap_or(0);
+    let (items, latest_cursor, reset) = state.runtime.logs_after(after_cursor);
+    Json(IncrementalResponse {
+        items,
+        latest_cursor,
+        reset,
+    })
+    .into_response()
+}
+
 pub async fn recover_provider(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let exists = {
         let config = state.config.read().await;
@@ -659,7 +709,7 @@ pub async fn copy_provider(State(state): State<AppState>, Path(id): Path<String>
         Ok(clients) => clients,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
     };
-    if let Err(error) = save_atomic(state.config_path.as_ref(), &next) {
+    if let Err(error) = save_atomic_async(state.config_path.as_ref(), &next).await {
         tracing::error!(%error, "failed to save copied provider");
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,

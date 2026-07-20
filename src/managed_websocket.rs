@@ -531,6 +531,7 @@ async fn process_turn(
     }
     let mut record = RequestRecord {
         id: request_id,
+        history_sequence: 0,
         started_at: now_unix(),
         finished_at: 0,
         model: model.clone(),
