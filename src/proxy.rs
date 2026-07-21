@@ -1,4 +1,3 @@
-use crate::config::{AppConfig, ProviderConfig};
 use crate::debug_capture::DebugCaptureBuilder;
 use crate::model::resolve_upstream_model;
 use crate::response_event::{ResponseErrorInfo as ErrorInfo, ResponseEventKind};
@@ -7,7 +6,7 @@ use crate::rules::{
     failure_disposition, first_action, long_failure_duration, FailureDisposition, FailureFacts,
     RuleAction, DEFAULT_LONG_FAILURE_SECONDS,
 };
-use crate::state::{now_unix, AppState, AttemptRecord, RequestRecord};
+use crate::state::{now_unix, AppState, AttemptRecord, ConfigSnapshot, RequestRecord};
 use crate::usage::TokenUsage;
 use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZlibDecoder, ZstdDecoder};
 use axum::body::{to_bytes, Body};
@@ -27,6 +26,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::io::{Cursor, Error as IoError, ErrorKind};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 use tokio::sync::mpsc;
@@ -67,7 +67,8 @@ async fn proxy_http_endpoint(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let config = state.config.read().await.clone();
+    let snapshot = state.snapshot();
+    let config = &snapshot.config;
     if !authorized(&headers, &config.api_keys) {
         return gateway_error(StatusCode::UNAUTHORIZED, "无效的 API Key", None, 0);
     }
@@ -93,7 +94,7 @@ async fn proxy_http_endpoint(
         )
         .await;
     match Abortable::new(
-        proxy_http_task(endpoint, state, uri, headers, body, config, request_guard),
+        proxy_http_task(endpoint, state, uri, headers, body, snapshot, request_guard),
         abort_registration,
     )
     .await
@@ -109,9 +110,10 @@ async fn proxy_http_task(
     uri: axum::http::Uri,
     headers: HeaderMap,
     body: Body,
-    config: AppConfig,
+    snapshot: Arc<ConfigSnapshot>,
     request_guard: crate::state::RequestGuard,
 ) -> Response {
+    let config = &snapshot.config;
     let request_id = request_guard.request_id();
     request_guard.set_phase("reading_body");
     let started_at = now_unix();
@@ -259,7 +261,7 @@ async fn proxy_http_task(
 
     proxy_inner(
         &state,
-        config,
+        snapshot,
         endpoint,
         (endpoint == ProxyEndpoint::Responses)
             .then(|| uri.query())
@@ -287,7 +289,7 @@ fn sanitize_alpha_search_body(mut parsed: Value) -> (Bytes, Value) {
 #[allow(clippy::too_many_arguments)]
 async fn proxy_inner(
     state: &AppState,
-    config: AppConfig,
+    snapshot: Arc<ConfigSnapshot>,
     endpoint: ProxyEndpoint,
     query: Option<&str>,
     headers: HeaderMap,
@@ -298,6 +300,7 @@ async fn proxy_inner(
     session_keys: Vec<String>,
     mut record: RequestRecord,
 ) -> Response {
+    let config = &snapshot.config;
     record.set_phase("routing");
     let sticky = state
         .runtime
@@ -357,9 +360,8 @@ async fn proxy_inner(
         };
         candidates.push(Candidate {
             effective_priority: f64::from(provider.priority),
-            provider: provider.clone(),
+            provider_index: index,
             upstream_model,
-            config_index: index,
         });
     } else {
         candidates = ranked_candidates(state, &config, &model, sticky.as_deref(), false).await;
@@ -379,7 +381,7 @@ async fn proxy_inner(
     let mut last_failure: Option<BufferedResponse> = None;
 
     for candidate in candidates {
-        let provider = candidate.provider;
+        let provider = &config.providers[candidate.provider_index];
         let mut provider_attempt = 0u32;
 
         loop {
@@ -421,7 +423,7 @@ async fn proxy_inner(
                 target.set_query(Some(query));
             }
 
-            let client = match state.clients.read().await.get(&provider.id).cloned() {
+            let client = match snapshot.clients.get(&provider.id).cloned() {
                 Some(client) => client,
                 None => {
                     let response = gateway_error(
@@ -814,12 +816,12 @@ async fn proxy_inner(
                                             upstream,
                                             chunks,
                                             state.clone(),
-                                            provider,
+                                            candidate.provider_index,
                                             provider_attempt,
                                             total_attempts,
                                             started,
                                             session_keys,
-                                            config,
+                                            snapshot.clone(),
                                             content_codings,
                                             preserve_content_encoding,
                                             true,
@@ -882,12 +884,12 @@ async fn proxy_inner(
                     upstream,
                     initial_chunks,
                     state.clone(),
-                    provider,
+                    candidate.provider_index,
                     provider_attempt,
                     total_attempts,
                     started,
                     session_keys,
-                    config,
+                    snapshot.clone(),
                     content_codings,
                     preserve_content_encoding,
                     endpoint == ProxyEndpoint::Responses,
@@ -1704,12 +1706,12 @@ fn stream_response(
     upstream: reqwest::Response,
     initial_chunks: Vec<Bytes>,
     state: AppState,
-    provider: ProviderConfig,
+    provider_index: usize,
     provider_attempt: u32,
     attempts: usize,
     started: Instant,
     session_keys: Vec<String>,
-    config: AppConfig,
+    snapshot: Arc<ConfigSnapshot>,
     content_codings: Vec<ContentCoding>,
     preserve_content_encoding: bool,
     manage_response_routing: bool,
@@ -1732,7 +1734,7 @@ fn stream_response(
     let mut stream = stream::iter(initial_chunks.into_iter().map(Ok::<Bytes, reqwest::Error>))
         .chain(upstream.bytes_stream());
     let (sender, receiver) = mpsc::channel::<Result<Bytes, IoError>>(8);
-    let response_provider_id = provider.id.clone();
+    let response_provider_id = snapshot.config.providers[provider_index].id.clone();
     let first_output_deadline =
         first_output_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
 
@@ -1741,6 +1743,8 @@ fn stream_response(
     record.replace_abort_handle(stream_abort);
     let _stream_task = tokio::spawn(Abortable::new(
         async move {
+            let config = &snapshot.config;
+            let provider = &config.providers[provider_index];
             let provider_id = provider.id.clone();
             let provider_name = provider.display_name().to_owned();
             let debug_response_index = record.debug_capture.as_mut().and_then(|debug| {

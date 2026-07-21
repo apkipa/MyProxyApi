@@ -4,6 +4,7 @@ use crate::extractor::{ExtractedInfo, ExtractorSnapshot};
 use crate::management_auth::ManagementAuthLimiter;
 use crate::model_catalog::ModelCatalogStore;
 use crate::usage::TokenUsage;
+use arc_swap::ArcSwap;
 use futures_util::future::AbortHandle;
 use reqwest::header::HeaderMap;
 use reqwest::redirect::Policy;
@@ -22,13 +23,33 @@ const RECENT_REQUEST_BUCKET_COUNT: usize = 20;
 #[derive(Clone)]
 pub struct AppState {
     pub config_path: Arc<PathBuf>,
-    pub config: Arc<RwLock<AppConfig>>,
-    pub clients: Arc<RwLock<HashMap<String, Client>>>,
+    pub snapshot: Arc<ArcSwap<ConfigSnapshot>>,
     pub model_catalog: Arc<ModelCatalogStore>,
     pub extractor_refresh_notify: Arc<Notify>,
     pub config_update_lock: Arc<Mutex<()>>,
     pub management_auth: Arc<ManagementAuthLimiter>,
     pub runtime: Arc<RuntimeStore>,
+}
+
+#[derive(Debug)]
+pub struct ConfigSnapshot {
+    pub config: AppConfig,
+    pub clients: Arc<HashMap<String, Client>>,
+}
+
+impl ConfigSnapshot {
+    pub fn new(config: AppConfig, clients: HashMap<String, Client>) -> Self {
+        Self {
+            config,
+            clients: Arc::new(clients),
+        }
+    }
+}
+
+impl AppState {
+    pub fn snapshot(&self) -> Arc<ConfigSnapshot> {
+        self.snapshot.load_full()
+    }
 }
 
 pub fn build_provider_clients(config: &AppConfig) -> Result<HashMap<String, Client>, String> {

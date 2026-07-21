@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, ProviderConfig};
+use crate::config::AppConfig;
 use crate::model::resolve_upstream_model;
 use crate::state::AppState;
 use axum::http::HeaderMap;
@@ -8,9 +8,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 pub struct Candidate {
     pub effective_priority: f64,
-    pub provider: ProviderConfig,
+    pub provider_index: usize,
     pub upstream_model: String,
-    pub config_index: usize,
 }
 
 pub async fn ranked_candidates(
@@ -28,19 +27,19 @@ pub async fn ranked_candidates(
         if let Some(upstream_model) = resolve_upstream_model(provider, model) {
             candidates.push(Candidate {
                 effective_priority: f64::from(provider.priority),
-                provider: provider.clone(),
+                provider_index: index,
                 upstream_model,
-                config_index: index,
             });
         }
     }
     let priorities = state
         .runtime
-        .provider_routing_priorities(
-            candidates
-                .iter()
-                .map(|candidate| (candidate.provider.id.as_str(), candidate.effective_priority)),
-        )
+        .provider_routing_priorities(candidates.iter().map(|candidate| {
+            (
+                config.providers[candidate.provider_index].id.as_str(),
+                candidate.effective_priority,
+            )
+        }))
         .await;
     let mut priorities = priorities.into_iter();
     candidates.retain_mut(|candidate| {
@@ -58,11 +57,12 @@ pub async fn ranked_candidates(
             .effective_priority
             .total_cmp(&left.effective_priority)
             .then_with(|| {
-                let left_sticky = sticky == Some(left.provider.id.as_str());
-                let right_sticky = sticky == Some(right.provider.id.as_str());
+                let left_sticky = sticky == Some(config.providers[left.provider_index].id.as_str());
+                let right_sticky =
+                    sticky == Some(config.providers[right.provider_index].id.as_str());
                 right_sticky.cmp(&left_sticky)
             })
-            .then_with(|| left.config_index.cmp(&right.config_index))
+            .then_with(|| left.provider_index.cmp(&right.provider_index))
     });
     candidates
 }

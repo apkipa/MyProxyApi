@@ -27,12 +27,12 @@ use axum::routing::{get, post};
 use axum::Router;
 use config::load_or_create;
 use memory_log::MemoryLogLayer;
-use state::{build_provider_clients, AppState, RuntimeStore};
+use state::{build_provider_clients, AppState, ConfigSnapshot, RuntimeStore};
 use std::env;
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::sync::{Mutex, Notify};
 use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
 use tower_http::compression::{CompressionLayer, CompressionLevel};
 use tower_http::decompression::RequestDecompressionLayer;
@@ -70,8 +70,9 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
     let state = AppState {
         config_path: Arc::new(config_path.clone()),
-        config: Arc::new(RwLock::new(config)),
-        clients: Arc::new(RwLock::new(clients)),
+        snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ConfigSnapshot::new(
+            config, clients,
+        ))),
         model_catalog: Arc::new(model_catalog::ModelCatalogStore::default()),
         extractor_refresh_notify: Arc::new(Notify::new()),
         config_update_lock: Arc::new(Mutex::new(())),

@@ -97,7 +97,7 @@ pub async fn handle(
                                 .and_then(|request| request.get("model"))
                                 .and_then(Value::as_str)
                                 .unwrap_or_default();
-                            let config = state.config.read().await.clone();
+                            let snapshot = state.snapshot();
                             let facts = FailureFacts {
                                 provider_id: &upstream.provider.id,
                                 provider_name: upstream.provider.display_name(),
@@ -115,7 +115,7 @@ pub async fn handle(
                                 headers: None,
                             };
                             let duration_seconds =
-                                long_failure_duration(&first_action(&config.rules, &facts));
+                                long_failure_duration(&first_action(&snapshot.config.rules, &facts));
                             tracing::warn!(
                                 provider = %upstream.provider.id,
                                 bytes = message.payload().len(),
@@ -516,13 +516,14 @@ async fn process_turn(
         .unwrap_or_default()
         .trim()
         .to_owned();
-    let config = state.config.read().await.clone();
+    let snapshot = state.snapshot();
+    let config = &snapshot.config;
     let session_keys = session.affinity_keys.clone();
     let sticky = state
         .runtime
         .sticky_provider(&session_keys, config.session_affinity.ttl_seconds)
         .await;
-    let candidates = ranked_candidates(state, &config, &model, sticky.as_deref(), false).await;
+    let candidates = ranked_candidates(state, config, &model, sticky.as_deref(), false).await;
     let request_guard = state
         .runtime
         .begin_request_with_context(
@@ -593,7 +594,7 @@ async fn process_turn(
     let mut last_error = "所有候选提供商均失败".to_owned();
     let has_explicit_compaction = input_has_explicit_compaction(&raw_request);
     for candidate in candidates {
-        let provider = candidate.provider;
+        let provider = &config.providers[candidate.provider_index];
         let mut provider_attempt = 0u32;
         loop {
             provider_attempt += 1;
@@ -610,7 +611,7 @@ async fn process_turn(
                 .await;
             let has_reusable_upstream = upstream_session
                 .as_ref()
-                .is_some_and(|upstream| upstream.provider == provider);
+                .is_some_and(|upstream| &upstream.provider == provider);
             let provider_request = if has_explicit_compaction {
                 if provider.compaction_replay {
                     compaction_replay_request(&raw_request, &request)
@@ -668,7 +669,7 @@ async fn process_turn(
                     downstream,
                     downstream_rx,
                     session,
-                    &provider,
+                    provider,
                     incoming_headers,
                     query,
                     protocols,
@@ -687,8 +688,8 @@ async fn process_turn(
                     downstream,
                     downstream_rx,
                     session,
-                    state,
-                    &provider,
+                    snapshot.clients.get(&provider.id).cloned(),
+                    provider,
                     incoming_headers,
                     query,
                     upstream_request,
@@ -1170,7 +1171,7 @@ async fn execute_http_turn(
     downstream: &mut DownstreamSender,
     downstream_rx: &mut DownstreamReceiver,
     session: &mut ManagedSession,
-    state: &AppState,
+    client: Option<reqwest::Client>,
     provider: &ProviderConfig,
     incoming_headers: &HeaderMap,
     query: Option<&str>,
@@ -1181,15 +1182,9 @@ async fn execute_http_turn(
 ) -> Result<TurnSuccess, TurnFailure> {
     let started = Instant::now();
     let deadline = started + Duration::from_secs(provider.timeout_seconds);
-    let client = state
-        .clients
-        .read()
-        .await
-        .get(&provider.id)
-        .cloned()
-        .ok_or_else(|| {
-            TurnFailure::network("connect", "提供商 HTTP Client 不存在".to_owned(), 0)
-        })?;
+    let client = client.ok_or_else(|| {
+        TurnFailure::network("connect", "提供商 HTTP Client 不存在".to_owned(), 0)
+    })?;
     let mut url = provider
         .responses_url()
         .map_err(|error| TurnFailure::network("connect", error, 0))?;

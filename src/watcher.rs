@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::state::{build_provider_clients, AppState};
+use crate::state::{build_provider_clients, AppState, ConfigSnapshot};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -59,8 +59,9 @@ async fn reload(state: &AppState) {
         tracing::warn!(%error, "config hot reload validation failed; keeping previous config");
         return;
     }
-    let previous = state.config.read().await.clone();
-    if serde_yaml::to_string(&previous).ok() == serde_yaml::to_string(&next).ok() {
+    let previous_snapshot = state.snapshot();
+    let previous = &previous_snapshot.config;
+    if serde_yaml::to_string(previous).ok() == serde_yaml::to_string(&next).ok() {
         return;
     }
     let clients = match build_provider_clients(&next) {
@@ -79,20 +80,28 @@ async fn reload(state: &AppState) {
         .runtime
         .configure_debug_capture(next.debug.capture_messages, next.debug.message_limit)
         .await;
-    *state.clients.write().await = clients;
-    *state.config.write().await = next.clone();
-    crate::priority::recompute_after_config_change(state, &previous).await;
-    crate::model_catalog::spawn_incremental_refresh(state.clone(), previous.clone(), next.clone());
-    crate::extractor::spawn_incremental_refresh(state.clone(), previous.clone(), next.clone());
+    let next_snapshot = std::sync::Arc::new(ConfigSnapshot::new(next, clients));
+    state.snapshot.store(next_snapshot.clone());
+    crate::priority::recompute_after_config_change(state, previous).await;
+    crate::model_catalog::spawn_incremental_refresh(
+        state.clone(),
+        previous_snapshot.clone(),
+        next_snapshot.clone(),
+    );
+    crate::extractor::spawn_incremental_refresh(
+        state.clone(),
+        previous_snapshot.clone(),
+        next_snapshot.clone(),
+    );
 
-    if previous.server.listen != next.server.listen
-        || previous.server.web_dir != next.server.web_dir
+    if previous.server.listen != next_snapshot.config.server.listen
+        || previous.server.web_dir != next_snapshot.config.server.web_dir
     {
         tracing::warn!(
             "server.listen or server.web_dir changed; restart required for those fields"
         );
     }
-    if previous.management.key.is_empty() != next.management.key.is_empty() {
+    if previous.management.key.is_empty() != next_snapshot.config.management.key.is_empty() {
         tracing::warn!(
             "management enable/disable state changed; restart required for Web UI routes"
         );

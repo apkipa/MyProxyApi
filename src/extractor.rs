@@ -1,7 +1,7 @@
-use crate::config::{AppConfig, ExtractorTemplate, ProviderConfig, ProviderExtractorConfig};
+use crate::config::{ExtractorTemplate, ProviderConfig, ProviderExtractorConfig};
 use crate::debug_capture::{DebugCapture, DebugCaptureBuilder};
 use crate::proxy::{content_codings, decode_body};
-use crate::state::{now_unix, AppState};
+use crate::state::{now_unix, AppState, ConfigSnapshot};
 use bytes::{Bytes, BytesMut};
 use futures_util::{future::join_all, StreamExt};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE};
@@ -9,6 +9,7 @@ use rquickjs::{CatchResultExt, Context, Function, Object, Runtime, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const EXTRACTOR_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
@@ -442,33 +443,27 @@ fn capture_response(
 }
 
 pub async fn refresh_provider(state: &AppState, provider_id: &str) -> ExtractorRefresh {
-    let (provider, templates, debug_max_bytes) = {
-        let config = state.config.read().await;
-        let Some(provider) = config
-            .providers
-            .iter()
-            .find(|provider| provider.id == provider_id)
-            .cloned()
-        else {
-            return ExtractorRefresh {
-                provider_id: provider_id.to_owned(),
-                enabled: false,
-                ok: false,
-                data: Vec::new(),
-                error: Some("提供商不存在".to_owned()),
-                updated_at: None,
-                attempted_at: None,
-            };
+    let snapshot = state.snapshot();
+    let config = &snapshot.config;
+    let Some(provider) = config
+        .providers
+        .iter()
+        .find(|provider| provider.id == provider_id)
+    else {
+        return ExtractorRefresh {
+            provider_id: provider_id.to_owned(),
+            enabled: false,
+            ok: false,
+            data: Vec::new(),
+            error: Some("提供商不存在".to_owned()),
+            updated_at: None,
+            attempted_at: None,
         };
-        (
-            provider,
-            config.extractors.templates.clone(),
-            config
-                .debug
-                .capture_messages
-                .then_some(config.debug.max_bytes_per_request),
-        )
     };
+    let debug_max_bytes = config
+        .debug
+        .capture_messages
+        .then_some(config.debug.max_bytes_per_request);
     if !provider.enabled {
         state.runtime.extractor_suspend(provider_id).await;
         return ExtractorRefresh {
@@ -495,12 +490,12 @@ pub async fn refresh_provider(state: &AppState, provider_id: &str) -> ExtractorR
         };
     }
     let mut extractor_guard = state.runtime.extractor_started(provider_id).await;
-    let client = state.clients.read().await.get(provider_id).cloned();
+    let client = snapshot.clients.get(provider_id).cloned();
     let execution = match client {
         Some(client) => {
             execute(
-                &provider,
-                &templates,
+                provider,
+                &config.extractors.templates,
                 &provider.extractor,
                 client,
                 debug_max_bytes,
@@ -588,10 +583,9 @@ fn push_debug_json(
 }
 
 pub async fn refresh_all(state: &AppState) -> ExtractorRefreshSummary {
-    let provider_ids: Vec<String> = state
+    let snapshot = state.snapshot();
+    let provider_ids: Vec<String> = snapshot
         .config
-        .read()
-        .await
         .providers
         .iter()
         .map(|provider| provider.id.clone())
@@ -625,18 +619,26 @@ pub fn spawn_full_refresh(state: AppState) {
     });
 }
 
-pub fn spawn_incremental_refresh(state: AppState, previous: AppConfig, next: AppConfig) {
+pub fn spawn_incremental_refresh(
+    state: AppState,
+    previous: Arc<ConfigSnapshot>,
+    next: Arc<ConfigSnapshot>,
+) {
     state.extractor_refresh_notify.notify_one();
     tokio::spawn(async move {
-        let templates_changed = previous.extractors.templates != next.extractors.templates;
+        let templates_changed =
+            previous.config.extractors.templates != next.config.extractors.templates;
         let previous: HashMap<_, _> = previous
+            .config
             .providers
-            .into_iter()
-            .map(|provider| (provider.id.clone(), provider))
+            .iter()
+            .map(|provider| (provider.id.as_str(), provider))
             .collect();
-        for provider in &next.providers {
-            let changed =
-                templates_changed || previous.get(&provider.id).is_none_or(|old| old != provider);
+        for provider in &next.config.providers {
+            let changed = templates_changed
+                || previous
+                    .get(provider.id.as_str())
+                    .is_none_or(|old| *old != provider);
             if changed {
                 let _ = refresh_provider(&state, &provider.id).await;
             }
@@ -647,12 +649,7 @@ pub fn spawn_incremental_refresh(state: AppState, previous: AppConfig, next: App
 pub fn spawn_scheduler(state: AppState) {
     tokio::spawn(async move {
         loop {
-            let interval = state
-                .config
-                .read()
-                .await
-                .extractors
-                .refresh_interval_seconds;
+            let interval = state.snapshot().config.extractors.refresh_interval_seconds;
             if interval == 0 {
                 state.extractor_refresh_notify.notified().await;
                 continue;

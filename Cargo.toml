@@ -8,6 +8,7 @@ license = "MIT"
 axum = { version = "0.8", features = ["http2"] }
 async-stream = "0.3"
 async-compression = { version = "0.4", features = ["brotli", "gzip", "tokio", "zlib", "zstd"] }
+arc-swap = "1"
 bytes = "1"
 futures-util = "0.3"
 http-body-util = "0.1"

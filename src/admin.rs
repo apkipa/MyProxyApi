@@ -7,8 +7,8 @@ use crate::management_auth::{self, AuthResult};
 use crate::model_catalog::{self, ModelFetchError, ProviderModelRefresh};
 use crate::rules::Rule;
 use crate::state::{
-    build_provider_client, build_provider_clients, provider_by_id, AppState, GatewayStats,
-    ProviderSnapshot,
+    build_provider_client, build_provider_clients, provider_by_id, AppState, ConfigSnapshot,
+    GatewayStats, ProviderSnapshot,
 };
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
@@ -237,13 +237,9 @@ pub async fn management_auth_guard(
 ) -> Response {
     let client_ip = management_auth::client_ip(peer, request.headers());
     let provided = provided_management_key(request.headers()).map(str::to_owned);
-    let (expected, max_request_body_bytes) = {
-        let config = state.config.read().await;
-        (
-            config.management.key.clone(),
-            config.server.max_request_body_bytes,
-        )
-    };
+    let snapshot = state.snapshot();
+    let expected = snapshot.config.management.key.clone();
+    let max_request_body_bytes = snapshot.config.server.max_request_body_bytes;
     match state
         .management_auth
         .authenticate(client_ip, provided.as_deref(), &expected)
@@ -285,14 +281,14 @@ pub async fn management_auth_guard(
 }
 
 pub async fn get_config(State(state): State<AppState>) -> Response {
-    let config = state.config.read().await.clone();
-    Json(config_view(&config)).into_response()
+    let snapshot = state.snapshot();
+    Json(config_view(&snapshot.config)).into_response()
 }
 
 pub async fn put_config(State(state): State<AppState>, Json(input): Json<ConfigInput>) -> Response {
     let _update_guard = state.config_update_lock.lock().await;
-    let current = state.config.read().await.clone();
-    let previous = current.clone();
+    let current_snapshot = state.snapshot();
+    let current = &current_snapshot.config;
     let existing_keys: HashMap<&str, &str> = current
         .providers
         .iter()
@@ -351,16 +347,16 @@ pub async fn put_config(State(state): State<AppState>, Json(input): Json<ConfigI
     }
 
     let next = AppConfig {
-        server: current.server,
-        management: current.management,
-        api_keys: current.api_keys,
-        websocket: current.websocket,
-        responses: current.responses,
-        session_affinity: current.session_affinity,
+        server: current.server.clone(),
+        management: current.management.clone(),
+        api_keys: current.api_keys.clone(),
+        websocket: current.websocket.clone(),
+        responses: current.responses.clone(),
+        session_affinity: current.session_affinity.clone(),
         history_limit: current.history_limit,
         log_limit: current.log_limit,
-        debug: current.debug,
-        advanced_priority: current.advanced_priority,
+        debug: current.debug.clone(),
+        advanced_priority: current.advanced_priority.clone(),
         extractors,
         rules: input.rules,
         providers,
@@ -382,17 +378,21 @@ pub async fn put_config(State(state): State<AppState>, Json(input): Json<ConfigI
         .reconcile(next.providers.iter().map(|provider| provider.id.as_str()))
         .await;
     state.runtime.set_log_limit(next.log_limit);
-    *state.clients.write().await = clients;
-    *state.config.write().await = next.clone();
-    crate::priority::recompute_after_config_change(&state, &previous).await;
-    model_catalog::spawn_incremental_refresh(state.clone(), previous.clone(), next.clone());
-    extractor::spawn_incremental_refresh(state.clone(), previous, next.clone());
-    Json(config_view(&next)).into_response()
+    let next_snapshot = Arc::new(ConfigSnapshot::new(next, clients));
+    state.snapshot.store(next_snapshot.clone());
+    crate::priority::recompute_after_config_change(&state, current).await;
+    model_catalog::spawn_incremental_refresh(
+        state.clone(),
+        current_snapshot.clone(),
+        next_snapshot.clone(),
+    );
+    extractor::spawn_incremental_refresh(state.clone(), current_snapshot, next_snapshot.clone());
+    Json(config_view(&next_snapshot.config)).into_response()
 }
 
 pub async fn get_settings(State(state): State<AppState>) -> Response {
-    let config = state.config.read().await.clone();
-    Json(settings_view(&state, &config)).into_response()
+    let snapshot = state.snapshot();
+    Json(settings_view(&state, &snapshot.config)).into_response()
 }
 
 pub async fn put_settings(
@@ -400,8 +400,8 @@ pub async fn put_settings(
     Json(input): Json<SettingsInput>,
 ) -> Response {
     let _update_guard = state.config_update_lock.lock().await;
-    let current = state.config.read().await.clone();
-    let previous = current.clone();
+    let current_snapshot = state.snapshot();
+    let current = &current_snapshot.config;
 
     let management_key = if input.management_enabled {
         input
@@ -444,10 +444,14 @@ pub async fn put_settings(
         history_limit: input.history_limit,
         log_limit: input.log_limit,
         debug: input.debug,
-        advanced_priority: input.advanced_priority.unwrap_or(current.advanced_priority),
-        extractors: input.extractors.unwrap_or(current.extractors),
-        rules: current.rules,
-        providers: current.providers,
+        advanced_priority: input
+            .advanced_priority
+            .unwrap_or_else(|| current.advanced_priority.clone()),
+        extractors: input
+            .extractors
+            .unwrap_or_else(|| current.extractors.clone()),
+        rules: current.rules.clone(),
+        providers: current.providers.clone(),
     };
     if let Err(error) = next.validate() {
         return api_error(StatusCode::BAD_REQUEST, error);
@@ -461,10 +465,18 @@ pub async fn put_settings(
         .runtime
         .configure_debug_capture(next.debug.capture_messages, next.debug.message_limit)
         .await;
-    *state.config.write().await = next.clone();
-    crate::priority::recompute_after_config_change(&state, &previous).await;
-    extractor::spawn_incremental_refresh(state.clone(), previous, next.clone());
-    Json(settings_view(&state, &next)).into_response()
+    let next_snapshot = Arc::new(ConfigSnapshot {
+        config: next,
+        clients: current_snapshot.clients.clone(),
+    });
+    state.snapshot.store(next_snapshot.clone());
+    crate::priority::recompute_after_config_change(&state, current).await;
+    extractor::spawn_incremental_refresh(
+        state.clone(),
+        current_snapshot.clone(),
+        next_snapshot.clone(),
+    );
+    Json(settings_view(&state, &next_snapshot.config)).into_response()
 }
 
 pub async fn get_raw_config(State(state): State<AppState>) -> Response {
@@ -486,7 +498,8 @@ pub async fn put_raw_config(
     Json(input): Json<RawConfigInput>,
 ) -> Response {
     let _update_guard = state.config_update_lock.lock().await;
-    let current = state.config.read().await.clone();
+    let current_snapshot = state.snapshot();
+    let current = &current_snapshot.config;
     let next = match serde_yaml::from_str::<AppConfig>(&input.content) {
         Ok(config) => config,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, format!("YAML 解析失败: {error}")),
@@ -514,28 +527,37 @@ pub async fn put_raw_config(
         .runtime
         .configure_debug_capture(next.debug.capture_messages, next.debug.message_limit)
         .await;
-    *state.clients.write().await = clients;
-    *state.config.write().await = next.clone();
-    crate::priority::recompute_after_config_change(&state, &current).await;
-    model_catalog::spawn_incremental_refresh(state.clone(), current.clone(), next.clone());
-    extractor::spawn_incremental_refresh(state.clone(), current.clone(), next.clone());
+    let next_snapshot = Arc::new(ConfigSnapshot::new(next, clients));
+    state.snapshot.store(next_snapshot.clone());
+    crate::priority::recompute_after_config_change(&state, current).await;
+    model_catalog::spawn_incremental_refresh(
+        state.clone(),
+        current_snapshot.clone(),
+        next_snapshot.clone(),
+    );
+    extractor::spawn_incremental_refresh(
+        state.clone(),
+        current_snapshot.clone(),
+        next_snapshot.clone(),
+    );
     Json(json!({
         "ok": true,
         "path": state.config_path.display().to_string(),
-        "management_enabled": !next.management.key.is_empty(),
-        "management_key_changed": current.management.key != next.management.key
+        "management_enabled": !next_snapshot.config.management.key.is_empty(),
+        "management_key_changed": current.management.key != next_snapshot.config.management.key
     }))
     .into_response()
 }
 
 pub async fn get_stats(State(state): State<AppState>) -> Response {
-    let config = state.config.read().await.clone();
-    let snapshot = state.runtime.snapshot().await;
-    let mut providers: Vec<_> = config
+    let config_snapshot = state.snapshot();
+    let runtime_snapshot = state.runtime.snapshot().await;
+    let mut providers: Vec<_> = config_snapshot
+        .config
         .providers
         .iter()
         .map(|provider| {
-            let mut runtime = snapshot
+            let mut runtime = runtime_snapshot
                 .providers
                 .get(&provider.id)
                 .cloned()
@@ -562,7 +584,7 @@ pub async fn get_stats(State(state): State<AppState>) -> Response {
             .then_with(|| left.id.cmp(&right.id))
     });
     Json(StatsView {
-        gateway: snapshot.gateway,
+        gateway: runtime_snapshot.gateway,
         providers,
     })
     .into_response()
@@ -711,10 +733,8 @@ pub async fn get_logs_incremental(
 }
 
 pub async fn recover_provider(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let exists = {
-        let config = state.config.read().await;
-        provider_by_id(&config, &id).is_some()
-    };
+    let snapshot = state.snapshot();
+    let exists = provider_by_id(&snapshot.config, &id).is_some();
     if !exists {
         return api_error(StatusCode::NOT_FOUND, "提供商不存在".to_owned());
     }
@@ -728,7 +748,8 @@ pub async fn refresh_model_catalog(State(state): State<AppState>) -> Response {
 
 pub async fn copy_provider(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let _update_guard = state.config_update_lock.lock().await;
-    let current = state.config.read().await.clone();
+    let current_snapshot = state.snapshot();
+    let current = current_snapshot.config.clone();
     let Some(index) = current
         .providers
         .iter()
@@ -758,21 +779,26 @@ pub async fn copy_provider(State(state): State<AppState>, Path(id): Path<String>
         .runtime
         .reconcile(next.providers.iter().map(|provider| provider.id.as_str()))
         .await;
-    *state.clients.write().await = clients;
-    *state.config.write().await = next.clone();
+    let next_snapshot = Arc::new(ConfigSnapshot::new(next, clients));
+    state.snapshot.store(next_snapshot.clone());
     crate::priority::recompute_after_config_change(&state, &current).await;
-    model_catalog::spawn_incremental_refresh(state.clone(), current.clone(), next.clone());
-    extractor::spawn_incremental_refresh(state.clone(), current, next.clone());
-    Json(config_view(&next)).into_response()
+    model_catalog::spawn_incremental_refresh(
+        state.clone(),
+        current_snapshot.clone(),
+        next_snapshot.clone(),
+    );
+    extractor::spawn_incremental_refresh(state.clone(), current_snapshot, next_snapshot.clone());
+    Json(config_view(&next_snapshot.config)).into_response()
 }
 
 pub async fn export_provider(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let config = state.config.read().await;
-    let Some(provider) = provider_by_id(&config, &id) else {
+    let snapshot = state.snapshot();
+    let Some(provider) = provider_by_id(&snapshot.config, &id) else {
         return api_error(StatusCode::NOT_FOUND, "提供商不存在".to_owned());
     };
     let mut portable_extractor = provider.extractor.clone();
-    if let Some(template) = config
+    if let Some(template) = snapshot
+        .config
         .extractors
         .templates
         .iter()
@@ -800,9 +826,8 @@ pub async fn export_provider(State(state): State<AppState>, Path(id): Path<Strin
 
 pub async fn fetch_models(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let exists = state
+        .snapshot()
         .config
-        .read()
-        .await
         .providers
         .iter()
         .any(|provider| provider.id == id);
@@ -960,13 +985,14 @@ pub async fn test_extractor(
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
     };
     let (templates, debug_max_bytes) = {
-        let config = state.config.read().await;
+        let snapshot = state.snapshot();
         (
-            config.extractors.templates.clone(),
-            config
+            snapshot.config.extractors.templates.clone(),
+            snapshot
+                .config
                 .debug
                 .capture_messages
-                .then_some(config.debug.max_bytes_per_request),
+                .then_some(snapshot.config.debug.max_bytes_per_request),
         )
     };
     let execution = extractor::execute(
@@ -1031,10 +1057,10 @@ async fn draft_provider(
     test_model: String,
 ) -> Result<ProviderConfig, Response> {
     let existing = {
-        let config = state.config.read().await;
+        let snapshot = state.snapshot();
         id.as_deref()
             .filter(|id| !id.is_empty())
-            .and_then(|id| provider_by_id(&config, id))
+            .and_then(|id| provider_by_id(&snapshot.config, id))
             .cloned()
     };
     let api_key = api_key

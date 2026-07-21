@@ -39,7 +39,8 @@ pub async fn responses(
     headers: HeaderMap,
     upgrade: IncomingUpgrade,
 ) -> Response {
-    let config = state.config.read().await.clone();
+    let snapshot = state.snapshot();
+    let config = &snapshot.config;
     if !valid_websocket_upgrade(&headers) {
         return (
             StatusCode::BAD_REQUEST,
@@ -143,12 +144,13 @@ async fn handle_passthrough_socket(
         .unwrap_or_default()
         .to_owned();
     let session_keys = extract_session_keys(&headers, &request_json);
-    let config = state.config.read().await.clone();
+    let snapshot = state.snapshot();
+    let config = &snapshot.config;
     let sticky = state
         .runtime
         .sticky_provider(&session_keys, config.session_affinity.ttl_seconds)
         .await;
-    let candidates = ranked_candidates(&state, &config, &model, sticky.as_deref(), true).await;
+    let candidates = ranked_candidates(&state, config, &model, sticky.as_deref(), true).await;
     let request_guard = state
         .runtime
         .begin_request_with_context(
@@ -168,7 +170,7 @@ async fn handle_passthrough_socket(
         request_id,
         &model,
         None,
-        &config,
+        config,
         &first_message,
         request_guard,
     ));
@@ -195,7 +197,7 @@ async fn handle_passthrough_socket(
     let mut last_error = "WebSocket 上游连接失败".to_owned();
 
     for candidate in candidates {
-        let provider = candidate.provider;
+        let provider = &config.providers[candidate.provider_index];
         let mut provider_attempt = 0u32;
         loop {
             provider_attempt += 1;
@@ -215,7 +217,7 @@ async fn handle_passthrough_socket(
                 .await;
             let started = Instant::now();
             let outcome =
-                match connect_upstream(&provider, query.as_deref(), &headers, &protocols).await {
+                match connect_upstream(provider, query.as_deref(), &headers, &protocols).await {
                     Ok(mut upstream) => {
                         let mut upstream_request = request_json.clone();
                         upstream_request["model"] = Value::String(candidate.upstream_model.clone());
@@ -242,8 +244,8 @@ async fn handle_passthrough_socket(
                                     &mut downstream,
                                     &mut upstream,
                                     &state,
-                                    &config,
-                                    &provider,
+                                    config,
+                                    provider,
                                     &headers,
                                     &model,
                                     &session_keys,

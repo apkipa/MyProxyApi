@@ -162,14 +162,16 @@ fn with_formula_runtime<T>(
 }
 
 pub async fn recompute_all(state: &AppState) {
-    let config = state.config.read().await.clone();
+    let snapshot = state.snapshot();
+    let config = &snapshot.config;
     for provider in &config.providers {
         recompute_with_config(state, &config.advanced_priority, provider).await;
     }
 }
 
 pub async fn recompute_after_config_change(state: &AppState, previous: &AppConfig) {
-    let config = state.config.read().await.clone();
+    let snapshot = state.snapshot();
+    let config = &snapshot.config;
     let settings_changed = previous.advanced_priority != config.advanced_priority;
     let previous_by_id: HashMap<_, _> = previous
         .providers
@@ -196,7 +198,8 @@ pub async fn recompute_after_config_change(state: &AppState, previous: &AppConfi
 
 pub async fn recompute_provider(state: &AppState, provider_id: &str) {
     let (settings, provider) = {
-        let config = state.config.read().await;
+        let snapshot = state.snapshot();
+        let config = &snapshot.config;
         let Some(provider) = config
             .providers
             .iter()

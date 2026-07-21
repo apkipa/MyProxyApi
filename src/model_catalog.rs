@@ -1,7 +1,7 @@
 use crate::config::{AppConfig, ProviderConfig};
 use crate::model::resolve_upstream_model;
 use crate::proxy::authorized;
-use crate::state::AppState;
+use crate::state::{AppState, ConfigSnapshot};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -10,6 +10,7 @@ use futures_util::future::join_all;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
 
@@ -108,7 +109,8 @@ pub struct ModelRefreshFailure {
 }
 
 pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let config = state.config.read().await.clone();
+    let snapshot = state.snapshot();
+    let config = &snapshot.config;
     if !authorized(&headers, &config.api_keys) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -143,9 +145,13 @@ pub fn spawn_full_refresh(state: AppState) {
     });
 }
 
-pub fn spawn_incremental_refresh(state: AppState, previous: AppConfig, next: AppConfig) {
+pub fn spawn_incremental_refresh(
+    state: AppState,
+    previous: Arc<ConfigSnapshot>,
+    next: Arc<ConfigSnapshot>,
+) {
     tokio::spawn(async move {
-        let summary = refresh_changed(&state, &previous, &next).await;
+        let summary = refresh_changed(&state, &previous.config, &next.config).await;
         if summary.providers > 0 {
             tracing::info!(
                 providers = summary.providers,
@@ -160,8 +166,8 @@ pub fn spawn_incremental_refresh(state: AppState, previous: AppConfig, next: App
 }
 
 pub async fn refresh_all(state: &AppState) -> ModelRefreshSummary {
-    let config = state.config.read().await.clone();
-    refresh_selected(state, config.providers).await
+    let snapshot = state.snapshot();
+    refresh_selected(state, snapshot.config.providers.clone()).await
 }
 
 pub async fn refresh_changed(
@@ -188,14 +194,12 @@ pub async fn refresh_provider(
     provider_id: &str,
 ) -> Result<ProviderModelRefresh, ModelFetchError> {
     let _guard = state.model_catalog.refresh_lock.lock().await;
-    let provider = state
+    let snapshot = state.snapshot();
+    let provider = snapshot
         .config
-        .read()
-        .await
         .providers
         .iter()
         .find(|provider| provider.id == provider_id)
-        .cloned()
         .ok_or_else(|| ModelFetchError::Invalid("提供商不存在".to_owned()))?;
 
     if !provider.enabled {
@@ -218,10 +222,8 @@ pub async fn refresh_provider(
         });
     }
 
-    let client = state
+    let client = snapshot
         .clients
-        .read()
-        .await
         .get(provider_id)
         .cloned()
         .ok_or_else(|| ModelFetchError::Upstream("提供商 HTTP Client 不存在".to_owned()))?;
@@ -243,7 +245,8 @@ pub async fn refresh_provider(
 
 async fn refresh_selected(state: &AppState, selected: Vec<ProviderConfig>) -> ModelRefreshSummary {
     let _guard = state.model_catalog.refresh_lock.lock().await;
-    let current_config = state.config.read().await.clone();
+    let snapshot = state.snapshot();
+    let current_config = &snapshot.config;
     let provider_ids = current_config
         .providers
         .iter()
@@ -257,7 +260,7 @@ async fn refresh_selected(state: &AppState, selected: Vec<ProviderConfig>) -> Mo
         .collect();
 
     let mut summary = ModelRefreshSummary::default();
-    let clients = state.clients.read().await.clone();
+    let clients = snapshot.clients.clone();
     let mut pending = Vec::new();
 
     for provider in selected {
@@ -315,16 +318,15 @@ async fn refresh_selected(state: &AppState, selected: Vec<ProviderConfig>) -> Mo
             }
         }
     }
-    let current = state.config.read().await.clone();
-    summary.available_models = available_model_ids(state, &current).await.len();
+    let current = state.snapshot();
+    summary.available_models = available_model_ids(state, &current.config).await.len();
     summary
 }
 
 async fn current_provider_matches(state: &AppState, expected: &ProviderConfig) -> bool {
     state
+        .snapshot()
         .config
-        .read()
-        .await
         .providers
         .iter()
         .find(|provider| provider.id == expected.id)
