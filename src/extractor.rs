@@ -469,7 +469,19 @@ pub async fn refresh_provider(state: &AppState, provider_id: &str) -> ExtractorR
                 .then_some(config.debug.max_bytes_per_request),
         )
     };
-    if !provider.enabled || !provider.extractor.enabled {
+    if !provider.enabled {
+        state.runtime.extractor_suspend(provider_id).await;
+        return ExtractorRefresh {
+            provider_id: provider_id.to_owned(),
+            enabled: false,
+            ok: true,
+            data: Vec::new(),
+            error: None,
+            updated_at: None,
+            attempted_at: None,
+        };
+    }
+    if !provider.extractor.enabled {
         state.runtime.extractor_clear(provider_id).await;
         crate::priority::recompute_provider(state, provider_id).await;
         return ExtractorRefresh {

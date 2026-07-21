@@ -1265,7 +1265,6 @@ impl RuntimeStore {
         runtime.extractor_operation_id = Some(operation_id);
         let extractor = &mut runtime.extractor;
         extractor.status = "loading";
-        extractor.error = None;
         ExtractorGuard {
             runtime: Arc::clone(self),
             provider_id: id.to_owned(),
@@ -1344,6 +1343,21 @@ impl RuntimeStore {
         runtime.extractor_operation_id = None;
         runtime.extractor = ExtractorSnapshot::default();
         runtime.extractor_debug = None;
+    }
+
+    pub async fn extractor_suspend(&self, id: &str) {
+        let mut inner = self.inner.write().await;
+        let runtime = inner.providers.entry(id.to_owned()).or_default();
+        runtime.extractor_operation_id = None;
+        if runtime.extractor.status == "loading" {
+            runtime.extractor.status = if runtime.extractor.error.is_some() {
+                "error"
+            } else if runtime.extractor.updated_at.is_some() {
+                "success"
+            } else {
+                "idle"
+            };
+        }
     }
 
     pub async fn extractor_debug(&self, id: &str) -> Option<Arc<DebugCapture>> {

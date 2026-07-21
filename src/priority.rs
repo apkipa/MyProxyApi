@@ -1,4 +1,4 @@
-use crate::config::{AdvancedPriorityConfig, ProviderConfig};
+use crate::config::{AdvancedPriorityConfig, AppConfig, ProviderConfig};
 use crate::extractor::ExtractorSnapshot;
 use crate::state::AppState;
 use rquickjs::{CatchResultExt, Context, Function, Persistent, Runtime};
@@ -168,6 +168,32 @@ pub async fn recompute_all(state: &AppState) {
     }
 }
 
+pub async fn recompute_after_config_change(state: &AppState, previous: &AppConfig) {
+    let config = state.config.read().await.clone();
+    let settings_changed = previous.advanced_priority != config.advanced_priority;
+    let previous_by_id: HashMap<_, _> = previous
+        .providers
+        .iter()
+        .map(|provider| (provider.id.as_str(), provider))
+        .collect();
+
+    for provider in &config.providers {
+        if !settings_changed {
+            if previous_by_id.get(provider.id.as_str()).copied() == Some(provider) {
+                continue;
+            }
+            if !provider.enabled {
+                let mut enabled = provider.clone();
+                enabled.enabled = true;
+                if previous_by_id.get(provider.id.as_str()).copied() == Some(&enabled) {
+                    continue;
+                }
+            }
+        }
+        recompute_with_config(state, &config.advanced_priority, provider).await;
+    }
+}
+
 pub async fn recompute_provider(state: &AppState, provider_id: &str) {
     let (settings, provider) = {
         let config = state.config.read().await;
@@ -181,6 +207,9 @@ pub async fn recompute_provider(state: &AppState, provider_id: &str) {
         };
         (config.advanced_priority.clone(), provider)
     };
+    if !provider.enabled {
+        return;
+    }
     recompute_with_config(state, &settings, &provider).await;
 }
 

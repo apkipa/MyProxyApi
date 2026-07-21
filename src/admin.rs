@@ -365,7 +365,6 @@ pub async fn put_config(State(state): State<AppState>, Json(input): Json<ConfigI
         rules: input.rules,
         providers,
     };
-    let providers_changed = previous.providers != next.providers;
     if let Err(error) = next.validate() {
         return api_error(StatusCode::BAD_REQUEST, error);
     }
@@ -385,9 +384,7 @@ pub async fn put_config(State(state): State<AppState>, Json(input): Json<ConfigI
     state.runtime.set_log_limit(next.log_limit);
     *state.clients.write().await = clients;
     *state.config.write().await = next.clone();
-    if providers_changed {
-        crate::priority::recompute_all(&state).await;
-    }
+    crate::priority::recompute_after_config_change(&state, &previous).await;
     model_catalog::spawn_incremental_refresh(state.clone(), previous.clone(), next.clone());
     extractor::spawn_incremental_refresh(state.clone(), previous, next.clone());
     Json(config_view(&next)).into_response()
@@ -465,7 +462,7 @@ pub async fn put_settings(
         .configure_debug_capture(next.debug.capture_messages, next.debug.message_limit)
         .await;
     *state.config.write().await = next.clone();
-    crate::priority::recompute_all(&state).await;
+    crate::priority::recompute_after_config_change(&state, &previous).await;
     extractor::spawn_incremental_refresh(state.clone(), previous, next.clone());
     Json(settings_view(&state, &next)).into_response()
 }
@@ -519,7 +516,7 @@ pub async fn put_raw_config(
         .await;
     *state.clients.write().await = clients;
     *state.config.write().await = next.clone();
-    crate::priority::recompute_all(&state).await;
+    crate::priority::recompute_after_config_change(&state, &current).await;
     model_catalog::spawn_incremental_refresh(state.clone(), current.clone(), next.clone());
     extractor::spawn_incremental_refresh(state.clone(), current.clone(), next.clone());
     Json(json!({
@@ -763,7 +760,7 @@ pub async fn copy_provider(State(state): State<AppState>, Path(id): Path<String>
         .await;
     *state.clients.write().await = clients;
     *state.config.write().await = next.clone();
-    crate::priority::recompute_all(&state).await;
+    crate::priority::recompute_after_config_change(&state, &current).await;
     model_catalog::spawn_incremental_refresh(state.clone(), current.clone(), next.clone());
     extractor::spawn_incremental_refresh(state.clone(), current, next.clone());
     Json(config_view(&next)).into_response()

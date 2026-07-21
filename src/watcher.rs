@@ -81,7 +81,7 @@ async fn reload(state: &AppState) {
         .await;
     *state.clients.write().await = clients;
     *state.config.write().await = next.clone();
-    crate::priority::recompute_all(state).await;
+    crate::priority::recompute_after_config_change(state, &previous).await;
     crate::model_catalog::spawn_incremental_refresh(state.clone(), previous.clone(), next.clone());
     crate::extractor::spawn_incremental_refresh(state.clone(), previous.clone(), next.clone());
 
