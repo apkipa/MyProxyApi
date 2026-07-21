@@ -45,7 +45,7 @@ extractors:
   # 省略 templates 时使用内置的“通用余额”“New API”和“Sub2API”模板。
   # 也可以在 Web UI 设置页中编辑、删除或添加模板。
 
-# 规则从上到下检查，首条命中生效；全部未命中时原样透传上游错误。
+# 规则从上到下检查，首条命中生效；全部未命中时原样透传上游错误且不标记长失败。
 rules:
   - name: transient-http-or-timeout
     when:

@@ -957,6 +957,7 @@ dependencies = [
  "axum",
  "bytes",
  "futures-util",
+ "http-body-util",
  "mimalloc",
  "notify",
  "reqwest",

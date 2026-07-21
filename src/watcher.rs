@@ -87,10 +87,9 @@ async fn reload(state: &AppState) {
 
     if previous.server.listen != next.server.listen
         || previous.server.web_dir != next.server.web_dir
-        || previous.server.max_request_body_bytes != next.server.max_request_body_bytes
     {
         tracing::warn!(
-            "server.listen, server.web_dir or max_request_body_bytes changed; restart required for those fields"
+            "server.listen or server.web_dir changed; restart required for those fields"
         );
     }
     if previous.management.key.is_empty() != next.management.key.is_empty() {

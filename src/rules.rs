@@ -83,8 +83,12 @@ pub enum RuleAction {
         duration_seconds: u64,
     },
     PassThrough {
-        #[serde(default = "default_long_failure")]
-        duration_seconds: u64,
+        #[serde(
+            default,
+            alias = "duration_seconds",
+            skip_serializing_if = "Option::is_none"
+        )]
+        long_failure_seconds: Option<u64>,
     },
 }
 
@@ -155,11 +159,16 @@ impl Rule {
                     ));
                 }
             }
-            RuleAction::LongFailure { duration_seconds }
-            | RuleAction::PassThrough { duration_seconds }
-                if duration_seconds == 0 =>
-            {
+            RuleAction::LongFailure { duration_seconds } if duration_seconds == 0 => {
                 return Err(format!("规则 {} 的 duration_seconds 必须大于 0", self.name));
+            }
+            RuleAction::PassThrough {
+                long_failure_seconds: Some(duration_seconds),
+            } if duration_seconds == 0 => {
+                return Err(format!(
+                    "规则 {} 的 long_failure_seconds 必须大于 0",
+                    self.name
+                ));
             }
             _ => {}
         }
@@ -175,21 +184,23 @@ pub fn first_action(rules: &[Rule], facts: &FailureFacts<'_>) -> RuleAction {
         .unwrap_or_else(RuleAction::implicit_pass_through)
 }
 
-pub fn long_failure_duration(action: &RuleAction) -> u64 {
+pub fn long_failure_duration(action: &RuleAction) -> Option<u64> {
     match action {
         RuleAction::ShortFailure {
             long_failure_seconds,
             ..
+        } => Some(*long_failure_seconds),
+        RuleAction::LongFailure { duration_seconds } => Some(*duration_seconds),
+        RuleAction::PassThrough {
+            long_failure_seconds,
         } => *long_failure_seconds,
-        RuleAction::LongFailure { duration_seconds }
-        | RuleAction::PassThrough { duration_seconds } => *duration_seconds,
     }
 }
 
 pub enum FailureDisposition {
     Retry { interval: Duration },
     LongFailure { duration_seconds: u64 },
-    PassThrough { duration_seconds: u64 },
+    PassThrough { long_failure_seconds: Option<u64> },
 }
 
 pub fn failure_disposition(action: &RuleAction, attempt: u32) -> FailureDisposition {
@@ -210,8 +221,10 @@ pub fn failure_disposition(action: &RuleAction, attempt: u32) -> FailureDisposit
         RuleAction::LongFailure { duration_seconds } => FailureDisposition::LongFailure {
             duration_seconds: *duration_seconds,
         },
-        RuleAction::PassThrough { duration_seconds } => FailureDisposition::PassThrough {
-            duration_seconds: *duration_seconds,
+        RuleAction::PassThrough {
+            long_failure_seconds,
+        } => FailureDisposition::PassThrough {
+            long_failure_seconds: *long_failure_seconds,
         },
     }
 }
@@ -223,7 +236,7 @@ pub fn retry_interval_duration(seconds: f64) -> Duration {
 impl RuleAction {
     pub fn implicit_pass_through() -> Self {
         Self::PassThrough {
-            duration_seconds: default_long_failure(),
+            long_failure_seconds: None,
         }
     }
 }

@@ -13,7 +13,7 @@
 - 有符号整数优先级，数值越大越优先。
 - 同优先级提供商支持 24 小时会话粘性。
 - 短失败按固定间隔重试当前提供商；达到次数上限后转为长失败并切换下一提供商。
-- 有序规则、首条命中，支持嵌套 `all` / `any`；未命中时透传原始错误。
+- 有序规则、首条命中，支持嵌套 `all` / `any`；未命中时透传原始错误且不标记长失败。
 - 提供商启用开关、独立 HTTP/HTTPS/SOCKS5 代理、模型白名单映射和通配符黑名单。
 - 管理密钥为空时不注册 Web UI 和管理 API。
 - 管理 API 按客户端 IP 统计失败认证；连续失败 5 次后封禁 30 分钟，成功认证会清零。仅当 TCP 来源为本机回环地址时才信任 `CF-Connecting-IP`、`X-Forwarded-For` 或 `X-Real-IP`，适配本机 Cloudflare Tunnel，同时避免公网直连伪造代理头。
@@ -66,7 +66,7 @@ curl --http2-prior-knowledge http://127.0.0.1:19258/api/health
 
 ## 内容编码
 
-客户端请求体使用 `Content-Encoding: gzip`、`deflate`、`br` 或 `zstd` 时，服务端会先流式解压，再应用请求体上限、JSON 解析、模型映射和路由；不支持的编码返回 `415`。
+客户端请求体使用 `Content-Encoding: gzip`、`deflate`、`br` 或 `zstd` 时，服务端会先流式解压，再应用请求体上限、JSON 解析、模型映射和路由；不支持的编码返回 `415`。超出当前请求体上限时返回明确的 `413`，并写入内存请求历史和日志。
 
 响应根据客户端 `Accept-Encoding` 协商。上游已经使用客户端可接受的编码时，压缩字节直接转发，内部统计和调试捕获从同一数据流增量解码，不重新压缩也不再次请求上游。上游编码不被客户端接受时才解码，并按客户端能力选择新的编码；上游未压缩的 JSON、SSE 和静态资源会按需使用最快压缩档。
 
@@ -91,7 +91,7 @@ Authorization: Bearer change-this-client-key
 
 `websocket.managed: false` 时业务帧保持透明转发，不做内容改写；代理会观察 `response.create` / `response.append` 及终止、错误事件，为每轮请求单独执行超时、usage 和统计结算。首次请求在尚未向客户端输出任何上游业务事件时仍可按规则重试或切换提供商；连接一旦产生输出，后续轮次不会跨提供商重放。
 
-上游已经向客户端发出业务事件后若中途失败，该轮不会跨提供商重放，以免客户端收到重复事件；提供商仍会按规则进入长失败状态。
+上游已经向客户端发出业务事件后若中途失败，该轮不会跨提供商重放，以免客户端收到重复事件；仅在命中规则要求时标记提供商长失败。
 
 WebSocket 协议栈使用 yawc，并启用 RFC 7692 `permessage-deflate`。Ping/Pong 在两侧连接本地处理；Close、Text 和 Binary 保持现有代理语义。当前 WebSocket 入口仅使用 HTTP/1.1 Upgrade，不提供 RFC 8441 HTTP/2 extended CONNECT。
 
@@ -177,7 +177,7 @@ when:
 
 - `short_failure`：固定等待 `interval_seconds` 后重试同一提供商，支持精确到毫秒的小数秒（例如 `0.25`）；总尝试达到 `max_attempts` 后标记长失败 `long_failure_seconds`。
 - `long_failure`：立即标记提供商长失败 `duration_seconds` 并切换下一候选。
-- `pass_through`：立即透传错误，可用于提前终止后续规则。
+- `pass_through`：立即透传错误，可用于提前终止后续规则；默认不标记长失败，设置 `long_failure_seconds` 后才标记。
 
 Web UI 新建规则时提供常见瞬时错误、服务过载、请求限流和 HTTP 服务端错误模板；模板只生成普通可编辑规则，不引入额外的隐藏匹配逻辑。
 
@@ -255,6 +255,6 @@ x86_64-unknown-linux-gnu.2.17
 ## 说明
 
 - UI 保存配置时会原子重写 YAML，因此不会保留原文件注释；建议将说明保留在 `config.example.yml`。
-- 热重载会更新 API Key、规则、提供商、代理 Client、模型映射、粘性 TTL 和内存保留上限。`server.listen`、`server.web_dir`、请求体上限以及管理界面的启用/禁用状态需要重启才能改变。
+- 热重载会更新 API Key、规则、提供商、代理 Client、模型映射、粘性 TTL、请求体上限和内存保留上限。`server.listen`、`server.web_dir` 以及管理界面的启用/禁用状态需要重启才能改变。
 - 内存统计、请求历史、日志、长失败状态和会话粘性在进程重启后清空。
 - 管理 API Key 和提供商 API Key 不会通过管理接口返回浏览器；编辑时留空表示保持原值。

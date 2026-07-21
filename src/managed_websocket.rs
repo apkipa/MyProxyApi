@@ -17,6 +17,7 @@ use crate::websocket::{
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, SEC_WEBSOCKET_PROTOCOL};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use bytes::BytesMut;
+use futures_util::future::AbortHandle;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -40,6 +41,7 @@ pub async fn handle(
     headers: HeaderMap,
     query: Option<String>,
     protocols: Vec<String>,
+    connection_abort: AbortHandle,
 ) {
     let (mut downstream_tx, mut downstream_rx) = downstream.split();
     let mut session = ManagedSession {
@@ -112,18 +114,24 @@ pub async fn handle(
                                 http_body: None,
                                 headers: None,
                             };
-                            let duration =
+                            let duration_seconds =
                                 long_failure_duration(&first_action(&config.rules, &facts));
                             tracing::warn!(
                                 provider = %upstream.provider.id,
                                 bytes = message.payload().len(),
-                                duration_seconds = duration,
+                                duration_seconds,
                                 "idle upstream websocket sent a business frame"
                             );
-                            state
-                                .runtime
-                                .mark_long_failure(&upstream.provider.id, duration, reason)
-                                .await;
+                            if let Some(duration_seconds) = duration_seconds {
+                                state
+                                    .runtime
+                                    .mark_long_failure(
+                                        &upstream.provider.id,
+                                        duration_seconds,
+                                        reason,
+                                    )
+                                    .await;
+                            }
                             close_socket_with_code(&mut upstream.socket, CloseCode::Protocol).await;
                         }
                         Ok(_) => upstream_session = Some(upstream),
@@ -177,6 +185,7 @@ pub async fn handle(
             &mut upstream_session,
             raw,
             normalized,
+            &connection_abort,
         )
         .await
         {
@@ -499,6 +508,7 @@ async fn process_turn(
     upstream_session: &mut Option<ManagedUpstream>,
     raw_request: Value,
     request: Value,
+    connection_abort: &AbortHandle,
 ) -> bool {
     let model = request
         .get("model")
@@ -513,7 +523,20 @@ async fn process_turn(
         .sticky_provider(&session_keys, config.session_affinity.ttl_seconds)
         .await;
     let candidates = ranked_candidates(state, &config, &model, sticky.as_deref(), false).await;
-    let request_guard = state.runtime.begin_request(config.history_limit).await;
+    let request_guard = state
+        .runtime
+        .begin_request_with_context(
+            config.history_limit,
+            "websocket_managed",
+            &model,
+            true,
+            config
+                .debug
+                .capture_messages
+                .then_some(config.debug.max_bytes_per_request),
+            connection_abort.clone(),
+        )
+        .await;
     let request_id = request_guard.request_id();
     let mut debug_capture = config.debug.capture_messages.then(|| {
         DebugCaptureBuilder::new(
@@ -557,6 +580,7 @@ async fn process_turn(
         debug_capture,
         request_guard: Some(request_guard),
     };
+    record.set_metadata(&model, true);
 
     if candidates.is_empty() {
         let message = "无可用提供商：没有已启用、未处于长失败且支持该模型的提供商";
@@ -573,6 +597,8 @@ async fn process_turn(
         let mut provider_attempt = 0u32;
         loop {
             provider_attempt += 1;
+            record.set_provider(Some(&provider.id));
+            record.begin_attempt(&provider.id, provider_attempt, "upstream_request");
             state.runtime.provider_attempt(&provider.id).await;
             state
                 .runtime
@@ -702,8 +728,8 @@ async fn process_turn(
                             )
                             .await;
                     }
-                    record.provider_id = Some(provider.id.clone());
-                    record.attempts.push(AttemptRecord::new(
+                    record.set_provider(Some(&provider.id));
+                    record.push_attempt(AttemptRecord::new(
                         &provider.id,
                         provider_attempt,
                         "success",
@@ -755,8 +781,8 @@ async fn process_turn(
                                         )
                                         .await;
                                 }
-                                record.provider_id = Some(provider.id.clone());
-                                record.attempts.push(AttemptRecord::new(
+                                record.set_provider(Some(&provider.id));
+                                record.push_attempt(AttemptRecord::new(
                                     &provider.id,
                                     provider_attempt,
                                     "success",
@@ -777,8 +803,8 @@ async fn process_turn(
                             }
                             apply_turn_capture(&mut record, &capture);
                         }
-                        record.provider_id = Some(provider.id.clone());
-                        record.attempts.push(AttemptRecord::new(
+                        record.set_provider(Some(&provider.id));
+                        record.push_attempt(AttemptRecord::new(
                             &provider.id,
                             provider_attempt,
                             "client_closed",
@@ -830,12 +856,17 @@ async fn process_turn(
                     };
                     let action = first_action(&config.rules, &facts);
                     if failure.emitted {
-                        let duration = long_failure_duration(&action);
-                        state
-                            .runtime
-                            .mark_long_failure(&provider.id, duration, failure.message.clone())
-                            .await;
-                        record.attempts.push(AttemptRecord::new(
+                        if let Some(duration_seconds) = long_failure_duration(&action) {
+                            state
+                                .runtime
+                                .mark_long_failure(
+                                    &provider.id,
+                                    duration_seconds,
+                                    failure.message.clone(),
+                                )
+                                .await;
+                        }
+                        record.push_attempt(AttemptRecord::new(
                             &provider.id,
                             provider_attempt,
                             "pass_through",
@@ -843,7 +874,7 @@ async fn process_turn(
                             Some(failure.kind),
                             failure.latency_ms,
                         ));
-                        record.provider_id = Some(provider.id.clone());
+                        record.set_provider(Some(&provider.id));
                         if let Some(capture) = failure.capture.take() {
                             apply_turn_capture(&mut record, &capture);
                         }
@@ -860,7 +891,7 @@ async fn process_turn(
                     match failure_disposition(&action, provider_attempt) {
                         FailureDisposition::Retry { interval } => {
                             state.runtime.provider_short_retry(&provider.id).await;
-                            record.attempts.push(AttemptRecord::new(
+                            record.push_attempt(AttemptRecord::new(
                                 &provider.id,
                                 provider_attempt,
                                 "short_retry",
@@ -868,10 +899,11 @@ async fn process_turn(
                                 Some(failure.kind),
                                 failure.latency_ms,
                             ));
+                            record.set_phase("retry_wait");
                             tokio::time::sleep(interval).await;
                         }
                         FailureDisposition::LongFailure { duration_seconds } => {
-                            record.attempts.push(AttemptRecord::new(
+                            record.push_attempt(AttemptRecord::new(
                                 &provider.id,
                                 provider_attempt,
                                 "long_failure",
@@ -888,8 +920,10 @@ async fn process_turn(
                             }
                             break;
                         }
-                        FailureDisposition::PassThrough { duration_seconds } => {
-                            record.attempts.push(AttemptRecord::new(
+                        FailureDisposition::PassThrough {
+                            long_failure_seconds,
+                        } => {
+                            record.push_attempt(AttemptRecord::new(
                                 &provider.id,
                                 provider_attempt,
                                 "pass_through",
@@ -897,15 +931,17 @@ async fn process_turn(
                                 Some(failure.kind),
                                 failure.latency_ms,
                             ));
-                            state
-                                .runtime
-                                .mark_long_failure(
-                                    &provider.id,
-                                    duration_seconds,
-                                    failure.message.clone(),
-                                )
-                                .await;
-                            record.provider_id = Some(provider.id.clone());
+                            if let Some(duration_seconds) = long_failure_seconds {
+                                state
+                                    .runtime
+                                    .mark_long_failure(
+                                        &provider.id,
+                                        duration_seconds,
+                                        failure.message.clone(),
+                                    )
+                                    .await;
+                            }
+                            record.set_provider(Some(&provider.id));
                             if let Some(capture) = failure.capture.take() {
                                 apply_turn_capture(&mut record, &capture);
                             }

@@ -96,6 +96,10 @@
   let loadingDebugRequestId = null
   let debugCaptureModalOpen = false
   let debugCapture = null
+  let inFlightModalOpen = false
+  let inFlightRequests = []
+  let loadingInFlight = false
+  let cancellingRequestId = null
   let ruleTemplate = 'transient'
   let debugMessageIndex = 0
 
@@ -251,12 +255,14 @@
     if (refreshRuntimePromise) return refreshRuntimePromise
     refreshRuntimePromise = (async () => {
       try {
-        const [nextStats, historyDelta, logDelta] = await Promise.all([
+        const [nextStats, historyDelta, logDelta, nextInFlight] = await Promise.all([
           api('/api/stats'),
           api(`/api/history/incremental?after_cursor=${historyCursor}`),
-          api(`/api/logs/incremental?after_cursor=${logCursor}`)
+          api(`/api/logs/incremental?after_cursor=${logCursor}`),
+          inFlightModalOpen ? api('/api/in-flight') : Promise.resolve(null)
         ])
         stats = nextStats
+        if (nextInFlight) inFlightRequests = nextInFlight
         const debugCaptureIds = new Set(historyDelta.debug_capture_ids)
         const historyDeltaIds = new Set(historyDelta.items.map((record) => record.id))
         const nextHistory = historyDelta.reset
@@ -704,7 +710,12 @@
   function changeRuleAction(rule, type) {
     if (type === 'short_failure') rule.action = { type, interval_seconds: 1, max_attempts: 3, long_failure_seconds: 300 }
     else if (type === 'long_failure') rule.action = { type, duration_seconds: 300 }
-    else rule.action = { type: 'pass_through', duration_seconds: 300 }
+    else rule.action = { type: 'pass_through', long_failure_seconds: null }
+    config = { ...config }
+  }
+
+  function togglePassThroughLongFailure(rule) {
+    rule.action.long_failure_seconds = rule.action.long_failure_seconds == null ? 300 : null
     config = { ...config }
   }
 
@@ -969,11 +980,57 @@
   }
 
   function attemptOutcomeLabel(outcome) {
-    return ({ success: '成功', client_closed: '客户端断开', short_retry: '短失败重试', long_failure: '长失败', pass_through: '透传' })[outcome] || outcome || '失败'
+    return ({ success: '成功', client_closed: '客户端断开', aborted: '任务取消', body_rejected: '请求体拒绝', short_retry: '短失败重试', long_failure: '长失败', pass_through: '透传' })[outcome] || outcome || '失败'
   }
 
   function toggleRequestDetails(requestId) {
     expandedRequestId = expandedRequestId === requestId ? null : requestId
+  }
+
+  async function openInFlightModal() {
+    inFlightModalOpen = true
+    loadingInFlight = true
+    try {
+      inFlightRequests = await api('/api/in-flight')
+    } catch (error) {
+      toast.error(error.message)
+    } finally {
+      loadingInFlight = false
+    }
+  }
+
+  async function cancelInFlightRequest(requestId) {
+    cancellingRequestId = requestId
+    try {
+      await api(`/api/in-flight/${requestId}/cancel`, { method: 'POST' })
+      inFlightRequests = inFlightRequests.map((request) => request.id === requestId
+        ? { ...request, cancel_requested: true }
+        : request)
+      toast.success(`已中断请求 #${requestId}`)
+      await refreshRuntime()
+      if (inFlightModalOpen) inFlightRequests = await api('/api/in-flight')
+    } catch (error) {
+      toast.error(error.message)
+    } finally {
+      cancellingRequestId = null
+    }
+  }
+
+  function inFlightTransportLabel(transport) {
+    return ({ http: 'HTTP', alpha_search: 'Alpha Search', websocket_passthrough: '透明 WS', websocket_managed: '托管 WS' })[transport] || transport || '未知'
+  }
+
+  function inFlightPhaseLabel(phase) {
+    return ({ accepted: '已接收', reading_body: '读取请求体', routing: '路由中', upstream_request: '等待上游', retry_wait: '等待重试', queued: '排队中', streaming: '传输中' })[phase] || phase || '处理中'
+  }
+
+  function formatElapsed(milliseconds) {
+    const seconds = Math.max(0, Math.floor((milliseconds || 0) / 1000))
+    if (seconds < 60) return `${seconds}s`
+    const minutes = Math.floor(seconds / 60)
+    const remainder = seconds % 60
+    if (minutes < 60) return `${minutes}m ${remainder}s`
+    return `${Math.floor(minutes / 60)}h ${minutes % 60}m`
   }
 
   async function openDebugMessages(request) {
@@ -1022,6 +1079,8 @@
       http_create_replay: 'HTTP Create 完整重放',
       http_responses_request: 'HTTP Responses 上游请求',
       http_alpha_search_request: 'HTTP Alpha Search 上游请求',
+      request_body_error: '客户端请求体错误',
+      task_cancelled: '请求任务取消',
       websocket_text: 'WebSocket Text',
       websocket_binary: 'WebSocket Binary',
       response: 'HTTP 响应',
@@ -1086,7 +1145,7 @@
       <div><span>请求</span><strong>{stats.gateway?.requests || 0}</strong></div>
       <div><span>成功</span><strong>{stats.gateway?.successes || 0}</strong></div>
       <div><span>失败</span><strong>{stats.gateway?.failures || 0}</strong></div>
-      <div><span>进行中</span><strong>{stats.gateway?.in_flight || 0}</strong></div>
+      <button class="in-flight-metric" aria-label="查看所有进行中请求" on:click={openInFlightModal}><span>进行中</span><strong>{stats.gateway?.in_flight || 0}</strong></button>
       <div class="token-metric" title={tokenUsageTitle(stats.gateway)}>
         <span>Token</span><strong>{formatTokens(stats.gateway?.total_tokens)}</strong>
         <small>入 {formatTokens(stats.gateway?.input_tokens)} · 出 {formatTokens(stats.gateway?.output_tokens)} · 缓 {formatTokens(stats.gateway?.cached_tokens)} · 思 {formatTokens(stats.gateway?.reasoning_tokens)}{#if stats.gateway?.usage_missing_requests} · 缺 {formatTokens(stats.gateway.usage_missing_requests)}{/if}</small>
@@ -1154,7 +1213,7 @@
       </div>
     {:else if activeTab === 'rules'}
       <section class="section-head">
-        <div><h2>有序失败规则</h2><p>从上到下首条命中生效；透传错误同时将提供商标记为长失败。</p></div>
+        <div><h2>有序失败规则</h2><p>从上到下首条命中生效；未命中时仅透传错误。</p></div>
         <div class="head-actions"><select class="rule-template-select" bind:value={ruleTemplate} aria-label="新建规则模板"><option value="transient">常见瞬时错误</option><option value="overloaded">服务过载</option><option value="rate_limit">请求限流</option><option value="server_error">HTTP 服务端错误</option><option value="blank">空白规则</option></select><button class="quiet compact" on:click={addRule}>添加规则</button><button class="primary compact" on:click={() => saveConfig('规则已保存')}>保存规则</button></div>
       </section>
       <div class="rule-list">
@@ -1172,22 +1231,30 @@
                 <select value={rule.action.type} on:change={(event) => changeRuleAction(rule, event.currentTarget.value)}>
                   <option value="short_failure">短失败：固定间隔重试</option>
                   <option value="long_failure">长失败：切换下一位</option>
-                  <option value="pass_through">透传错误并标记长失败</option>
+                  <option value="pass_through">透传错误</option>
                 </select>
               </label>
               {#if rule.action.type === 'short_failure'}
                 <label>间隔秒数<input type="number" min="0.001" step="1" bind:value={rule.action.interval_seconds} /></label>
                 <label>最大尝试次数<input type="number" min="1" bind:value={rule.action.max_attempts} /></label>
                 <label>升级长失败秒数<input type="number" min="1" bind:value={rule.action.long_failure_seconds} /></label>
-              {:else if rule.action.type === 'long_failure' || rule.action.type === 'pass_through'}
+              {:else if rule.action.type === 'long_failure'}
                 <label>长失败秒数<input type="number" min="1" bind:value={rule.action.duration_seconds} /></label>
+              {:else}
+                <div class="action-switch">
+                  <span>标记长失败</span>
+                  <button type="button" class:checked={rule.action.long_failure_seconds != null} class="switch" aria-label="透传后标记长失败" aria-pressed={rule.action.long_failure_seconds != null} on:click={() => togglePassThroughLongFailure(rule)}><span></span></button>
+                </div>
+                {#if rule.action.long_failure_seconds != null}
+                  <label>长失败秒数<input type="number" min="1" bind:value={rule.action.long_failure_seconds} /></label>
+                {/if}
               {/if}
             </div>
             <div class="condition-title">匹配条件</div>
             <ConditionEditor condition={rule.when} onChange={(next) => { rule.when = next; config = { ...config } }} />
           </article>
         {:else}
-          <div class="empty rule-empty">没有显式规则时，错误会透传，并将当前提供商标记为长失败。</div>
+          <div class="empty rule-empty">没有显式规则时，错误只会透传，不会标记提供商长失败。</div>
         {/each}
       </div>
     {:else if activeTab === 'requests'}
@@ -1225,7 +1292,7 @@
                   {#each request.attempts || [] as attempt, index}
                     <div class="attempt-item">
                       <span class="attempt-index">#{index + 1}</span>
-                      <strong>{providerNameById[attempt.provider_id] || '已删除提供商'}</strong>
+                      <strong>{attempt.provider_id ? (providerNameById[attempt.provider_id] || '已删除提供商') : '代理入口'}</strong>
                       <span class:success={attempt.outcome === 'success'} class:neutral={attempt.outcome === 'client_closed'} class:failure={!['success', 'client_closed'].includes(attempt.outcome)} class="attempt-outcome">{attemptOutcomeLabel(attempt.outcome)}</span>
                       <code>{attempt.status ? `HTTP ${attempt.status}` : attempt.error_kind || '—'}</code>
                       <span class="muted">{attempt.latency_ms} ms</span>
@@ -1268,7 +1335,7 @@
             <label>监听地址<input bind:value={settings.server.listen} /></label>
             <label>Web 静态目录<input bind:value={settings.server.web_dir} /></label>
             <label>最大请求体字节数<input type="number" min="1" bind:value={settings.server.max_request_body_bytes} /></label>
-            <p class="hint">监听地址、静态目录和请求体上限修改后需要重启。</p>
+            <p class="hint">请求体上限保存后立即生效；监听地址和静态目录修改后需要重启。</p>
           </section>
 
           <section class="settings-card">
@@ -1560,6 +1627,49 @@ extractor.errorAt</pre>
         {:else}
           <button class="primary modal-action icon-text-button" disabled={!providerJsonText.trim()} on:click={downloadProviderJson}><Download size={15} />下载 JSON</button>
         {/if}
+      </footer>
+    </dialog>
+  {/if}
+
+  {#if inFlightModalOpen}
+    <button class="modal-backdrop" aria-label="关闭进行中请求弹窗" on:click={() => inFlightModalOpen = false}></button>
+    <dialog open class="in-flight-modal" aria-labelledby="in-flight-title">
+      <header class="json-modal-head">
+        <div>
+          <h2 id="in-flight-title">进行中请求</h2>
+          <span>{inFlightRequests.length} 个活动请求</span>
+        </div>
+        <button class="icon" aria-label="关闭进行中请求弹窗" on:click={() => inFlightModalOpen = false}><X size={20} /></button>
+      </header>
+      <div class="in-flight-list">
+        {#if loadingInFlight}
+          <div class="empty"><LoaderCircle class="spin-icon" size={18} />正在读取…</div>
+        {:else}
+          {#each inFlightRequests as request (request.id)}
+            <div class="in-flight-row">
+              <div class="in-flight-id"><strong>#{request.id}</strong><span>{inFlightTransportLabel(request.transport)}</span></div>
+              <div class="in-flight-main">
+                <strong>{request.model || '未识别模型'}</strong>
+                <span>{inFlightPhaseLabel(request.current_attempt?.phase || request.phase)} · {providerNameById[request.current_attempt?.provider_id || request.provider_id] || request.current_attempt?.provider_id || request.provider_id || '尚未选择提供商'}</span>
+              </div>
+              <div class="in-flight-attempt">
+                <span>上游调用</span>
+                <strong>{request.current_attempt ? `#${request.current_attempt.attempt}` : '—'}</strong>
+                {#if request.completed_attempts}<small>已完成 {request.completed_attempts}</small>{/if}
+              </div>
+              <div class="in-flight-elapsed"><span>持续</span><strong>{formatElapsed(request.elapsed_ms)}</strong></div>
+              <button class="danger-button compact icon-text-button" disabled={request.cancel_requested || cancellingRequestId === request.id} on:click={() => cancelInFlightRequest(request.id)}>
+                {#if cancellingRequestId === request.id}<LoaderCircle class="spin-icon" size={15} />{:else}<X size={15} />{/if}
+                {request.cancel_requested ? '中断中' : '中断'}
+              </button>
+            </div>
+          {:else}
+            <div class="empty">当前没有进行中的请求</div>
+          {/each}
+        {/if}
+      </div>
+      <footer class="in-flight-modal-foot">
+        <button class="quiet modal-action" on:click={() => inFlightModalOpen = false}>关闭</button>
       </footer>
     </dialog>
   {/if}

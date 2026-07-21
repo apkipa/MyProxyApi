@@ -11,7 +11,7 @@ use crate::state::{
     ProviderSnapshot,
 };
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
@@ -232,17 +232,38 @@ pub async fn login() -> Response {
 pub async fn management_auth_guard(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let client_ip = management_auth::client_ip(peer, request.headers());
     let provided = provided_management_key(request.headers()).map(str::to_owned);
-    let expected = state.config.read().await.management.key.clone();
+    let (expected, max_request_body_bytes) = {
+        let config = state.config.read().await;
+        (
+            config.management.key.clone(),
+            config.server.max_request_body_bytes,
+        )
+    };
     match state
         .management_auth
         .authenticate(client_ip, provided.as_deref(), &expected)
     {
-        AuthResult::Allowed => next.run(request).await,
+        AuthResult::Allowed => {
+            let method = request.method().clone();
+            let path = request.uri().path().to_owned();
+            DefaultBodyLimit::max(max_request_body_bytes).apply(&mut request);
+            let response = next.run(request).await;
+            if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                tracing::warn!(
+                    %client_ip,
+                    %method,
+                    %path,
+                    max_request_body_bytes,
+                    "management request body exceeds configured limit"
+                );
+            }
+            response
+        }
         AuthResult::Invalid => {
             tracing::warn!(%client_ip, "management authentication failed");
             api_error(StatusCode::UNAUTHORIZED, "管理密钥无效".to_owned())
@@ -344,6 +365,7 @@ pub async fn put_config(State(state): State<AppState>, Json(input): Json<ConfigI
         rules: input.rules,
         providers,
     };
+    let providers_changed = previous.providers != next.providers;
     if let Err(error) = next.validate() {
         return api_error(StatusCode::BAD_REQUEST, error);
     }
@@ -363,7 +385,9 @@ pub async fn put_config(State(state): State<AppState>, Json(input): Json<ConfigI
     state.runtime.set_log_limit(next.log_limit);
     *state.clients.write().await = clients;
     *state.config.write().await = next.clone();
-    crate::priority::recompute_all(&state).await;
+    if providers_changed {
+        crate::priority::recompute_all(&state).await;
+    }
     model_catalog::spawn_incremental_refresh(state.clone(), previous.clone(), next.clone());
     extractor::spawn_incremental_refresh(state.clone(), previous, next.clone());
     Json(config_view(&next)).into_response()
@@ -549,6 +573,23 @@ pub async fn get_stats(State(state): State<AppState>) -> Response {
 
 pub async fn get_history(State(state): State<AppState>) -> Response {
     Json(state.runtime.history().await).into_response()
+}
+
+pub async fn get_in_flight(State(state): State<AppState>) -> Response {
+    Json(state.runtime.in_flight_requests().await).into_response()
+}
+
+pub async fn cancel_in_flight(State(state): State<AppState>, Path(id): Path<u64>) -> Response {
+    match state.runtime.cancel_request(id).await {
+        Some(requested) => Json(json!({
+            "ok": true,
+            "request_id": id,
+            "cancel_requested": true,
+            "already_requested": !requested
+        }))
+        .into_response(),
+        None => api_error(StatusCode::NOT_FOUND, "该请求已结束或不存在".to_owned()),
+    }
 }
 
 #[derive(Deserialize)]

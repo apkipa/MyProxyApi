@@ -4,6 +4,7 @@ use crate::extractor::{ExtractedInfo, ExtractorSnapshot};
 use crate::management_auth::ManagementAuthLimiter;
 use crate::model_catalog::ModelCatalogStore;
 use crate::usage::TokenUsage;
+use futures_util::future::AbortHandle;
 use reqwest::header::HeaderMap;
 use reqwest::redirect::Policy;
 use reqwest::{Client, ClientBuilder};
@@ -89,7 +90,7 @@ struct RuntimeData {
     recent: RecentStatistics,
     providers: HashMap<String, ProviderRuntime>,
     sessions: HashMap<String, SessionEntry>,
-    active_requests: HashSet<u64>,
+    active_requests: HashMap<u64, Arc<LiveRequestEntry>>,
     history: VecDeque<RequestRecord>,
     debug_captures: VecDeque<Arc<DebugCapture>>,
     next_request_id: u64,
@@ -295,6 +296,264 @@ pub struct RuntimeSnapshot {
     pub providers: HashMap<String, ProviderSnapshot>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct InFlightRequestSnapshot {
+    pub id: u64,
+    pub started_at: u64,
+    pub elapsed_ms: u64,
+    pub transport: String,
+    pub model: String,
+    pub stream: bool,
+    pub provider_id: Option<String>,
+    pub phase: String,
+    pub current_attempt: Option<InFlightAttemptSnapshot>,
+    pub completed_attempts: usize,
+    pub cancel_requested: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct InFlightAttemptSnapshot {
+    pub provider_id: String,
+    pub attempt: u32,
+    pub phase: String,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug)]
+struct LiveRequestEntry {
+    state: StdMutex<LiveRequest>,
+    control: StdMutex<LiveRequestControl>,
+}
+
+#[derive(Debug)]
+struct LiveRequestControl {
+    abort_handle: AbortHandle,
+    cancel_requested: bool,
+    finished: bool,
+}
+
+#[derive(Debug)]
+struct LiveRequest {
+    id: u64,
+    started_at: u64,
+    started: Instant,
+    transport: String,
+    model: String,
+    stream: bool,
+    provider_id: Option<String>,
+    phase: String,
+    current_attempt: Option<LiveAttempt>,
+    completed_attempts: Vec<AttemptRecord>,
+    usage: TokenUsage,
+    usage_expected: bool,
+    debug_capture_max_bytes: Option<usize>,
+}
+
+#[derive(Debug)]
+struct LiveAttempt {
+    provider_id: String,
+    attempt: u32,
+    phase: String,
+    started: Instant,
+}
+
+impl LiveRequestEntry {
+    fn lock(&self) -> std::sync::MutexGuard<'_, LiveRequest> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn set_abort_handle(&self, handle: AbortHandle) {
+        let mut control = self
+            .control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if control.cancel_requested && !control.finished {
+            handle.abort();
+        } else if !control.finished {
+            control.abort_handle = handle;
+        }
+    }
+
+    fn request_cancel(&self) -> Option<bool> {
+        let mut control = self
+            .control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if control.finished {
+            return None;
+        }
+        let already_requested = control.cancel_requested;
+        control.cancel_requested = true;
+        let handle = control.abort_handle.clone();
+        drop(control);
+        handle.abort();
+        Some(!already_requested)
+    }
+
+    fn begin_finish(&self) -> bool {
+        let mut control = self
+            .control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if control.cancel_requested || control.finished {
+            return false;
+        }
+        control.finished = true;
+        true
+    }
+
+    fn begin_abandon(&self) -> bool {
+        let mut control = self
+            .control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if control.finished {
+            return false;
+        }
+        control.finished = true;
+        true
+    }
+
+    fn snapshot(&self) -> InFlightRequestSnapshot {
+        let state = self.lock();
+        let cancel_requested = self
+            .control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .cancel_requested;
+        InFlightRequestSnapshot {
+            id: state.id,
+            started_at: state.started_at,
+            elapsed_ms: state
+                .started
+                .elapsed()
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64,
+            transport: state.transport.clone(),
+            model: state.model.clone(),
+            stream: state.stream,
+            provider_id: state.provider_id.clone(),
+            phase: state.phase.clone(),
+            current_attempt: state.current_attempt.as_ref().map(|attempt| {
+                InFlightAttemptSnapshot {
+                    provider_id: attempt.provider_id.clone(),
+                    attempt: attempt.attempt,
+                    phase: attempt.phase.clone(),
+                    elapsed_ms: attempt
+                        .started
+                        .elapsed()
+                        .as_millis()
+                        .min(u128::from(u64::MAX)) as u64,
+                }
+            }),
+            completed_attempts: state.completed_attempts.len(),
+            cancel_requested,
+        }
+    }
+
+    fn update_metadata(&self, model: &str, stream: bool) {
+        let mut state = self.lock();
+        state.model = model.to_owned();
+        state.stream = stream;
+    }
+
+    fn set_provider(&self, provider_id: Option<&str>) {
+        self.lock().provider_id = provider_id.map(str::to_owned);
+    }
+
+    pub fn set_phase(&self, phase: &str) {
+        let mut state = self.lock();
+        state.phase = phase.to_owned();
+        if let Some(attempt) = state.current_attempt.as_mut() {
+            attempt.phase = phase.to_owned();
+        }
+    }
+
+    fn begin_attempt(&self, provider_id: &str, attempt: u32, phase: &str) {
+        let mut state = self.lock();
+        state.provider_id = Some(provider_id.to_owned());
+        state.phase = phase.to_owned();
+        state.current_attempt = Some(LiveAttempt {
+            provider_id: provider_id.to_owned(),
+            attempt,
+            phase: phase.to_owned(),
+            started: Instant::now(),
+        });
+    }
+
+    fn complete_attempt(&self, attempt: AttemptRecord) {
+        let mut state = self.lock();
+        if state.current_attempt.as_ref().is_some_and(|current| {
+            current.provider_id == attempt.provider_id && current.attempt == attempt.attempt
+        }) {
+            state.current_attempt = None;
+        }
+        state.completed_attempts.push(attempt);
+        state.phase = "routing".to_owned();
+    }
+
+    fn update_usage(&self, usage: &TokenUsage) {
+        let mut state = self.lock();
+        state.usage = *usage;
+    }
+
+    fn abandoned_record(&self, reason: &str) -> RequestRecord {
+        let state = self.lock();
+        let mut attempts = state.completed_attempts.clone();
+        if let Some(current) = state.current_attempt.as_ref() {
+            attempts.push(AttemptRecord::new(
+                &current.provider_id,
+                current.attempt,
+                "aborted",
+                None,
+                Some(reason),
+                current
+                    .started
+                    .elapsed()
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64,
+            ));
+        }
+        let mut debug_capture = state
+            .debug_capture_max_bytes
+            .map(|max_bytes| DebugCaptureBuilder::new(state.id, &state.transport, max_bytes));
+        if let Some(capture) = debug_capture.as_mut() {
+            capture.push_bytes(
+                "proxy_internal",
+                "task_cancelled",
+                state.provider_id.as_deref(),
+                Some(499),
+                Some("text/plain"),
+                "请求任务在完成前被取消".as_bytes(),
+            );
+        }
+        RequestRecord {
+            id: state.id,
+            history_sequence: 0,
+            started_at: state.started_at,
+            finished_at: now_unix(),
+            model: state.model.clone(),
+            stream: state.stream,
+            provider_id: state.provider_id.clone(),
+            status: 499,
+            success: false,
+            debug_capture_available: false,
+            usage_reported: state.usage.reported,
+            usage_expected: state.usage_expected,
+            input_tokens: state.usage.input_tokens,
+            output_tokens: state.usage.output_tokens,
+            reasoning_tokens: state.usage.reasoning_tokens,
+            cached_tokens: state.usage.cached_tokens,
+            cache_read_tokens: state.usage.cache_read_tokens,
+            cache_creation_tokens: state.usage.cache_creation_tokens,
+            total_tokens: state.usage.total_tokens,
+            attempts,
+            debug_capture,
+            request_guard: None,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct RequestRecord {
     pub id: u64,
@@ -329,8 +588,8 @@ pub struct RequestRecord {
 pub struct RequestGuard {
     runtime: Arc<RuntimeStore>,
     request_id: u64,
-    started_at: u64,
     history_limit: usize,
+    entry: Arc<LiveRequestEntry>,
     completed: bool,
 }
 
@@ -339,8 +598,40 @@ impl RequestGuard {
         self.request_id
     }
 
+    fn replace_abort_handle(&self, handle: AbortHandle) {
+        self.entry.set_abort_handle(handle);
+    }
+
+    fn update_metadata(&self, model: &str, stream: bool) {
+        self.entry.update_metadata(model, stream);
+    }
+
+    fn set_provider(&self, provider_id: Option<&str>) {
+        self.entry.set_provider(provider_id);
+    }
+
+    pub fn set_phase(&self, phase: &str) {
+        self.entry.set_phase(phase);
+    }
+
+    fn begin_attempt(&self, provider_id: &str, attempt: u32, phase: &str) {
+        self.entry.begin_attempt(provider_id, attempt, phase);
+    }
+
+    fn complete_attempt(&self, attempt: AttemptRecord) {
+        self.entry.complete_attempt(attempt);
+    }
+
+    fn update_usage(&self, usage: &TokenUsage) {
+        self.entry.update_usage(usage);
+    }
+
     fn complete(&mut self) {
         self.completed = true;
+    }
+
+    fn begin_finish(&self) -> bool {
+        self.entry.begin_finish()
     }
 }
 
@@ -351,12 +642,12 @@ impl Drop for RequestGuard {
         }
         let runtime = Arc::clone(&self.runtime);
         let request_id = self.request_id;
-        let started_at = self.started_at;
         let history_limit = self.history_limit;
+        let entry = Arc::clone(&self.entry);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 runtime
-                    .abandon_request(request_id, started_at, history_limit)
+                    .abandon_request(request_id, history_limit, entry)
                     .await;
             });
         }
@@ -429,6 +720,49 @@ impl RequestRecord {
         self.cache_read_tokens = usage.cache_read_tokens;
         self.cache_creation_tokens = usage.cache_creation_tokens;
         self.total_tokens = usage.total_tokens;
+        if let Some(guard) = self.request_guard.as_ref() {
+            guard.update_usage(usage);
+        }
+    }
+
+    pub fn set_metadata(&mut self, model: &str, stream: bool) {
+        self.model = model.to_owned();
+        self.stream = stream;
+        if let Some(guard) = self.request_guard.as_ref() {
+            guard.update_metadata(model, stream);
+        }
+    }
+
+    pub fn replace_abort_handle(&self, handle: AbortHandle) {
+        if let Some(guard) = self.request_guard.as_ref() {
+            guard.replace_abort_handle(handle);
+        }
+    }
+
+    pub fn set_provider(&mut self, provider_id: Option<&str>) {
+        self.provider_id = provider_id.map(str::to_owned);
+        if let Some(guard) = self.request_guard.as_ref() {
+            guard.set_provider(provider_id);
+        }
+    }
+
+    pub fn set_phase(&self, phase: &str) {
+        if let Some(guard) = self.request_guard.as_ref() {
+            guard.set_phase(phase);
+        }
+    }
+
+    pub fn begin_attempt(&self, provider_id: &str, attempt: u32, phase: &str) {
+        if let Some(guard) = self.request_guard.as_ref() {
+            guard.begin_attempt(provider_id, attempt, phase);
+        }
+    }
+
+    pub fn push_attempt(&mut self, attempt: AttemptRecord) {
+        if let Some(guard) = self.request_guard.as_ref() {
+            guard.complete_attempt(attempt.clone());
+        }
+        self.attempts.push(attempt);
     }
 }
 
@@ -526,7 +860,7 @@ impl RuntimeStore {
                 recent: RecentStatistics::default(),
                 providers: HashMap::new(),
                 sessions: HashMap::new(),
-                active_requests: HashSet::new(),
+                active_requests: HashMap::new(),
                 history: VecDeque::new(),
                 debug_captures: VecDeque::new(),
                 next_request_id: 1,
@@ -554,24 +888,75 @@ impl RuntimeStore {
         }
     }
 
-    pub async fn begin_request(self: &Arc<Self>, history_limit: usize) -> RequestGuard {
+    pub async fn begin_request_with_context(
+        self: &Arc<Self>,
+        history_limit: usize,
+        transport: &str,
+        model: &str,
+        stream: bool,
+        debug_capture_max_bytes: Option<usize>,
+        abort_handle: AbortHandle,
+    ) -> RequestGuard {
         let mut inner = self.inner.write().await;
         let id = inner.next_request_id;
+        let started_at = now_unix();
+        let entry = Arc::new(LiveRequestEntry {
+            state: StdMutex::new(LiveRequest {
+                id,
+                started_at,
+                started: Instant::now(),
+                transport: transport.to_owned(),
+                model: model.to_owned(),
+                stream,
+                provider_id: None,
+                phase: "accepted".to_owned(),
+                current_attempt: None,
+                completed_attempts: Vec::new(),
+                usage: TokenUsage::default(),
+                usage_expected: transport != "alpha_search",
+                debug_capture_max_bytes,
+            }),
+            control: StdMutex::new(LiveRequestControl {
+                abort_handle,
+                cancel_requested: false,
+                finished: false,
+            }),
+        });
         inner.next_request_id = inner.next_request_id.saturating_add(1);
         inner.gateway.requests += 1;
         inner.gateway.in_flight += 1;
-        inner.active_requests.insert(id);
+        inner.active_requests.insert(id, Arc::clone(&entry));
         RequestGuard {
             runtime: Arc::clone(self),
             request_id: id,
-            started_at: now_unix(),
             history_limit,
+            entry,
             completed: false,
         }
     }
 
+    pub async fn in_flight_requests(&self) -> Vec<InFlightRequestSnapshot> {
+        let entries = {
+            let inner = self.inner.read().await;
+            inner.active_requests.values().cloned().collect::<Vec<_>>()
+        };
+        let mut requests = entries
+            .into_iter()
+            .map(|entry| entry.snapshot())
+            .collect::<Vec<_>>();
+        requests.sort_by_key(|request| (request.started_at, request.id));
+        requests
+    }
+
+    pub async fn cancel_request(&self, request_id: u64) -> Option<bool> {
+        let entry = {
+            let inner = self.inner.read().await;
+            inner.active_requests.get(&request_id).cloned()
+        }?;
+        entry.request_cancel()
+    }
+
     pub async fn finish_request(&self, mut record: RequestRecord, history_limit: usize) {
-        let mut request_guard = record.request_guard.take();
         let debug_builder = record.debug_capture.take();
         let debug_capture = if self.debug_capture_enabled.load(Ordering::Relaxed)
             && self.debug_capture_limit.load(Ordering::Relaxed) > 0
@@ -581,15 +966,25 @@ impl RuntimeStore {
             None
         };
         let mut inner = self.inner.write().await;
-        if !inner.active_requests.remove(&record.id) {
-            if let Some(guard) = request_guard.as_mut() {
-                guard.complete();
-            }
+        if record
+            .request_guard
+            .as_ref()
+            .is_some_and(|guard| !guard.begin_finish())
+        {
+            drop(inner);
             return;
         }
-        if let Some(guard) = request_guard.as_mut() {
+        if inner.active_requests.remove(&record.id).is_none() {
+            if let Some(guard) = record.request_guard.as_mut() {
+                guard.complete();
+            }
+            record.request_guard.take();
+            return;
+        }
+        if let Some(guard) = record.request_guard.as_mut() {
             guard.complete();
         }
+        record.request_guard.take();
         let debug_capture = if self.debug_capture_enabled.load(Ordering::Relaxed)
             && self.debug_capture_limit.load(Ordering::Relaxed) > 0
         {
@@ -681,7 +1076,9 @@ impl RuntimeStore {
             inner.recent.gateway.record(finished_at, record.success);
         }
         for attempt in &record.attempts {
-            if attempt.outcome == "client_closed" {
+            if matches!(attempt.outcome.as_str(), "client_closed" | "aborted")
+                || attempt.provider_id.is_empty()
+            {
                 continue;
             }
             inner
@@ -723,59 +1120,44 @@ impl RuntimeStore {
         }
     }
 
-    async fn abandon_request(&self, request_id: u64, started_at: u64, history_limit: usize) {
-        let mut inner = self.inner.write().await;
-        if !inner.active_requests.remove(&request_id) {
-            return;
-        }
-        let finished_at = now_unix();
-        inner.gateway.in_flight = inner.gateway.in_flight.saturating_sub(1);
-        inner.gateway.failures = inner.gateway.failures.saturating_add(1);
-        inner.recent.gateway.record(finished_at, false);
-        if history_limit == 0 {
-            return;
-        }
-        let history_sequence = inner.next_history_sequence;
-        inner.next_history_sequence = inner.next_history_sequence.saturating_add(1);
-        let record = RequestRecord {
-            id: request_id,
-            history_sequence,
-            started_at,
-            finished_at,
-            model: String::new(),
-            stream: false,
-            provider_id: None,
-            status: 499,
-            success: false,
-            debug_capture_available: false,
-            usage_reported: false,
-            usage_expected: false,
-            input_tokens: 0,
-            output_tokens: 0,
-            reasoning_tokens: 0,
-            cached_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            total_tokens: 0,
-            attempts: vec![AttemptRecord::new(
-                "",
-                0,
-                "aborted",
-                None,
-                Some("task_cancelled"),
-                0,
-            )],
-            debug_capture: None,
-            request_guard: None,
+    async fn abandon_request(
+        &self,
+        request_id: u64,
+        history_limit: usize,
+        entry: Arc<LiveRequestEntry>,
+    ) {
+        let is_active = {
+            let inner = self.inner.read().await;
+            inner
+                .active_requests
+                .get(&request_id)
+                .is_some_and(|active| Arc::ptr_eq(active, &entry))
         };
-        inner.history.push_front(record);
-        while inner.history.len() > history_limit {
-            if let Some(removed) = inner.history.pop_back() {
-                inner
-                    .debug_captures
-                    .retain(|capture| capture.request_id != removed.id);
-            }
+        if !is_active {
+            return;
         }
+        if !entry.begin_abandon() {
+            return;
+        }
+        let cancel_requested = entry
+            .control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .cancel_requested;
+        let reason = if cancel_requested {
+            "cancelled_by_admin"
+        } else {
+            "task_cancelled"
+        };
+        let record = entry.abandoned_record(reason);
+        tracing::warn!(
+            request_id,
+            model = %record.model,
+            provider = record.provider_id.as_deref().unwrap_or(""),
+            cancel_requested,
+            "request task cancelled before completion"
+        );
+        self.finish_request(record, history_limit).await;
     }
 
     pub async fn provider_available(&self, id: &str) -> bool {

@@ -16,6 +16,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bytes::Bytes;
+use futures_util::future::{AbortHandle, Abortable};
 use futures_util::SinkExt;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -67,19 +68,38 @@ pub async fn responses(
     };
     let query = uri.query().map(str::to_owned);
     let managed = config.websocket.managed;
-    tokio::spawn(async move {
-        match socket.await {
-            Ok(socket) => {
-                if managed {
-                    crate::managed_websocket::handle(socket, state, headers, query, protocols)
+    let (connection_abort, connection_registration) = AbortHandle::new_pair();
+    tokio::spawn(Abortable::new(
+        async move {
+            match socket.await {
+                Ok(socket) => {
+                    if managed {
+                        crate::managed_websocket::handle(
+                            socket,
+                            state,
+                            headers,
+                            query,
+                            protocols,
+                            connection_abort,
+                        )
                         .await;
-                } else {
-                    handle_passthrough_socket(socket, state, headers, query, protocols).await;
+                    } else {
+                        handle_passthrough_socket(
+                            socket,
+                            state,
+                            headers,
+                            query,
+                            protocols,
+                            connection_abort,
+                        )
+                        .await;
+                    }
                 }
+                Err(error) => tracing::warn!(%error, "downstream websocket upgrade failed"),
             }
-            Err(error) => tracing::warn!(%error, "downstream websocket upgrade failed"),
-        }
-    });
+        },
+        connection_registration,
+    ));
     response.into_response()
 }
 
@@ -89,6 +109,7 @@ async fn handle_passthrough_socket(
     headers: HeaderMap,
     query: Option<String>,
     protocols: Vec<String>,
+    connection_abort: AbortHandle,
 ) {
     let first_message = loop {
         match downstream.next_frame().await {
@@ -128,11 +149,25 @@ async fn handle_passthrough_socket(
         .sticky_provider(&session_keys, config.session_affinity.ttl_seconds)
         .await;
     let candidates = ranked_candidates(&state, &config, &model, sticky.as_deref(), true).await;
-    let request_guard = state.runtime.begin_request(config.history_limit).await;
+    let request_guard = state
+        .runtime
+        .begin_request_with_context(
+            config.history_limit,
+            "websocket_passthrough",
+            &model,
+            true,
+            config
+                .debug
+                .capture_messages
+                .then_some(config.debug.max_bytes_per_request),
+            connection_abort.clone(),
+        )
+        .await;
     let request_id = request_guard.request_id();
     let mut active_record = Some(passthrough_record(
         request_id,
         &model,
+        None,
         &config,
         &first_message,
         request_guard,
@@ -165,6 +200,10 @@ async fn handle_passthrough_socket(
         loop {
             provider_attempt += 1;
             total_attempts += 1;
+            if let Some(record) = active_record.as_mut() {
+                record.set_provider(Some(&provider.id));
+                record.begin_attempt(&provider.id, provider_attempt, "upstream_request");
+            }
             state.runtime.provider_attempt(&provider.id).await;
             state
                 .runtime
@@ -211,6 +250,7 @@ async fn handle_passthrough_socket(
                                     provider_attempt,
                                     &mut active_record,
                                     started,
+                                    &connection_abort,
                                 )
                                 .await
                             }
@@ -292,12 +332,17 @@ async fn handle_passthrough_socket(
                     let action = first_action(&config.rules, &facts);
 
                     if !failure.replayable {
-                        let duration = long_failure_duration(&action);
-                        state
-                            .runtime
-                            .mark_long_failure(&provider.id, duration, failure.message.clone())
-                            .await;
-                        record.attempts.push(AttemptRecord::new(
+                        if let Some(duration_seconds) = long_failure_duration(&action) {
+                            state
+                                .runtime
+                                .mark_long_failure(
+                                    &provider.id,
+                                    duration_seconds,
+                                    failure.message.clone(),
+                                )
+                                .await;
+                        }
+                        record.push_attempt(AttemptRecord::new(
                             &provider.id,
                             failure_attempt,
                             "pass_through",
@@ -305,7 +350,7 @@ async fn handle_passthrough_socket(
                             Some(failure.kind),
                             failure.latency_ms,
                         ));
-                        record.provider_id = Some(provider.id.clone());
+                        record.set_provider(Some(&provider.id));
                         apply_capture(&mut record, &capture);
                         send_attempt_failure(&mut downstream, &mut failure).await;
                         record.finished_at = now_unix();
@@ -321,7 +366,7 @@ async fn handle_passthrough_socket(
                     match failure_disposition(&action, failure_attempt) {
                         FailureDisposition::Retry { interval } => {
                             state.runtime.provider_short_retry(&provider.id).await;
-                            record.attempts.push(AttemptRecord::new(
+                            record.push_attempt(AttemptRecord::new(
                                 &provider.id,
                                 failure_attempt,
                                 "short_retry",
@@ -329,12 +374,13 @@ async fn handle_passthrough_socket(
                                 Some(failure.kind),
                                 failure.latency_ms,
                             ));
+                            record.set_phase("retry_wait");
                             active_record = Some(record);
                             tokio::time::sleep(interval).await;
                             continue;
                         }
                         FailureDisposition::LongFailure { duration_seconds } => {
-                            record.attempts.push(AttemptRecord::new(
+                            record.push_attempt(AttemptRecord::new(
                                 &provider.id,
                                 failure_attempt,
                                 "long_failure",
@@ -349,8 +395,10 @@ async fn handle_passthrough_socket(
                             active_record = Some(record);
                             break;
                         }
-                        FailureDisposition::PassThrough { duration_seconds } => {
-                            record.attempts.push(AttemptRecord::new(
+                        FailureDisposition::PassThrough {
+                            long_failure_seconds,
+                        } => {
+                            record.push_attempt(AttemptRecord::new(
                                 &provider.id,
                                 failure_attempt,
                                 "pass_through",
@@ -358,15 +406,17 @@ async fn handle_passthrough_socket(
                                 Some(failure.kind),
                                 failure.latency_ms,
                             ));
-                            state
-                                .runtime
-                                .mark_long_failure(
-                                    &provider.id,
-                                    duration_seconds,
-                                    failure.message.clone(),
-                                )
-                                .await;
-                            record.provider_id = Some(provider.id.clone());
+                            if let Some(duration_seconds) = long_failure_seconds {
+                                state
+                                    .runtime
+                                    .mark_long_failure(
+                                        &provider.id,
+                                        duration_seconds,
+                                        failure.message.clone(),
+                                    )
+                                    .await;
+                            }
+                            record.set_provider(Some(&provider.id));
                             apply_capture(&mut record, &capture);
                             send_attempt_failure(&mut downstream, &mut failure).await;
                             record.finished_at = now_unix();
@@ -473,6 +523,7 @@ async fn relay(
     initial_attempt: u32,
     active_record: &mut Option<RequestRecord>,
     initial_started: Instant,
+    connection_abort: &AbortHandle,
 ) -> AttemptOutcome {
     let mut active_capture = WebSocketCapture::default();
     let mut active_session_keys = initial_session_keys.to_vec();
@@ -617,8 +668,20 @@ async fn relay(
                                         .unwrap_or(&current_model)
                                         .to_owned();
                                     current_model = requested_model.clone();
-                                    let request_guard =
-                                        state.runtime.begin_request(config.history_limit).await;
+                                    let request_guard = state
+                                        .runtime
+                                        .begin_request_with_context(
+                                            config.history_limit,
+                                            "websocket_passthrough",
+                                            &requested_model,
+                                            true,
+                                            config
+                                                .debug
+                                                .capture_messages
+                                                .then_some(config.debug.max_bytes_per_request),
+                                            connection_abort.clone(),
+                                        )
+                                        .await;
                                     let request_id = request_guard.request_id();
                                     state.runtime.provider_attempt(&provider.id).await;
                                     let turn_session_keys =
@@ -636,6 +699,7 @@ async fn relay(
                                         record: passthrough_record(
                                             request_id,
                                             &requested_model,
+                                            Some(&provider.id),
                                             config,
                                             &message,
                                             request_guard,
@@ -647,6 +711,7 @@ async fn relay(
                                             + Duration::from_secs(provider.timeout_seconds),
                                         queued_bytes: message.payload().len(),
                                     };
+                                    turn.record.begin_attempt(&provider.id, 1, "queued");
                                     if active_record.is_some() {
                                         active_replayable = false;
                                         pending_turn_bytes = pending_turn_bytes
@@ -1053,6 +1118,7 @@ struct PendingPassthroughTurn {
 fn passthrough_record(
     request_id: u64,
     model: &str,
+    provider_id: Option<&str>,
     config: &AppConfig,
     message: &Frame,
     request_guard: crate::state::RequestGuard,
@@ -1074,14 +1140,14 @@ fn passthrough_record(
             message.payload(),
         );
     }
-    RequestRecord {
+    let mut record = RequestRecord {
         id: request_id,
         history_sequence: 0,
         started_at: now_unix(),
         finished_at: 0,
         model: model.to_owned(),
         stream: true,
-        provider_id: None,
+        provider_id: provider_id.map(str::to_owned),
         status: 0,
         success: false,
         debug_capture_available: false,
@@ -1097,7 +1163,10 @@ fn passthrough_record(
         attempts: Vec::new(),
         debug_capture,
         request_guard: Some(request_guard),
-    }
+    };
+    record.set_metadata(model, true);
+    record.set_provider(provider_id);
+    record
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1133,8 +1202,8 @@ async fn finish_passthrough_success(
             )
             .await;
     }
-    record.provider_id = Some(provider.id.clone());
-    record.attempts.push(AttemptRecord::new(
+    record.set_provider(Some(&provider.id));
+    record.push_attempt(AttemptRecord::new(
         &provider.id,
         attempt,
         "success",
@@ -1164,8 +1233,8 @@ async fn finish_active_passthrough_client_closed(
     let Some(mut record) = active_record.take() else {
         return;
     };
-    record.provider_id = Some(provider.id.clone());
-    record.attempts.push(AttemptRecord::new(
+    record.set_provider(Some(&provider.id));
+    record.push_attempt(AttemptRecord::new(
         &provider.id,
         attempt,
         "client_closed",
@@ -1209,8 +1278,8 @@ async fn finish_pending_passthrough_turns(
                 );
             }
         }
-        turn.record.provider_id = Some(provider.id.clone());
-        turn.record.attempts.push(AttemptRecord::new(
+        turn.record.set_provider(Some(&provider.id));
+        turn.record.push_attempt(AttemptRecord::new(
             &provider.id,
             turn.attempt,
             if client_closed {

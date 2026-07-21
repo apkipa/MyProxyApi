@@ -21,7 +21,6 @@ mod websocket;
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use axum::extract::DefaultBodyLimit;
 use axum::http::{Extensions, HeaderMap, StatusCode, Version};
 use axum::middleware;
 use axum::routing::{get, post};
@@ -50,7 +49,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let config = load_or_create(&config_path)?;
     let listen = config.server.listen.clone();
     let web_dir = env::var("MYPROXY_WEB_DIR").unwrap_or_else(|_| config.server.web_dir.clone());
-    let max_request_body_bytes = config.server.max_request_body_bytes;
     let management_enabled = !config.management.key.is_empty();
 
     let runtime = Arc::new(RuntimeStore::new(
@@ -110,6 +108,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             .route("/stats", get(admin::get_stats))
             .route("/history", get(admin::get_history))
             .route("/history/incremental", get(admin::get_history_incremental))
+            .route("/in-flight", get(admin::get_in_flight))
+            .route("/in-flight/{id}/cancel", post(admin::cancel_in_flight))
             .route("/debug/messages/{id}", get(admin::get_debug_messages))
             .route(
                 "/providers/{id}/extractor-debug",
@@ -158,7 +158,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 .compress_when(compression_predicate),
         )
         .layer(RequestDecompressionLayer::new())
-        .layer(DefaultBodyLimit::max(max_request_body_bytes))
         .with_state(state);
     tracing::info!(
         %listen,
