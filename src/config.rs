@@ -459,6 +459,14 @@ fn append_endpoint(base_url: &str, endpoint: &str) -> Result<reqwest::Url, Strin
 }
 
 impl AppConfig {
+    pub fn repair_rule_value_shapes(&mut self) -> bool {
+        let mut repaired = false;
+        for rule in &mut self.rules {
+            repaired |= rule.repair_value_shapes();
+        }
+        repaired
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.server.listen.trim().is_empty() {
             return Err("server.listen 不能为空".to_owned());
@@ -663,8 +671,12 @@ pub fn load_or_create(path: &Path) -> ConfigResult<AppConfig> {
         return Ok(config);
     }
     let content = fs::read_to_string(path)?;
-    let config: AppConfig = serde_yaml::from_str(&content)?;
+    let mut config: AppConfig = serde_yaml::from_str(&content)?;
+    let repaired = config.repair_rule_value_shapes();
     config.validate().map_err(config_error)?;
+    if repaired {
+        save_atomic(path, &config)?;
+    }
     Ok(config)
 }
 

@@ -55,6 +55,16 @@
     onChange(condition)
   }
 
+  function setOperator(nextOperator) {
+    condition.op = nextOperator
+    if (['in', 'not_in'].includes(nextOperator)) {
+      if (!Array.isArray(condition.value)) condition.value = condition.value == null ? [] : [condition.value]
+    } else if (nextOperator !== 'exists' && Array.isArray(condition.value)) {
+      condition.value = condition.value[0] ?? ''
+    }
+    changed()
+  }
+
   function setField(value) {
     condition.field = value
     changed()
@@ -128,7 +138,7 @@
         </select>
         {#if fieldChoice === 'http.header.'}<input value={condition.field.slice('http.header.'.length)} on:input={(event) => setHeaderName(event.currentTarget.value)} placeholder="Header 名称" />{/if}
       </div>
-      <select bind:value={condition.op} on:change={changed}>
+      <select value={condition.op} on:change={(event) => setOperator(event.currentTarget.value)}>
         {#each operators as operator}<option value={operator[0]}>{operator[1]}</option>{/each}
       </select>
       {#if condition.op !== 'exists'}

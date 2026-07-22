@@ -48,16 +48,26 @@ async fn reload(state: &AppState) {
             return;
         }
     };
-    let next = match serde_yaml::from_str::<AppConfig>(&content) {
+    let mut next = match serde_yaml::from_str::<AppConfig>(&content) {
         Ok(config) => config,
         Err(error) => {
             tracing::warn!(%error, "config hot reload parse failed; keeping previous config");
             return;
         }
     };
+    let repaired = next.repair_rule_value_shapes();
     if let Err(error) = next.validate() {
         tracing::warn!(%error, "config hot reload validation failed; keeping previous config");
         return;
+    }
+    if repaired {
+        if let Err(error) =
+            crate::config::save_atomic_async(state.config_path.as_ref(), &next).await
+        {
+            tracing::warn!(%error, "failed to persist repaired config; keeping previous config");
+            return;
+        }
+        tracing::warn!("repaired invalid retry rule value shapes in config file");
     }
     let previous_snapshot = state.snapshot();
     let previous = &previous_snapshot.config;

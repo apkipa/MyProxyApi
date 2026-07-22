@@ -128,6 +128,10 @@ enum FactValue<'a> {
 }
 
 impl Rule {
+    pub fn repair_value_shapes(&mut self) -> bool {
+        self.when.repair_value_shapes()
+    }
+
     pub fn matches(&self, facts: &FailureFacts<'_>) -> bool {
         self.when.matches(facts, &self.name)
     }
@@ -236,6 +240,27 @@ impl RuleAction {
 }
 
 impl Condition {
+    fn repair_value_shapes(&mut self) -> bool {
+        match self {
+            Self::All { all } => {
+                let mut repaired = false;
+                for condition in all {
+                    repaired |= condition.repair_value_shapes();
+                }
+                repaired
+            }
+            Self::Any { any } => {
+                let mut repaired = false;
+                for condition in any {
+                    repaired |= condition.repair_value_shapes();
+                }
+                repaired
+            }
+            Self::Predicate(predicate) => predicate.repair_value_shape(),
+            Self::Constant(_) | Self::JavaScript { .. } => false,
+        }
+    }
+
     fn matches(&self, facts: &FailureFacts<'_>, rule_name: &str) -> bool {
         match self {
             Self::Constant(value) => *value,
@@ -283,6 +308,36 @@ impl Condition {
 }
 
 impl Predicate {
+    fn repair_value_shape(&mut self) -> bool {
+        match self.op {
+            Operator::In | Operator::NotIn
+                if !self.value.is_sequence() && !self.value.is_null() =>
+            {
+                self.value = Value::Sequence(vec![self.value.clone()]);
+                true
+            }
+            Operator::Eq
+            | Operator::Ne
+            | Operator::Contains
+            | Operator::StartsWith
+            | Operator::EndsWith
+            | Operator::Gt
+            | Operator::Gte
+            | Operator::Lt
+            | Operator::Lte => {
+                let Value::Sequence(items) = &self.value else {
+                    return false;
+                };
+                let Some(first) = items.first() else {
+                    return false;
+                };
+                self.value = first.clone();
+                true
+            }
+            Operator::Exists | Operator::In | Operator::NotIn => false,
+        }
+    }
+
     fn matches(&self, facts: &FailureFacts<'_>) -> bool {
         let actual = fact_value(&self.field, facts);
         if matches!(self.op, Operator::Exists) {
@@ -344,6 +399,24 @@ impl Predicate {
             return Err(format!(
                 "字段 {} 使用 in/not_in 时 value 必须是数组",
                 self.field
+            ));
+        }
+        if matches!(
+            self.op,
+            Operator::Eq
+                | Operator::Ne
+                | Operator::Contains
+                | Operator::StartsWith
+                | Operator::EndsWith
+                | Operator::Gt
+                | Operator::Gte
+                | Operator::Lt
+                | Operator::Lte
+        ) && self.value.is_sequence()
+        {
+            return Err(format!(
+                "字段 {} 使用 {:?} 时 value 必须是单个值",
+                self.field, self.op
             ));
         }
         if !matches!(self.op, Operator::Exists) && self.value.is_null() {

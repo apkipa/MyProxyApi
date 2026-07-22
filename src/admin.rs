@@ -346,7 +346,7 @@ pub async fn put_config(State(state): State<AppState>, Json(input): Json<ConfigI
         });
     }
 
-    let next = AppConfig {
+    let mut next = AppConfig {
         server: current.server.clone(),
         management: current.management.clone(),
         api_keys: current.api_keys.clone(),
@@ -361,6 +361,7 @@ pub async fn put_config(State(state): State<AppState>, Json(input): Json<ConfigI
         rules: input.rules,
         providers,
     };
+    next.repair_rule_value_shapes();
     if let Err(error) = next.validate() {
         return api_error(StatusCode::BAD_REQUEST, error);
     }
@@ -500,10 +501,11 @@ pub async fn put_raw_config(
     let _update_guard = state.config_update_lock.lock().await;
     let current_snapshot = state.snapshot();
     let current = &current_snapshot.config;
-    let next = match serde_yaml::from_str::<AppConfig>(&input.content) {
+    let mut next = match serde_yaml::from_str::<AppConfig>(&input.content) {
         Ok(config) => config,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, format!("YAML 解析失败: {error}")),
     };
+    let repaired = next.repair_rule_value_shapes();
     if let Err(error) = next.validate() {
         return api_error(StatusCode::BAD_REQUEST, error);
     }
@@ -511,7 +513,12 @@ pub async fn put_raw_config(
         Ok(clients) => clients,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
     };
-    if let Err(error) = save_raw_atomic_async(state.config_path.as_ref(), &input.content).await {
+    let save_result = if repaired {
+        save_atomic_async(state.config_path.as_ref(), &next).await
+    } else {
+        save_raw_atomic_async(state.config_path.as_ref(), &input.content).await
+    };
+    if let Err(error) = save_result {
         tracing::error!(%error, "failed to save raw config");
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
