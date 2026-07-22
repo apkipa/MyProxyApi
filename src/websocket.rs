@@ -385,15 +385,25 @@ async fn handle_passthrough_socket(
                             record.push_attempt(AttemptRecord::new(
                                 &provider.id,
                                 failure_attempt,
-                                "long_failure",
+                                if duration_seconds > 0 {
+                                    "long_failure"
+                                } else {
+                                    "skip_provider"
+                                },
                                 failure.status,
                                 Some(failure.kind),
                                 failure.latency_ms,
                             ));
-                            state
-                                .runtime
-                                .mark_long_failure(&provider.id, duration_seconds, failure.message)
-                                .await;
+                            if duration_seconds > 0 {
+                                state
+                                    .runtime
+                                    .mark_long_failure(
+                                        &provider.id,
+                                        duration_seconds,
+                                        failure.message,
+                                    )
+                                    .await;
+                            }
                             active_record = Some(record);
                             break;
                         }

@@ -980,7 +980,7 @@
   }
 
   function attemptOutcomeLabel(outcome) {
-    return ({ success: '成功', client_closed: '客户端断开', aborted: '任务取消', body_rejected: '请求体拒绝', short_retry: '短失败重试', long_failure: '长失败', pass_through: '透传' })[outcome] || outcome || '失败'
+    return ({ success: '成功', client_closed: '客户端断开', aborted: '任务取消', body_rejected: '请求体拒绝', short_retry: '短失败重试', long_failure: '长失败', skip_provider: '跳过供应商', pass_through: '透传' })[outcome] || outcome || '失败'
   }
 
   function toggleRequestDetails(requestId) {
@@ -1237,7 +1237,7 @@
               {#if rule.action.type === 'short_failure'}
                 <label>间隔秒数<input type="number" min="0.001" step="1" bind:value={rule.action.interval_seconds} /></label>
                 <label>最大尝试次数<input type="number" min="1" bind:value={rule.action.max_attempts} /></label>
-                <label>升级长失败秒数<input type="number" min="1" bind:value={rule.action.long_failure_seconds} /></label>
+                <label title="设为 0 时达到尝试上限后直接切换下一供应商">上限后长失败秒数<input type="number" min="0" bind:value={rule.action.long_failure_seconds} /></label>
               {:else if rule.action.type === 'long_failure'}
                 <label>长失败秒数<input type="number" min="1" bind:value={rule.action.duration_seconds} /></label>
               {:else}

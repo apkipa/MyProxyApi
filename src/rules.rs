@@ -141,7 +141,7 @@ impl Rule {
             RuleAction::ShortFailure {
                 interval_seconds,
                 max_attempts,
-                long_failure_seconds,
+                ..
             } => {
                 if !interval_seconds.is_finite() || interval_seconds < 0.001 {
                     return Err(format!(
@@ -151,12 +151,6 @@ impl Rule {
                 }
                 if max_attempts == 0 {
                     return Err(format!("规则 {} 的 max_attempts 必须大于 0", self.name));
-                }
-                if long_failure_seconds == 0 {
-                    return Err(format!(
-                        "规则 {} 的 long_failure_seconds 必须大于 0",
-                        self.name
-                    ));
                 }
             }
             RuleAction::LongFailure { duration_seconds } if duration_seconds == 0 => {
@@ -189,7 +183,7 @@ pub fn long_failure_duration(action: &RuleAction) -> Option<u64> {
         RuleAction::ShortFailure {
             long_failure_seconds,
             ..
-        } => Some(*long_failure_seconds),
+        } => (*long_failure_seconds > 0).then_some(*long_failure_seconds),
         RuleAction::LongFailure { duration_seconds } => Some(*duration_seconds),
         RuleAction::PassThrough {
             long_failure_seconds,

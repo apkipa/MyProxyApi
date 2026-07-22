@@ -175,7 +175,7 @@ when:
 
 动作：
 
-- `short_failure`：固定等待 `interval_seconds` 后重试同一提供商，支持精确到毫秒的小数秒（例如 `0.25`）；总尝试达到 `max_attempts` 后标记长失败 `long_failure_seconds`。
+- `short_failure`：固定等待 `interval_seconds` 后重试同一提供商，支持精确到毫秒的小数秒（例如 `0.25`）；总尝试达到 `max_attempts` 后，`long_failure_seconds > 0` 时标记长失败，等于 `0` 时不标记并直接切换下一候选。设置 `max_attempts: 1` 与 `long_failure_seconds: 0` 可在首次失败后直接跳过当前提供商。
 - `long_failure`：立即标记提供商长失败 `duration_seconds` 并切换下一候选。
 - `pass_through`：立即透传错误，可用于提前终止后续规则；默认不标记长失败，设置 `long_failure_seconds` 后才标记。
 

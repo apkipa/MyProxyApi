@@ -583,15 +583,25 @@ async fn proxy_inner(
                             record.push_attempt(AttemptRecord::new(
                                 &provider.id,
                                 provider_attempt,
-                                "long_failure",
+                                if duration_seconds > 0 {
+                                    "long_failure"
+                                } else {
+                                    "skip_provider"
+                                },
                                 None,
                                 Some(error_kind),
                                 latency_ms,
                             ));
-                            state
-                                .runtime
-                                .mark_long_failure(&provider.id, duration_seconds, message.clone())
-                                .await;
+                            if duration_seconds > 0 {
+                                state
+                                    .runtime
+                                    .mark_long_failure(
+                                        &provider.id,
+                                        duration_seconds,
+                                        message.clone(),
+                                    )
+                                    .await;
+                            }
                             last_failure = Some(buffered);
                             break;
                         }
@@ -787,19 +797,25 @@ async fn proxy_inner(
                                     record.push_attempt(AttemptRecord::new(
                                         &provider.id,
                                         provider_attempt,
-                                        "long_failure",
+                                        if duration_seconds > 0 {
+                                            "long_failure"
+                                        } else {
+                                            "skip_provider"
+                                        },
                                         Some(status.as_u16()),
                                         Some(kind),
                                         latency_ms,
                                     ));
-                                    state
-                                        .runtime
-                                        .mark_long_failure(
-                                            &provider.id,
-                                            duration_seconds,
-                                            message.clone(),
-                                        )
-                                        .await;
+                                    if duration_seconds > 0 {
+                                        state
+                                            .runtime
+                                            .mark_long_failure(
+                                                &provider.id,
+                                                duration_seconds,
+                                                message.clone(),
+                                            )
+                                            .await;
+                                    }
                                     last_failure = Some(BufferedResponse::gateway(
                                         StatusCode::BAD_GATEWAY,
                                         message,
@@ -1047,15 +1063,21 @@ async fn proxy_inner(
                     record.push_attempt(AttemptRecord::new(
                         &provider.id,
                         provider_attempt,
-                        "long_failure",
+                        if duration_seconds > 0 {
+                            "long_failure"
+                        } else {
+                            "skip_provider"
+                        },
                         Some(status.as_u16()),
                         Some("http"),
                         latency_ms,
                     ));
-                    state
-                        .runtime
-                        .mark_long_failure(&provider.id, duration_seconds, message)
-                        .await;
+                    if duration_seconds > 0 {
+                        state
+                            .runtime
+                            .mark_long_failure(&provider.id, duration_seconds, message)
+                            .await;
+                    }
                     last_failure = Some(buffered);
                     break;
                 }

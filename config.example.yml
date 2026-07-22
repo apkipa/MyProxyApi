@@ -62,6 +62,7 @@ rules:
       type: short_failure
       interval_seconds: 1.0
       max_attempts: 3
+      # 设为 0 时，达到尝试上限后直接切换下一提供商且不标记长失败。
       long_failure_seconds: 300
 
   - name: invalid-credential
