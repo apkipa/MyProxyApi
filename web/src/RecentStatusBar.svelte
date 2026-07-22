@@ -1,5 +1,5 @@
 <script>
-  import { Check, X } from '@lucide/svelte'
+  import { Check, Minus, X } from '@lucide/svelte'
 
   export let buckets = []
 
@@ -14,7 +14,8 @@
   $: normalized = normalizeBuckets(buckets)
   $: totalSuccess = normalized.reduce((total, bucket) => total + bucket.success, 0)
   $: totalFailed = normalized.reduce((total, bucket) => total + bucket.failed, 0)
-  $: total = totalSuccess + totalFailed
+  $: totalAborted = normalized.reduce((total, bucket) => total + bucket.aborted, 0)
+  $: total = totalSuccess + totalFailed + totalAborted
   $: successRate = total > 0 ? totalSuccess / total : null
 
   function normalizeBuckets(input) {
@@ -27,7 +28,7 @@
       : currentStart - (BLOCK_COUNT - 1) * BUCKET_SECONDS
     const empty = Array.from({ length: missing }, (_, index) => {
       const start = fallbackStart + index * BUCKET_SECONDS
-      return { start_time: start, end_time: start + BUCKET_SECONDS, success: 0, failed: 0 }
+      return { start_time: start, end_time: start + BUCKET_SECONDS, success: 0, failed: 0, aborted: 0 }
     })
     return [
       ...empty,
@@ -37,7 +38,8 @@
           start_time: start,
           end_time: Number(bucket?.end_time) || start + BUCKET_SECONDS,
           success: finiteCount(bucket?.success),
-          failed: finiteCount(bucket?.failed)
+          failed: finiteCount(bucket?.failed),
+          aborted: finiteCount(bucket?.aborted)
         }
       })
     ]
@@ -49,7 +51,7 @@
   }
 
   function bucketRate(bucket) {
-    const count = bucket.success + bucket.failed
+    const count = bucket.success + bucket.failed + bucket.aborted
     return count > 0 ? bucket.success / count : null
   }
 
@@ -78,9 +80,9 @@
 
   function bucketLabel(bucket, rate) {
     const range = `${formatClock(bucket.start_time)} 至 ${formatClock(bucket.end_time)}`
-    const count = bucket.success + bucket.failed
+    const count = bucket.success + bucket.failed + bucket.aborted
     return count > 0
-      ? `${range}，成功 ${bucket.success}，失败 ${bucket.failed}，成功率 ${formatPercent(rate)}`
+      ? `${range}，成功 ${bucket.success}，失败 ${bucket.failed}，中止 ${bucket.aborted}，成功率 ${formatPercent(rate)}`
       : `${range}，无请求`
   }
 </script>
@@ -98,6 +100,7 @@
             <span class="recent-tooltip-stats">
               <span class="tooltip-success"><Check size={11} strokeWidth={2.5} />{bucket.success}</span>
               <span class="tooltip-failure"><X size={11} strokeWidth={2.5} />{bucket.failed}</span>
+              <span class="tooltip-aborted"><Minus size={11} strokeWidth={2.5} />{bucket.aborted}</span>
               <span>({formatPercent(rate)})</span>
             </span>
           {:else}
@@ -127,6 +130,7 @@
   .recent-tooltip-stats :global(svg) { display: block; flex: none; }
   .tooltip-success { color: #278050; }
   .tooltip-failure { color: #bc4242; }
+  .tooltip-aborted { color: #8a7a3d; }
   .recent-rate { min-width: 47px; padding: 2px 6px; border-radius: 5px; background: #f1f1ee; color: #777; font-size: 11px; font-weight: 650; text-align: center; font-variant-numeric: tabular-nums; }
   .recent-rate.rate-high { color: #27764b; background: #eaf6ef; }
   .recent-rate.rate-medium { color: #916714; background: #fff6d9; }

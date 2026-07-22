@@ -1,14 +1,11 @@
 use crate::config::ProviderConfig;
-use crate::debug_capture::DebugCaptureBuilder;
 use crate::proxy::{content_codings, decode_body, decoded_reader, MAX_DECODED_ERROR_BYTES};
 use crate::response_event::{ResponseErrorInfo as ErrorInfo, ResponseEventKind};
 use crate::routing::{extract_session_keys, ranked_candidates};
 use crate::rules::{
     failure_disposition, first_action, long_failure_duration, FailureDisposition, FailureFacts,
 };
-use crate::state::{
-    build_provider_websocket_client, now_unix, AppState, AttemptRecord, RequestRecord,
-};
+use crate::state::{build_provider_websocket_client, AppState, AttemptRecord, TrackedRequest};
 use crate::usage::TokenUsage;
 use crate::websocket::{
     acknowledge_received_close, upstream_websocket_protocols, websocket_options,
@@ -17,7 +14,7 @@ use crate::websocket::{
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, SEC_WEBSOCKET_PROTOCOL};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use bytes::BytesMut;
-use futures_util::future::AbortHandle;
+use futures_util::future::{AbortHandle, Abortable};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -41,7 +38,6 @@ pub async fn handle(
     headers: HeaderMap,
     query: Option<String>,
     protocols: Vec<String>,
-    connection_abort: AbortHandle,
 ) {
     let (mut downstream_tx, mut downstream_rx) = downstream.split();
     let mut session = ManagedSession {
@@ -185,7 +181,6 @@ pub async fn handle(
             &mut upstream_session,
             raw,
             normalized,
-            &connection_abort,
         )
         .await
         {
@@ -508,7 +503,6 @@ async fn process_turn(
     upstream_session: &mut Option<ManagedUpstream>,
     raw_request: Value,
     request: Value,
-    connection_abort: &AbortHandle,
 ) -> bool {
     let model = request
         .get("model")
@@ -524,7 +518,8 @@ async fn process_turn(
         .sticky_provider(&session_keys, config.session_affinity.ttl_seconds)
         .await;
     let candidates = ranked_candidates(state, config, &model, sticky.as_deref(), false).await;
-    let request_guard = state
+    let (turn_abort, turn_registration) = AbortHandle::new_pair();
+    let mut record = state
         .runtime
         .begin_request_with_context(
             config.history_limit,
@@ -535,405 +530,276 @@ async fn process_turn(
                 .debug
                 .capture_messages
                 .then_some(config.debug.max_bytes_per_request),
-            connection_abort.clone(),
+            turn_abort,
         )
         .await;
-    let request_id = request_guard.request_id();
-    let mut debug_capture = config.debug.capture_messages.then(|| {
-        DebugCaptureBuilder::new(
-            request_id,
-            "websocket_managed",
-            config.debug.max_bytes_per_request,
-        )
-    });
-    if let Some(capture) = debug_capture.as_mut() {
-        let body = serde_json::to_vec(&raw_request).expect("managed request JSON is serializable");
-        capture.push_bytes(
-            "client_to_proxy",
-            "websocket_text",
-            None,
-            None,
-            Some("application/json"),
-            &body,
-        );
-    }
-    let mut record = RequestRecord {
-        id: request_id,
-        history_sequence: 0,
-        started_at: now_unix(),
-        finished_at: 0,
-        model: model.clone(),
-        stream: true,
-        provider_id: None,
-        status: 0,
-        success: false,
-        debug_capture_available: false,
-        usage_reported: false,
-        usage_expected: true,
-        input_tokens: 0,
-        output_tokens: 0,
-        reasoning_tokens: 0,
-        cached_tokens: 0,
-        cache_read_tokens: 0,
-        cache_creation_tokens: 0,
-        total_tokens: 0,
-        attempts: Vec::new(),
-        debug_capture,
-        request_guard: Some(request_guard),
-    };
-    record.set_metadata(&model, true);
+    let turn = async {
+        if let Some(capture) = record.debug_capture.as_mut() {
+            let body =
+                serde_json::to_vec(&raw_request).expect("managed request JSON is serializable");
+            capture.push_bytes(
+                "client_to_proxy",
+                "websocket_text",
+                None,
+                None,
+                Some("application/json"),
+                &body,
+            );
+        }
+        if candidates.is_empty() {
+            let message = "无可用提供商：没有已启用、未处于长失败且支持该模型的提供商";
+            record.mark_failure(503);
+            let alive = send_error_event(downstream, message).await;
+            close_upstream(upstream_session).await;
+            return alive;
+        }
 
-    if candidates.is_empty() {
-        let message = "无可用提供商：没有已启用、未处于长失败且支持该模型的提供商";
-        let alive = send_error_event(downstream, message).await;
-        close_upstream(upstream_session).await;
-        finish_failed_record(state, record, config.history_limit, 503).await;
-        return alive;
-    }
-
-    let mut last_error = "所有候选提供商均失败".to_owned();
-    let has_explicit_compaction = input_has_explicit_compaction(&raw_request);
-    for candidate in candidates {
-        let provider = &config.providers[candidate.provider_index];
-        let mut provider_attempt = 0u32;
-        loop {
-            provider_attempt += 1;
-            record.set_provider(Some(&provider.id));
-            record.begin_attempt(&provider.id, provider_attempt, "upstream_request");
-            state.runtime.provider_attempt(&provider.id).await;
-            state
-                .runtime
-                .bind_sessions(
-                    &session_keys,
-                    &provider.id,
-                    config.session_affinity.ttl_seconds,
-                )
-                .await;
-            let has_reusable_upstream = upstream_session
-                .as_ref()
-                .is_some_and(|upstream| &upstream.provider == provider);
-            let provider_request = if has_explicit_compaction {
-                if provider.compaction_replay {
-                    compaction_replay_request(&raw_request, &request)
+        let mut last_error = "所有候选提供商均失败".to_owned();
+        let has_explicit_compaction = input_has_explicit_compaction(&raw_request);
+        for candidate in candidates {
+            let provider = &config.providers[candidate.provider_index];
+            let mut provider_attempt = 0u32;
+            loop {
+                provider_attempt += 1;
+                record.set_provider(Some(&provider.id));
+                record.begin_attempt(&provider.id, provider_attempt, "upstream_request");
+                state.runtime.provider_attempt(&provider.id).await;
+                state
+                    .runtime
+                    .bind_sessions(
+                        &session_keys,
+                        &provider.id,
+                        config.session_affinity.ttl_seconds,
+                    )
+                    .await;
+                let has_reusable_upstream = upstream_session
+                    .as_ref()
+                    .is_some_and(|upstream| &upstream.provider == provider);
+                let provider_request = if has_explicit_compaction {
+                    if provider.compaction_replay {
+                        compaction_replay_request(&raw_request, &request)
+                    } else {
+                        without_explicit_compaction(request.clone())
+                    }
                 } else {
-                    without_explicit_compaction(request.clone())
-                }
-            } else {
-                request.clone()
-            };
-            let raw_request_type = raw_request.get("type").and_then(Value::as_str);
-            let has_previous_response_id = raw_request
-                .get("previous_response_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| !id.trim().is_empty());
-            let used_incremental = provider_attempt == 1
-                && has_reusable_upstream
-                && (!has_explicit_compaction || provider.compaction_replay)
-                && (raw_request_type == Some("response.append")
-                    || (raw_request_type == Some("response.create") && has_previous_response_id));
-            let request_type = if used_incremental {
-                if raw_request_type == Some("response.append") {
-                    "response.append"
+                    request.clone()
+                };
+                let raw_request_type = raw_request.get("type").and_then(Value::as_str);
+                let has_previous_response_id = raw_request
+                    .get("previous_response_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.trim().is_empty());
+                let used_incremental = provider_attempt == 1
+                    && has_reusable_upstream
+                    && (!has_explicit_compaction || provider.compaction_replay)
+                    && (raw_request_type == Some("response.append")
+                        || (raw_request_type == Some("response.create")
+                            && has_previous_response_id));
+                let request_type = if used_incremental {
+                    if raw_request_type == Some("response.append") {
+                        "response.append"
+                    } else {
+                        "response.create"
+                    }
                 } else {
                     "response.create"
-                }
-            } else {
-                "response.create"
-            };
-            let mut upstream_request = if used_incremental {
-                incremental_request(&raw_request, &provider_request)
-                    .unwrap_or_else(|| provider_request.clone())
-            } else {
-                provider_request.clone()
-            };
-            upstream_request["model"] = Value::String(candidate.upstream_model.clone());
-            let upstream_debug_kind = if provider.websockets {
-                match (used_incremental, request_type, has_reusable_upstream) {
-                    (true, "response.append", _) => "websocket_append_reused",
-                    (true, _, _) => "websocket_create_incremental_reused",
-                    (false, _, true) => "websocket_create_replay_reused",
-                    (false, _, false) => "websocket_create_replay_new",
-                }
-            } else {
-                "http_create_replay"
-            };
-            let mut emitted = false;
-            let result = if provider.websockets {
-                let reusable = if has_reusable_upstream {
-                    upstream_session.take().map(|upstream| upstream.socket)
+                };
+                let mut upstream_request = if used_incremental {
+                    incremental_request(&raw_request, &provider_request)
+                        .unwrap_or_else(|| provider_request.clone())
+                } else {
+                    provider_request.clone()
+                };
+                upstream_request["model"] = Value::String(candidate.upstream_model.clone());
+                let upstream_debug_kind = if provider.websockets {
+                    match (used_incremental, request_type, has_reusable_upstream) {
+                        (true, "response.append", _) => "websocket_append_reused",
+                        (true, _, _) => "websocket_create_incremental_reused",
+                        (false, _, true) => "websocket_create_replay_reused",
+                        (false, _, false) => "websocket_create_replay_new",
+                    }
+                } else {
+                    "http_create_replay"
+                };
+                let mut emitted = false;
+                let result = if provider.websockets {
+                    let reusable = if has_reusable_upstream {
+                        upstream_session.take().map(|upstream| upstream.socket)
+                    } else {
+                        close_upstream(upstream_session).await;
+                        None
+                    };
+                    execute_websocket_turn(
+                        downstream,
+                        downstream_rx,
+                        session,
+                        provider,
+                        incoming_headers,
+                        query,
+                        protocols,
+                        upstream_request,
+                        request_type,
+                        upstream_debug_kind,
+                        reusable,
+                        &mut record,
+                        config.responses.retry_before_output,
+                        &mut emitted,
+                    )
+                    .await
                 } else {
                     close_upstream(upstream_session).await;
-                    None
+                    execute_http_turn(
+                        downstream,
+                        downstream_rx,
+                        session,
+                        snapshot.clients.get(&provider.id).cloned(),
+                        provider,
+                        incoming_headers,
+                        query,
+                        upstream_request,
+                        &mut record,
+                        config.responses.retry_before_output,
+                        &mut emitted,
+                    )
+                    .await
                 };
-                execute_websocket_turn(
-                    downstream,
-                    downstream_rx,
-                    session,
-                    provider,
-                    incoming_headers,
-                    query,
-                    protocols,
-                    upstream_request,
-                    request_type,
-                    upstream_debug_kind,
-                    reusable,
-                    record.debug_capture.as_mut(),
-                    config.responses.retry_before_output,
-                    &mut emitted,
-                )
-                .await
-            } else {
-                close_upstream(upstream_session).await;
-                execute_http_turn(
-                    downstream,
-                    downstream_rx,
-                    session,
-                    snapshot.clients.get(&provider.id).cloned(),
-                    provider,
-                    incoming_headers,
-                    query,
-                    upstream_request,
-                    record.debug_capture.as_mut(),
-                    config.responses.retry_before_output,
-                    &mut emitted,
-                )
-                .await
-            };
-            match result {
-                Ok(success) => {
-                    if let Some(socket) = success.upstream {
-                        *upstream_session = Some(ManagedUpstream {
-                            provider: provider.clone(),
-                            socket,
-                        });
-                    }
-                    state
-                        .runtime
-                        .provider_succeeded(&provider.id, success.status, success.latency_ms)
-                        .await;
-                    state
-                        .runtime
-                        .bind_sessions(
-                            &session_keys,
-                            &provider.id,
-                            config.session_affinity.ttl_seconds,
-                        )
-                        .await;
-                    if let Some(response_id) = success.capture.response_id.as_deref() {
+                match result {
+                    Ok(success) => {
+                        if let Some(socket) = success.upstream {
+                            *upstream_session = Some(ManagedUpstream {
+                                provider: provider.clone(),
+                                socket,
+                            });
+                        }
                         state
                             .runtime
-                            .bind_response(
-                                response_id,
+                            .provider_succeeded(&provider.id, success.status, success.latency_ms)
+                            .await;
+                        state
+                            .runtime
+                            .bind_sessions(
+                                &session_keys,
                                 &provider.id,
                                 config.session_affinity.ttl_seconds,
                             )
                             .await;
+                        if let Some(response_id) = success.capture.response_id.as_deref() {
+                            state
+                                .runtime
+                                .bind_response(
+                                    response_id,
+                                    &provider.id,
+                                    config.session_affinity.ttl_seconds,
+                                )
+                                .await;
+                        }
+                        record.set_provider(Some(&provider.id));
+                        record.push_attempt(AttemptRecord::new(
+                            &provider.id,
+                            provider_attempt,
+                            "success",
+                            Some(success.status),
+                            None,
+                            success.latency_ms,
+                        ));
+                        record.apply_usage(&success.capture.usage);
+                        record.mark_success(success.status);
+                        session.complete(provider_request, &success.capture);
+                        return true;
                     }
-                    record.set_provider(Some(&provider.id));
-                    record.push_attempt(AttemptRecord::new(
-                        &provider.id,
-                        provider_attempt,
-                        "success",
-                        Some(success.status),
-                        None,
-                        success.latency_ms,
-                    ));
-                    record.finished_at = now_unix();
-                    record.status = success.status;
-                    record.success = true;
-                    record.apply_usage(&success.capture.usage);
-                    state
-                        .runtime
-                        .finish_request(record, config.history_limit)
-                        .await;
-                    session.complete(provider_request, &success.capture);
-                    return true;
-                }
-                Err(mut failure) => {
-                    if failure.downstream_closed {
-                        if let Some(capture) = failure.capture.take() {
-                            if capture.terminal {
-                                let status = capture.status.unwrap_or(if provider.websockets {
-                                    101
-                                } else {
-                                    200
-                                });
-                                let latency_ms =
-                                    capture.terminal_latency_ms.unwrap_or(failure.latency_ms);
-                                state
-                                    .runtime
-                                    .provider_succeeded(&provider.id, status, latency_ms)
-                                    .await;
-                                state
-                                    .runtime
-                                    .bind_sessions(
-                                        &session_keys,
-                                        &provider.id,
-                                        config.session_affinity.ttl_seconds,
-                                    )
-                                    .await;
-                                if let Some(response_id) = capture.response_id.as_deref() {
+                    Err(mut failure) => {
+                        if failure.downstream_closed {
+                            if let Some(capture) = failure.capture.take() {
+                                if capture.terminal {
+                                    let status = capture.status.unwrap_or(if provider.websockets {
+                                        101
+                                    } else {
+                                        200
+                                    });
+                                    let latency_ms =
+                                        capture.terminal_latency_ms.unwrap_or(failure.latency_ms);
                                     state
                                         .runtime
-                                        .bind_response(
-                                            response_id,
+                                        .provider_succeeded(&provider.id, status, latency_ms)
+                                        .await;
+                                    state
+                                        .runtime
+                                        .bind_sessions(
+                                            &session_keys,
                                             &provider.id,
                                             config.session_affinity.ttl_seconds,
                                         )
                                         .await;
-                                }
-                                record.set_provider(Some(&provider.id));
-                                record.push_attempt(AttemptRecord::new(
-                                    &provider.id,
-                                    provider_attempt,
-                                    "success",
-                                    Some(status),
-                                    None,
-                                    latency_ms,
-                                ));
-                                record.finished_at = now_unix();
-                                record.status = status;
-                                record.success = true;
-                                apply_turn_capture(&mut record, &capture);
-                                state
-                                    .runtime
-                                    .finish_request(record, config.history_limit)
-                                    .await;
-                                session.complete(provider_request, &capture);
-                                return false;
-                            }
-                            apply_turn_capture(&mut record, &capture);
-                        }
-                        record.set_provider(Some(&provider.id));
-                        record.push_attempt(AttemptRecord::new(
-                            &provider.id,
-                            provider_attempt,
-                            "client_closed",
-                            failure.status,
-                            Some(failure.kind),
-                            failure.latency_ms,
-                        ));
-                        finish_failed_record(state, record, config.history_limit, 499).await;
-                        return false;
-                    }
-                    last_error = failure.message.clone();
-                    if failure.body.is_empty() {
-                        if let Some(capture) = record.debug_capture.as_mut() {
-                            capture.push_bytes(
-                                "upstream_to_proxy",
-                                "transport_error",
-                                Some(provider.display_name()),
-                                failure.status,
-                                Some("text/plain"),
-                                failure.message.as_bytes(),
-                            );
-                        }
-                    }
-                    state
-                        .runtime
-                        .provider_failed(
-                            &provider.id,
-                            failure.status,
-                            failure.message.clone(),
-                            failure.latency_ms,
-                        )
-                        .await;
-                    let error_info = ErrorInfo::from_json_str(&failure.body);
-                    let facts = FailureFacts {
-                        provider_id: &provider.id,
-                        provider_name: provider.display_name(),
-                        provider_base_url: &provider.base_url,
-                        provider_priority: provider.priority,
-                        model: &model,
-                        stream: true,
-                        attempt: provider_attempt,
-                        status: failure.status,
-                        error_kind: failure.kind,
-                        error_code: error_info.code.as_deref(),
-                        error_type: error_info.error_type.as_deref(),
-                        error_message: Some(&failure.message),
-                        http_body: (!failure.body.is_empty()).then_some(failure.body.as_str()),
-                        headers: failure.headers.as_ref(),
-                    };
-                    let action = first_action(&config.rules, &facts);
-                    if failure.emitted {
-                        if let Some(duration_seconds) = long_failure_duration(&action) {
-                            state
-                                .runtime
-                                .mark_long_failure(
-                                    &provider.id,
-                                    duration_seconds,
-                                    failure.message.clone(),
-                                )
-                                .await;
-                        }
-                        record.push_attempt(AttemptRecord::new(
-                            &provider.id,
-                            provider_attempt,
-                            "pass_through",
-                            failure.status,
-                            Some(failure.kind),
-                            failure.latency_ms,
-                        ));
-                        record.set_provider(Some(&provider.id));
-                        if let Some(capture) = failure.capture.take() {
-                            apply_turn_capture(&mut record, &capture);
-                        }
-                        let alive = send_error_event(downstream, &failure.message).await;
-                        finish_failed_record(
-                            state,
-                            record,
-                            config.history_limit,
-                            failure.status.unwrap_or(502),
-                        )
-                        .await;
-                        return alive;
-                    }
-                    match failure_disposition(&action, provider_attempt) {
-                        FailureDisposition::Retry { interval } => {
-                            state.runtime.provider_short_retry(&provider.id).await;
-                            record.push_attempt(AttemptRecord::new(
-                                &provider.id,
-                                provider_attempt,
-                                "short_retry",
-                                failure.status,
-                                Some(failure.kind),
-                                failure.latency_ms,
-                            ));
-                            record.set_phase("retry_wait");
-                            tokio::time::sleep(interval).await;
-                        }
-                        FailureDisposition::LongFailure { duration_seconds } => {
-                            record.push_attempt(AttemptRecord::new(
-                                &provider.id,
-                                provider_attempt,
-                                if duration_seconds > 0 {
-                                    "long_failure"
-                                } else {
-                                    "skip_provider"
-                                },
-                                failure.status,
-                                Some(failure.kind),
-                                failure.latency_ms,
-                            ));
-                            if duration_seconds > 0 {
-                                state
-                                    .runtime
-                                    .mark_long_failure(
+                                    if let Some(response_id) = capture.response_id.as_deref() {
+                                        state
+                                            .runtime
+                                            .bind_response(
+                                                response_id,
+                                                &provider.id,
+                                                config.session_affinity.ttl_seconds,
+                                            )
+                                            .await;
+                                    }
+                                    record.set_provider(Some(&provider.id));
+                                    record.push_attempt(AttemptRecord::new(
                                         &provider.id,
-                                        duration_seconds,
-                                        failure.message,
-                                    )
-                                    .await;
-                            }
-                            if let Some(capture) = failure.capture.take() {
+                                        provider_attempt,
+                                        "success",
+                                        Some(status),
+                                        None,
+                                        latency_ms,
+                                    ));
+                                    apply_turn_capture(&mut record, &capture);
+                                    record.mark_success(status);
+                                    session.complete(provider_request, &capture);
+                                    return false;
+                                }
                                 apply_turn_capture(&mut record, &capture);
                             }
-                            break;
+                            record.set_provider(Some(&provider.id));
+                            record.push_attempt(AttemptRecord::new(
+                                &provider.id,
+                                provider_attempt,
+                                "client_closed",
+                                failure.status,
+                                Some(failure.kind),
+                                failure.latency_ms,
+                            ));
+                            record.mark_aborted(499);
+                            return false;
                         }
-                        FailureDisposition::PassThrough {
-                            long_failure_seconds,
-                        } => {
+                        last_error = failure.message.clone();
+                        if failure.body.is_empty() {
+                            if let Some(capture) = record.debug_capture.as_mut() {
+                                capture.push_bytes(
+                                    "upstream_to_proxy",
+                                    "transport_error",
+                                    Some(provider.display_name()),
+                                    failure.status,
+                                    Some("text/plain"),
+                                    failure.message.as_bytes(),
+                                );
+                            }
+                        }
+                        let error_info = ErrorInfo::from_json_str(&failure.body);
+                        let facts = FailureFacts {
+                            provider_id: &provider.id,
+                            provider_name: provider.display_name(),
+                            provider_base_url: &provider.base_url,
+                            provider_priority: provider.priority,
+                            model: &model,
+                            stream: true,
+                            attempt: provider_attempt,
+                            status: failure.status,
+                            error_kind: failure.kind,
+                            error_code: error_info.code.as_deref(),
+                            error_type: error_info.error_type.as_deref(),
+                            error_message: Some(&failure.message),
+                            http_body: (!failure.body.is_empty()).then_some(failure.body.as_str()),
+                            headers: failure.headers.as_ref(),
+                        };
+                        let action = first_action(&config.rules, &facts);
+                        if failure.emitted {
                             record.push_attempt(AttemptRecord::new(
                                 &provider.id,
                                 provider_attempt,
@@ -942,7 +808,21 @@ async fn process_turn(
                                 Some(failure.kind),
                                 failure.latency_ms,
                             ));
-                            if let Some(duration_seconds) = long_failure_seconds {
+                            record.set_provider(Some(&provider.id));
+                            if let Some(capture) = failure.capture.take() {
+                                apply_turn_capture(&mut record, &capture);
+                            }
+                            record.mark_failure(failure.status.unwrap_or(502));
+                            state
+                                .runtime
+                                .provider_failed(
+                                    &provider.id,
+                                    failure.status,
+                                    failure.message.clone(),
+                                    failure.latency_ms,
+                                )
+                                .await;
+                            if let Some(duration_seconds) = long_failure_duration(&action) {
                                 state
                                     .runtime
                                     .mark_long_failure(
@@ -952,31 +832,125 @@ async fn process_turn(
                                     )
                                     .await;
                             }
-                            record.set_provider(Some(&provider.id));
-                            if let Some(capture) = failure.capture.take() {
-                                apply_turn_capture(&mut record, &capture);
-                            }
                             let alive = send_error_event(downstream, &failure.message).await;
-                            finish_failed_record(
-                                state,
-                                record,
-                                config.history_limit,
-                                failure.status.unwrap_or(502),
-                            )
-                            .await;
                             return alive;
+                        }
+                        match failure_disposition(&action, provider_attempt) {
+                            FailureDisposition::Retry { interval } => {
+                                state
+                                    .runtime
+                                    .provider_failed(
+                                        &provider.id,
+                                        failure.status,
+                                        failure.message.clone(),
+                                        failure.latency_ms,
+                                    )
+                                    .await;
+                                state.runtime.provider_short_retry(&provider.id).await;
+                                record.push_attempt(AttemptRecord::new(
+                                    &provider.id,
+                                    provider_attempt,
+                                    "short_retry",
+                                    failure.status,
+                                    Some(failure.kind),
+                                    failure.latency_ms,
+                                ));
+                                record.set_phase("retry_wait");
+                                tokio::time::sleep(interval).await;
+                            }
+                            FailureDisposition::LongFailure { duration_seconds } => {
+                                record.push_attempt(AttemptRecord::new(
+                                    &provider.id,
+                                    provider_attempt,
+                                    if duration_seconds > 0 {
+                                        "long_failure"
+                                    } else {
+                                        "skip_provider"
+                                    },
+                                    failure.status,
+                                    Some(failure.kind),
+                                    failure.latency_ms,
+                                ));
+                                if let Some(capture) = failure.capture.take() {
+                                    apply_turn_capture(&mut record, &capture);
+                                }
+                                state
+                                    .runtime
+                                    .provider_failed(
+                                        &provider.id,
+                                        failure.status,
+                                        failure.message.clone(),
+                                        failure.latency_ms,
+                                    )
+                                    .await;
+                                if duration_seconds > 0 {
+                                    state
+                                        .runtime
+                                        .mark_long_failure(
+                                            &provider.id,
+                                            duration_seconds,
+                                            failure.message,
+                                        )
+                                        .await;
+                                }
+                                break;
+                            }
+                            FailureDisposition::PassThrough {
+                                long_failure_seconds,
+                            } => {
+                                record.push_attempt(AttemptRecord::new(
+                                    &provider.id,
+                                    provider_attempt,
+                                    "pass_through",
+                                    failure.status,
+                                    Some(failure.kind),
+                                    failure.latency_ms,
+                                ));
+                                record.set_provider(Some(&provider.id));
+                                if let Some(capture) = failure.capture.take() {
+                                    apply_turn_capture(&mut record, &capture);
+                                }
+                                record.mark_failure(failure.status.unwrap_or(502));
+                                state
+                                    .runtime
+                                    .provider_failed(
+                                        &provider.id,
+                                        failure.status,
+                                        failure.message.clone(),
+                                        failure.latency_ms,
+                                    )
+                                    .await;
+                                if let Some(duration_seconds) = long_failure_seconds {
+                                    state
+                                        .runtime
+                                        .mark_long_failure(
+                                            &provider.id,
+                                            duration_seconds,
+                                            failure.message.clone(),
+                                        )
+                                        .await;
+                                }
+                                let alive = send_error_event(downstream, &failure.message).await;
+                                return alive;
+                            }
                         }
                     }
                 }
             }
         }
-    }
 
-    let message =
-        format!("无可用提供商：所有候选提供商均已失败或进入长失败状态；最后错误：{last_error}");
-    let alive = send_error_event(downstream, &message).await;
-    finish_failed_record(state, record, config.history_limit, 503).await;
-    alive
+        let message =
+            format!("无可用提供商：所有候选提供商均已失败或进入长失败状态；最后错误：{last_error}");
+        record.mark_failure(503);
+        send_error_event(downstream, &message).await
+    };
+    match Abortable::new(turn, turn_registration).await {
+        Ok(alive) => alive,
+        Err(_) => {
+            close_upstream(upstream_session).await;
+            send_error_event(downstream, "请求已被管理员中断").await
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -992,7 +966,7 @@ async fn execute_websocket_turn(
     request_type: &'static str,
     request_debug_kind: &'static str,
     reusable: Option<HttpWebSocket>,
-    mut debug_capture: Option<&mut DebugCaptureBuilder>,
+    record: &mut TrackedRequest,
     retry_before_output: bool,
     emitted: &mut bool,
 ) -> Result<TurnSuccess, TurnFailure> {
@@ -1025,7 +999,7 @@ async fn execute_websocket_turn(
     request["type"] = Value::String(request_type.to_owned());
     let payload =
         serde_json::to_string(&request).map_err(|error| TurnFailure::local(error.to_string()))?;
-    if let Some(capture) = debug_capture.as_mut() {
+    if let Some(capture) = record.debug_capture.as_mut() {
         capture.push_bytes(
             "proxy_to_upstream",
             request_debug_kind,
@@ -1097,7 +1071,7 @@ async fn execute_websocket_turn(
                 } else {
                     "websocket_binary"
                 };
-                if let Some(capture) = debug_capture.as_mut() {
+                if let Some(capture) = record.debug_capture.as_mut() {
                     capture.push_bytes(
                         "upstream_to_proxy",
                         kind,
@@ -1113,6 +1087,10 @@ async fn execute_websocket_turn(
                     if ResponseEventKind::from_value(value).is_failure() {
                         return Err(TurnFailure::event(value, *emitted, elapsed_ms(started))
                             .with_capture(capture));
+                    }
+                    if capture.terminal {
+                        record.apply_usage(&capture.usage);
+                        record.mark_success(101);
                     }
                 }
                 if retry_before_output
@@ -1186,7 +1164,7 @@ async fn execute_http_turn(
     incoming_headers: &HeaderMap,
     query: Option<&str>,
     request: Value,
-    mut debug_capture: Option<&mut DebugCaptureBuilder>,
+    record: &mut TrackedRequest,
     retry_before_output: bool,
     emitted: &mut bool,
 ) -> Result<TurnSuccess, TurnFailure> {
@@ -1203,7 +1181,7 @@ async fn execute_http_turn(
     }
     let body =
         serde_json::to_vec(&request).map_err(|error| TurnFailure::local(error.to_string()))?;
-    if let Some(capture) = debug_capture.as_mut() {
+    if let Some(capture) = record.debug_capture.as_mut() {
         capture.push_bytes(
             "proxy_to_upstream",
             "http_create_replay",
@@ -1295,7 +1273,7 @@ async fn execute_http_turn(
                 downstream_closed: false,
                 latency_ms: elapsed_ms(started),
             })?;
-        if let Some(capture) = debug_capture.as_mut() {
+        if let Some(capture) = record.debug_capture.as_mut() {
             capture.push_bytes(
                 "upstream_to_proxy",
                 "response",
@@ -1347,7 +1325,7 @@ async fn execute_http_turn(
                     elapsed_ms(started),
                 )
             })?;
-        if let Some(capture) = debug_capture.as_mut() {
+        if let Some(capture) = record.debug_capture.as_mut() {
             capture.push_bytes(
                 "upstream_to_proxy",
                 "response",
@@ -1381,6 +1359,10 @@ async fn execute_http_turn(
             ..TurnCapture::default()
         };
         capture.observe(&event, elapsed_ms(started));
+        if capture.terminal {
+            record.apply_usage(&capture.usage);
+            record.mark_success(status.as_u16());
+        }
         if let Err(timed_out) =
             send_downstream_until(downstream, Frame::text(event.to_string()), deadline).await
         {
@@ -1407,7 +1389,7 @@ async fn execute_http_turn(
     let reader = StreamReader::new(stream);
     let mut reader = decoded_reader(reader, &response_codings);
     let mut read_buffer = BytesMut::with_capacity(16 * 1024);
-    let debug_response_index = debug_capture.as_mut().and_then(|capture| {
+    let debug_response_index = record.debug_capture.as_mut().and_then(|capture| {
         capture.start_message(
             "upstream_to_proxy",
             "response",
@@ -1453,7 +1435,8 @@ async fn execute_http_turn(
             break;
         }
         let chunk = read_buffer.split().freeze();
-        if let (Some(capture), Some(index)) = (debug_capture.as_mut(), debug_response_index) {
+        if let (Some(capture), Some(index)) = (record.debug_capture.as_mut(), debug_response_index)
+        {
             capture.append_bytes(index, &chunk);
         }
         for data in decoder.push(&chunk) {
@@ -1466,6 +1449,10 @@ async fn execute_http_turn(
                 if ResponseEventKind::from_value(value).is_failure() {
                     return Err(TurnFailure::event(value, *emitted, elapsed_ms(started))
                         .with_capture(capture));
+                }
+                if capture.terminal {
+                    record.apply_usage(&capture.usage);
+                    record.mark_success(status.as_u16());
                 }
             }
             if retry_before_output
@@ -1523,6 +1510,10 @@ async fn execute_http_turn(
                 if ResponseEventKind::from_value(value).is_failure() {
                     return Err(TurnFailure::event(value, *emitted, elapsed_ms(started))
                         .with_capture(capture));
+                }
+                if capture.terminal {
+                    record.apply_usage(&capture.usage);
+                    record.mark_success(status.as_u16());
                 }
             }
             if retry_before_output
@@ -1738,7 +1729,7 @@ impl TurnCapture {
     }
 }
 
-fn apply_turn_capture(record: &mut RequestRecord, capture: &TurnCapture) {
+fn apply_turn_capture(record: &mut TrackedRequest, capture: &TurnCapture) {
     record.apply_usage(&capture.usage);
 }
 
@@ -1938,18 +1929,6 @@ async fn send_error_event(downstream: &mut DownstreamSender, message: &str) -> b
         .await,
         Ok(Ok(()))
     )
-}
-
-async fn finish_failed_record(
-    state: &AppState,
-    mut record: RequestRecord,
-    history_limit: usize,
-    status: u16,
-) {
-    record.finished_at = now_unix();
-    record.status = status;
-    record.success = false;
-    state.runtime.finish_request(record, history_limit).await;
 }
 
 #[derive(Default)]

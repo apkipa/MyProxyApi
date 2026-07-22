@@ -193,7 +193,21 @@ pub async fn execute(
 ) -> ExtractorExecution {
     let mut debug =
         debug_max_bytes.map(|max_bytes| DebugCaptureBuilder::new(0, "extractor", max_bytes));
-    let result = execute_inner(provider, templates, extractor, client, &mut debug).await;
+    let result = execute_into(provider, templates, extractor, client, &mut debug).await;
+    ExtractorExecution {
+        result,
+        debug: debug.map(DebugCaptureBuilder::finish),
+    }
+}
+
+async fn execute_into(
+    provider: &ProviderConfig,
+    templates: &[ExtractorTemplate],
+    extractor: &ProviderExtractorConfig,
+    client: reqwest::Client,
+    debug: &mut Option<DebugCaptureBuilder>,
+) -> Result<Vec<ExtractedInfo>, String> {
+    let result = execute_inner(provider, templates, extractor, client, debug).await;
     if let (Some(capture), Err(error)) = (debug.as_mut(), &result) {
         capture.push_bytes(
             "extractor",
@@ -204,10 +218,7 @@ pub async fn execute(
             error.as_bytes(),
         );
     }
-    ExtractorExecution {
-        result,
-        debug: debug.map(DebugCaptureBuilder::finish),
-    }
+    result
 }
 
 async fn execute_inner(
@@ -489,33 +500,43 @@ pub async fn refresh_provider(state: &AppState, provider_id: &str) -> ExtractorR
             attempted_at: None,
         };
     }
-    let mut extractor_guard = state.runtime.extractor_started(provider_id).await;
+    let mut extractor_guard = state
+        .runtime
+        .extractor_started(provider_id, debug_max_bytes)
+        .await;
     let client = snapshot.clients.get(provider_id).cloned();
-    let execution = match client {
+    let result = match client {
         Some(client) => {
-            execute(
+            execute_into(
                 provider,
                 &config.extractors.templates,
                 &provider.extractor,
                 client,
-                debug_max_bytes,
+                extractor_guard.debug_mut(),
             )
             .await
         }
-        None => ExtractorExecution {
-            result: Err("提供商 HTTP Client 不存在".to_owned()),
-            debug: None,
-        },
+        None => {
+            let error = "提供商 HTTP Client 不存在".to_owned();
+            if let Some(capture) = extractor_guard.debug_mut().as_mut() {
+                capture.push_bytes(
+                    "extractor",
+                    "extractor_error",
+                    Some(provider.display_name()),
+                    None,
+                    Some("text/plain; charset=utf-8"),
+                    error.as_bytes(),
+                );
+            }
+            Err(error)
+        }
     };
-    let ExtractorExecution { result, debug } = execution;
     let updated_at = now_unix();
     match result {
         Ok(data) => {
             if let Some(error) = result_failure(&data) {
                 tracing::warn!(provider = %provider_id, %error, "provider extractor refresh returned invalid result");
-                extractor_guard
-                    .failed(error.clone(), updated_at, debug)
-                    .await;
+                extractor_guard.failed(error.clone(), updated_at);
                 crate::priority::recompute_provider(state, provider_id).await;
                 return ExtractorRefresh {
                     provider_id: provider_id.to_owned(),
@@ -527,9 +548,7 @@ pub async fn refresh_provider(state: &AppState, provider_id: &str) -> ExtractorR
                     attempted_at: Some(updated_at),
                 };
             }
-            extractor_guard
-                .succeeded(data.clone(), updated_at, debug)
-                .await;
+            extractor_guard.succeeded(data.clone(), updated_at);
             crate::priority::recompute_provider(state, provider_id).await;
             ExtractorRefresh {
                 provider_id: provider_id.to_owned(),
@@ -543,9 +562,7 @@ pub async fn refresh_provider(state: &AppState, provider_id: &str) -> ExtractorR
         }
         Err(error) => {
             tracing::warn!(provider = %provider_id, %error, "provider extractor refresh failed");
-            extractor_guard
-                .failed(error.clone(), updated_at, debug)
-                .await;
+            extractor_guard.failed(error.clone(), updated_at);
             crate::priority::recompute_provider(state, provider_id).await;
             ExtractorRefresh {
                 provider_id: provider_id.to_owned(),
@@ -608,15 +625,7 @@ pub async fn refresh_all(state: &AppState) -> ExtractorRefreshSummary {
 }
 
 pub fn spawn_full_refresh(state: AppState) {
-    tokio::spawn(async move {
-        let summary = refresh_all(&state).await;
-        tracing::info!(
-            refreshed = summary.refreshed,
-            succeeded = summary.succeeded,
-            failed = summary.failed,
-            "provider extractors refreshed"
-        );
-    });
+    state.extractor_refresh_queue.request_all();
 }
 
 pub fn spawn_incremental_refresh(
@@ -624,26 +633,22 @@ pub fn spawn_incremental_refresh(
     previous: Arc<ConfigSnapshot>,
     next: Arc<ConfigSnapshot>,
 ) {
-    state.extractor_refresh_notify.notify_one();
-    tokio::spawn(async move {
-        let templates_changed =
-            previous.config.extractors.templates != next.config.extractors.templates;
-        let previous: HashMap<_, _> = previous
-            .config
-            .providers
-            .iter()
-            .map(|provider| (provider.id.as_str(), provider))
-            .collect();
-        for provider in &next.config.providers {
-            let changed = templates_changed
-                || previous
-                    .get(provider.id.as_str())
-                    .is_none_or(|old| *old != provider);
-            if changed {
-                let _ = refresh_provider(&state, &provider.id).await;
-            }
-        }
+    let templates_changed =
+        previous.config.extractors.templates != next.config.extractors.templates;
+    let previous: HashMap<_, _> = previous
+        .config
+        .providers
+        .iter()
+        .map(|provider| (provider.id.as_str(), provider))
+        .collect();
+    let changed = next.config.providers.iter().filter_map(|provider| {
+        (templates_changed
+            || previous
+                .get(provider.id.as_str())
+                .is_none_or(|old| *old != provider))
+        .then(|| provider.id.clone())
     });
+    state.extractor_refresh_queue.request_providers(changed);
 }
 
 pub fn spawn_scheduler(state: AppState) {
@@ -651,17 +656,50 @@ pub fn spawn_scheduler(state: AppState) {
         loop {
             let interval = state.snapshot().config.extractors.refresh_interval_seconds;
             if interval == 0 {
-                state.extractor_refresh_notify.notified().await;
+                state.extractor_refresh_queue.notified().await;
+                refresh_queued(&state).await;
                 continue;
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(interval)) => {
                     let _ = refresh_all(&state).await;
                 }
-                _ = state.extractor_refresh_notify.notified() => {}
+                _ = state.extractor_refresh_queue.notified() => {
+                    refresh_queued(&state).await;
+                }
             }
         }
     });
+}
+
+async fn refresh_queued(state: &AppState) {
+    let (all, provider_ids) = state.extractor_refresh_queue.take();
+    let summary = if all {
+        refresh_all(state).await
+    } else {
+        let mut providers = Vec::new();
+        for provider_id in provider_ids {
+            let result = refresh_provider(state, &provider_id).await;
+            if result.enabled {
+                providers.push(result);
+            }
+        }
+        let succeeded = providers.iter().filter(|result| result.ok).count();
+        ExtractorRefreshSummary {
+            refreshed: providers.len(),
+            succeeded,
+            failed: providers.len().saturating_sub(succeeded),
+            providers,
+        }
+    };
+    if summary.refreshed > 0 || all {
+        tracing::info!(
+            refreshed = summary.refreshed,
+            succeeded = summary.succeeded,
+            failed = summary.failed,
+            "provider extractors background refresh finished"
+        );
+    }
 }
 
 fn resolve_script<'a>(

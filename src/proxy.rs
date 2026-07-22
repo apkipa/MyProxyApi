@@ -1,4 +1,3 @@
-use crate::debug_capture::DebugCaptureBuilder;
 use crate::model::resolve_upstream_model;
 use crate::response_event::{ResponseErrorInfo as ErrorInfo, ResponseEventKind};
 use crate::routing::{extract_session_keys, ranked_candidates, Candidate};
@@ -6,7 +5,7 @@ use crate::rules::{
     failure_disposition, first_action, long_failure_duration, FailureDisposition, FailureFacts,
     RuleAction, DEFAULT_LONG_FAILURE_SECONDS,
 };
-use crate::state::{now_unix, AppState, AttemptRecord, ConfigSnapshot, RequestRecord};
+use crate::state::{AppState, AttemptRecord, ConfigSnapshot, DownstreamDropMarker, TrackedRequest};
 use crate::usage::TokenUsage;
 use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZlibDecoder, ZstdDecoder};
 use axum::body::{to_bytes, Body};
@@ -20,13 +19,15 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bytes::{Bytes, BytesMut};
 use futures_util::future::{AbortHandle, Abortable};
-use futures_util::{stream, StreamExt};
+use futures_util::{stream, Stream, StreamExt};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::io::{Cursor, Error as IoError, ErrorKind};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 use tokio::sync::mpsc;
@@ -82,7 +83,7 @@ async fn proxy_http_endpoint(
         .capture_messages
         .then_some(config.debug.max_bytes_per_request);
     let (abort_handle, abort_registration) = AbortHandle::new_pair();
-    let request_guard = state
+    let record = state
         .runtime
         .begin_request_with_context(
             config.history_limit,
@@ -94,7 +95,7 @@ async fn proxy_http_endpoint(
         )
         .await;
     match Abortable::new(
-        proxy_http_task(endpoint, state, uri, headers, body, snapshot, request_guard),
+        proxy_http_task(endpoint, state, uri, headers, body, snapshot, record),
         abort_registration,
     )
     .await
@@ -111,22 +112,11 @@ async fn proxy_http_task(
     headers: HeaderMap,
     body: Body,
     snapshot: Arc<ConfigSnapshot>,
-    request_guard: crate::state::RequestGuard,
+    mut record: TrackedRequest,
 ) -> Response {
     let config = &snapshot.config;
-    let request_id = request_guard.request_id();
-    request_guard.set_phase("reading_body");
-    let started_at = now_unix();
-    let mut debug_capture = config.debug.capture_messages.then(|| {
-        DebugCaptureBuilder::new(
-            request_id,
-            match endpoint {
-                ProxyEndpoint::Responses => "http",
-                ProxyEndpoint::AlphaSearch => "alpha_search",
-            },
-            config.debug.max_bytes_per_request,
-        )
-    });
+    let request_id = record.request_id();
+    record.set_phase("reading_body");
     let body_started = Instant::now();
     let body = match to_bytes(body, config.server.max_request_body_bytes).await {
         Ok(body) => body,
@@ -158,7 +148,7 @@ async fn proxy_http_task(
                 %error,
                 "client request body rejected"
             );
-            if let Some(capture) = debug_capture.as_mut() {
+            if let Some(capture) = record.debug_capture.as_mut() {
                 capture.push_bytes(
                     "client_to_proxy",
                     "request_body_error",
@@ -168,14 +158,6 @@ async fn proxy_http_task(
                     message.as_bytes(),
                 );
             }
-            let mut record = empty_record(
-                request_id,
-                started_at,
-                "",
-                false,
-                debug_capture,
-                request_guard,
-            );
             record.usage_expected = false;
             record.push_attempt(AttemptRecord::new(
                 "",
@@ -189,7 +171,7 @@ async fn proxy_http_task(
             return finish_buffered(&state, record, response, config.history_limit).await;
         }
     };
-    if let Some(capture) = debug_capture.as_mut() {
+    if let Some(capture) = record.debug_capture.as_mut() {
         let content_type = header_content_type(&headers);
         capture.push_bytes(
             "client_to_proxy",
@@ -204,14 +186,6 @@ async fn proxy_http_task(
         Ok(value) => value,
         Err(_) => {
             let response = gateway_error(StatusCode::BAD_REQUEST, "请求体必须是 JSON", None, 0);
-            let record = empty_record(
-                request_id,
-                started_at,
-                "",
-                false,
-                debug_capture,
-                request_guard,
-            );
             return finish_buffered(&state, record, response, config.history_limit).await;
         }
     };
@@ -245,14 +219,7 @@ async fn proxy_http_task(
             }
         }
     }
-    let mut record = empty_record(
-        request_id,
-        started_at,
-        &model,
-        stream,
-        debug_capture,
-        request_guard,
-    );
+    record.set_metadata(&model, stream);
     record.usage_expected = endpoint == ProxyEndpoint::Responses;
     let (forward_body, forward_json) = match endpoint {
         ProxyEndpoint::Responses => (body, parsed),
@@ -298,7 +265,7 @@ async fn proxy_inner(
     model: String,
     stream_requested: bool,
     session_keys: Vec<String>,
-    mut record: RequestRecord,
+    mut record: TrackedRequest,
 ) -> Response {
     let config = &snapshot.config;
     record.set_phase("routing");
@@ -1123,7 +1090,6 @@ async fn proxy_inner(
         None,
         total_attempts,
     );
-    record.status = response.status().as_u16();
     finish_buffered(state, record, response, config.history_limit).await
 }
 
@@ -1739,7 +1705,7 @@ fn stream_response(
     manage_response_routing: bool,
     first_output_timeout: Option<Duration>,
     idle_timeout: Duration,
-    mut record: RequestRecord,
+    mut record: TrackedRequest,
 ) -> Response {
     let status = upstream.status();
     let rule_headers = upstream.headers().clone();
@@ -1763,8 +1729,10 @@ fn stream_response(
     record.set_phase("streaming");
     let (stream_abort, stream_registration) = AbortHandle::new_pair();
     record.replace_abort_handle(stream_abort);
-    let _stream_task = tokio::spawn(Abortable::new(
-        async move {
+    let downstream_drop_marker = record.downstream_drop_marker();
+    let stream_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        let _ = Abortable::new(
+            async move {
             let config = &snapshot.config;
             let provider = &config.providers[provider_index];
             let provider_id = provider.id.clone();
@@ -1860,7 +1828,11 @@ fn stream_response(
                                 }
                                 continue;
                             }
-                            capture.push(&chunk, chunk_at_ms);
+                    capture.push(&chunk, chunk_at_ms);
+                    if let Some(terminal) = capture.terminal_snapshot() {
+                        record.apply_usage(&terminal.usage);
+                        record.mark_success(status.as_u16());
+                    }
                             if let (Some(debug), Some(index)) =
                                 (record.debug_capture.as_mut(), debug_response_index)
                             {
@@ -1919,25 +1891,26 @@ fn stream_response(
                 let decoded_trace = stream_trace
                     .as_ref()
                     .map(|_| StreamChunkCollector::new(is_sse));
-                let mut decode_task = AbortOnDropHandle::new(tokio::spawn(decode_response_stream(
+                let mut decode_future = Box::pin(decode_response_stream(
                     encoded_receiver,
                     content_codings,
                     decoded_output,
                     is_sse,
-                    record.debug_capture.take(),
+                    &mut record,
+                    status.as_u16(),
                     debug_response_index,
                     started,
                     decoded_trace,
                     first_output_deadline,
                     idle_timeout,
-                )));
+                ));
                 let mut decoder_stopped = false;
                 let mut early_decode_outcome = None;
 
                 loop {
                     let item = match tokio::time::timeout(idle_timeout, async {
                         tokio::select! {
-                            outcome = &mut decode_task => {
+                            outcome = &mut decode_future => {
                                 early_decode_outcome = Some(outcome);
                                 None
                             }
@@ -1950,12 +1923,7 @@ fn stream_response(
                         Err(_) => {
                             let message = "上游响应流静默超时".to_owned();
                             failure = Some(("timeout", message.clone()));
-                            let _ = send_body_with_timeout(
-                                &encoded_sender,
-                                Err(IoError::other(message)),
-                                idle_timeout,
-                            )
-                            .await;
+                            let _ = encoded_sender.try_send(Err(IoError::other(message)));
                             break;
                         }
                     };
@@ -1979,14 +1947,21 @@ fn stream_response(
                                 }
                                 continue;
                             }
-                            match tokio::time::timeout(
-                                idle_timeout,
-                                encoded_sender.send(Ok(chunk.clone())),
-                            )
-                            .await
-                            {
-                                Ok(Ok(())) => {}
-                                Ok(Err(_)) => {
+                            let send = encoded_sender.send(Ok(chunk.clone()));
+                            tokio::pin!(send);
+                            let sent = tokio::time::timeout(idle_timeout, async {
+                                tokio::select! {
+                                    outcome = &mut decode_future => {
+                                        early_decode_outcome = Some(outcome);
+                                        None
+                                    }
+                                    result = &mut send => Some(result),
+                                }
+                            })
+                            .await;
+                            match sent {
+                                Ok(Some(Ok(()))) => {}
+                                Ok(Some(Err(_))) => {
                                     if let Some(trace) = stream_trace.as_mut() {
                                         trace.chunks.record(
                                             "upstream_encoded",
@@ -1999,6 +1974,7 @@ fn stream_response(
                                     decoder_stopped = true;
                                     break;
                                 }
+                                Ok(None) => break,
                                 Err(_) => {
                                     if let Some(trace) = stream_trace.as_mut() {
                                         trace.chunks.record(
@@ -2050,12 +2026,8 @@ fn stream_response(
                             };
                             let message = compact_error(&error.to_string());
                             failure = Some((kind, message.clone()));
-                            let _ = send_body_with_timeout(
-                                &encoded_sender,
-                                Err(IoError::other(message.clone())),
-                                idle_timeout,
-                            )
-                            .await;
+                            let _ = encoded_sender
+                                .try_send(Err(IoError::other(message.clone())));
                             break;
                         }
                     }
@@ -2064,66 +2036,48 @@ fn stream_response(
 
                 let decode_outcome = match early_decode_outcome {
                     Some(outcome) => outcome,
-                    None => decode_task.await,
+                    None => (&mut decode_future).await,
                 };
-                match decode_outcome {
-                    Ok(outcome) => {
-                        let DecodedStreamOutcome {
-                            captured,
-                            debug_capture,
-                            client_closed: decoder_client_closed,
-                            error,
-                            stream_trace: decoded_trace,
-                        } = outcome;
-                        record.debug_capture = debug_capture;
-                        if let (Some(trace), Some(decoded_trace)) =
-                            (stream_trace.as_mut(), decoded_trace)
-                        {
-                            trace.merge(decoded_trace);
-                        }
-                        if let Some((kind, message)) = error {
-                            tracing::warn!(provider = %provider_id, %message, "failed to decode upstream response body");
-                            if failure.is_none() {
-                                failure = Some((kind, message.clone()));
-                            }
-                            if preserve_content_encoding && !client_closed && !captured.completed {
-                                let _ = send_body_with_timeout(
-                                    &sender,
-                                    Err(IoError::new(ErrorKind::InvalidData, message)),
-                                    idle_timeout,
-                                )
-                                .await;
-                            }
-                        } else if decoder_client_closed && failure.is_none() {
-                            client_closed = true;
-                        } else if decoder_stopped && failure.is_none() && !client_closed {
-                            let message = "上游响应解码任务提前结束".to_owned();
-                            failure = Some(("body", message.clone()));
-                            let _ = send_body_with_timeout(
-                                &sender,
-                                Err(IoError::new(ErrorKind::InvalidData, message)),
-                                idle_timeout,
-                            )
-                            .await;
-                        }
-                        captured
+                drop(decode_future);
+                let DecodedStreamOutcome {
+                    captured,
+                    client_closed: decoder_client_closed,
+                    error,
+                    stream_trace: decoded_trace,
+                } = decode_outcome;
+                if let (Some(trace), Some(decoded_trace)) =
+                    (stream_trace.as_mut(), decoded_trace)
+                {
+                    trace.merge(decoded_trace);
+                }
+                if let Some((kind, message)) = error {
+                    tracing::warn!(provider = %provider_id, %message, "failed to decode upstream response body");
+                    if failure.is_none() {
+                        failure = Some((kind, message.clone()));
                     }
-                    Err(error) => {
-                        let message = compact_error(&error.to_string());
-                        failure = Some(("body", message.clone()));
-                        tracing::error!(%error, provider = %provider_id, "response decoder task failed");
+                    if preserve_content_encoding && !client_closed && !captured.completed {
                         let _ = send_body_with_timeout(
                             &sender,
-                            Err(IoError::other(message)),
+                            Err(IoError::new(ErrorKind::InvalidData, message)),
                             idle_timeout,
                         )
                         .await;
-                        CapturedResponse::default()
                     }
+                } else if decoder_client_closed && failure.is_none() {
+                    client_closed = true;
+                } else if decoder_stopped && failure.is_none() && !client_closed {
+                    let message = "上游响应解码任务提前结束".to_owned();
+                    failure = Some(("body", message.clone()));
+                    let _ = send_body_with_timeout(
+                        &sender,
+                        Err(IoError::new(ErrorKind::InvalidData, message)),
+                        idle_timeout,
+                    )
+                    .await;
                 }
+                captured
             };
 
-            record.finished_at = now_unix();
             if record.usage_expected {
                 record.apply_usage(&captured.usage);
             }
@@ -2138,8 +2092,15 @@ fn stream_response(
                             .clone()
                             .unwrap_or_else(|| "上游返回 response.failed".to_owned()),
                     ));
-                } else if is_sse && !captured.output_started {
-                    failure = Some(("premature_eof", "上游 SSE 在首次实际输出前结束".to_owned()));
+                } else if is_sse {
+                    failure = Some((
+                        "premature_eof",
+                        if captured.output_started {
+                            "上游 SSE 在 response.completed 前结束".to_owned()
+                        } else {
+                            "上游 SSE 在首次实际输出前结束".to_owned()
+                        },
+                    ));
                 }
             }
 
@@ -2171,6 +2132,7 @@ fn stream_response(
 
             if let Some((kind, message)) = failure {
                 let latency_ms = elapsed_ms(started);
+                record.mark_failure(status.as_u16());
                 state
                     .runtime
                     .provider_failed(
@@ -2223,10 +2185,9 @@ fn stream_response(
                     Some(kind),
                     latency_ms,
                 ));
-                record.status = status.as_u16();
-                record.success = false;
                 tracing::warn!(provider = %provider_id, %message, "upstream responses stream failed");
             } else if client_closed {
+                record.mark_aborted(499);
                 record.push_attempt(AttemptRecord::new(
                     &provider_id,
                     provider_attempt,
@@ -2235,12 +2196,11 @@ fn stream_response(
                     Some("downstream"),
                     elapsed_ms(started),
                 ));
-                record.status = 499;
-                record.success = false;
             } else {
                 let latency_ms = captured
                     .completed_at_ms
                     .unwrap_or_else(|| elapsed_ms(started));
+                record.mark_success(status.as_u16());
                 if manage_response_routing {
                     state
                         .runtime
@@ -2282,17 +2242,13 @@ fn stream_response(
                     None,
                     latency_ms,
                 ));
-                record.status = status.as_u16();
-                record.success = true;
                 tracing::info!(provider = %provider_id, status = status.as_u16(), latency_ms, "proxied responses stream completed");
             }
-            state
-                .runtime
-                .finish_request(record, config.history_limit)
-                .await;
-        },
-        stream_registration,
-    ));
+            },
+            stream_registration,
+        )
+        .await;
+    }));
 
     let mut response = Response::builder().status(status);
     copy_headers(response.headers_mut().expect("response headers"), &headers);
@@ -2302,13 +2258,36 @@ fn stream_response(
         attempts,
     );
     response
-        .body(Body::from_stream(ReceiverStream::new(receiver)))
+        .body(Body::from_stream(ResponseBodyStream {
+            receiver: ReceiverStream::new(receiver),
+            _task: stream_task,
+            downstream_drop_marker,
+        }))
         .expect("valid upstream response")
+}
+
+struct ResponseBodyStream {
+    receiver: ReceiverStream<Result<Bytes, IoError>>,
+    _task: AbortOnDropHandle<()>,
+    downstream_drop_marker: DownstreamDropMarker,
+}
+
+impl Drop for ResponseBodyStream {
+    fn drop(&mut self) {
+        self.downstream_drop_marker.mark_dropped();
+    }
+}
+
+impl Stream for ResponseBodyStream {
+    type Item = Result<Bytes, IoError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.receiver).poll_next(context)
+    }
 }
 
 struct DecodedStreamOutcome {
     captured: CapturedResponse,
-    debug_capture: Option<DebugCaptureBuilder>,
     client_closed: bool,
     error: Option<(&'static str, String)>,
     stream_trace: Option<StreamChunkCollector>,
@@ -2320,7 +2299,8 @@ async fn decode_response_stream(
     content_codings: Vec<ContentCoding>,
     mut output: Option<mpsc::Sender<Result<Bytes, IoError>>>,
     is_sse: bool,
-    mut debug_capture: Option<DebugCaptureBuilder>,
+    record: &mut TrackedRequest,
+    success_status: u16,
     debug_response_index: Option<usize>,
     started: Instant,
     mut stream_trace: Option<StreamChunkCollector>,
@@ -2369,7 +2349,13 @@ async fn decode_response_stream(
                 let chunk_at_ms = elapsed_ms(started);
                 let chunk = buffer.split().freeze();
                 capture.push(&chunk, chunk_at_ms);
-                if let (Some(debug), Some(index)) = (debug_capture.as_mut(), debug_response_index) {
+                if let Some(terminal) = capture.terminal_snapshot() {
+                    record.apply_usage(&terminal.usage);
+                    record.mark_success(success_status);
+                }
+                if let (Some(debug), Some(index)) =
+                    (record.debug_capture.as_mut(), debug_response_index)
+                {
                     debug.append_bytes(index, &chunk);
                 }
                 if let Some(sender) = output.as_mut() {
@@ -2423,7 +2409,6 @@ async fn decode_response_stream(
 
     DecodedStreamOutcome {
         captured: capture.finish(elapsed_ms(started)),
-        debug_capture,
         client_closed,
         error: failure,
         stream_trace,
@@ -2431,65 +2416,27 @@ async fn decode_response_stream(
 }
 
 async fn finish_buffered(
-    state: &AppState,
-    mut record: RequestRecord,
+    _state: &AppState,
+    mut record: TrackedRequest,
     response: Response,
-    history_limit: usize,
+    _history_limit: usize,
 ) -> Response {
-    record.finished_at = now_unix();
-    record.status = response.status().as_u16();
-    record.success = response.status().is_success();
-    state.runtime.finish_request(record, history_limit).await;
+    if response.status().is_success() {
+        record.mark_success(response.status().as_u16());
+    } else {
+        record.mark_failure(response.status().as_u16());
+    }
     response
 }
 
 async fn finish_failed_buffered(
-    state: &AppState,
-    mut record: RequestRecord,
+    _state: &AppState,
+    mut record: TrackedRequest,
     response: Response,
-    history_limit: usize,
+    _history_limit: usize,
 ) -> Response {
-    record.finished_at = now_unix();
-    record.status = response.status().as_u16();
-    record.success = false;
-    state.runtime.finish_request(record, history_limit).await;
+    record.mark_failure(response.status().as_u16());
     response
-}
-
-fn empty_record(
-    id: u64,
-    started_at: u64,
-    model: &str,
-    stream: bool,
-    debug_capture: Option<DebugCaptureBuilder>,
-    request_guard: crate::state::RequestGuard,
-) -> RequestRecord {
-    let mut record = RequestRecord {
-        id,
-        history_sequence: 0,
-        started_at,
-        finished_at: 0,
-        model: model.to_owned(),
-        stream,
-        provider_id: None,
-        status: 0,
-        success: false,
-        debug_capture_available: false,
-        usage_reported: false,
-        usage_expected: true,
-        input_tokens: 0,
-        output_tokens: 0,
-        reasoning_tokens: 0,
-        cached_tokens: 0,
-        cache_read_tokens: 0,
-        cache_creation_tokens: 0,
-        total_tokens: 0,
-        attempts: Vec::new(),
-        debug_capture,
-        request_guard: Some(request_guard),
-    };
-    record.set_metadata(model, stream);
-    record
 }
 
 struct BufferedResponse {
@@ -3249,6 +3196,21 @@ impl UsageCapture {
         self.response_scanner
             .as_ref()
             .is_some_and(|scanner| scanner.completed)
+    }
+
+    fn terminal_snapshot(&self) -> Option<CapturedResponse> {
+        let scanner = self
+            .response_scanner
+            .as_ref()
+            .filter(|scanner| scanner.completed)?;
+        Some(CapturedResponse {
+            usage: scanner.usage,
+            response_id: scanner.response_id.clone(),
+            completed: true,
+            completed_at_ms: scanner.completed_at_ms,
+            output_started: scanner.output_started,
+            failure: None,
+        })
     }
 
     fn push(&mut self, chunk: &[u8], at_ms: u64) {

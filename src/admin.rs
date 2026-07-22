@@ -1,5 +1,5 @@
 use crate::config::{
-    save_atomic_async, save_raw_atomic_async, AdvancedPriorityConfig, AppConfig, ExtractorSettings,
+    save_atomic, save_raw_atomic, AdvancedPriorityConfig, AppConfig, ExtractorSettings,
     ModelMapping, ProviderConfig, ProviderExtractorConfig, ProviderModels,
 };
 use crate::extractor;
@@ -369,7 +369,7 @@ pub async fn put_config(State(state): State<AppState>, Json(input): Json<ConfigI
         Ok(clients) => clients,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
     };
-    if let Err(error) = save_atomic_async(state.config_path.as_ref(), &next).await {
+    if let Err(error) = save_atomic(state.config_path.as_ref(), &next) {
         tracing::error!(%error, "failed to save config");
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "保存配置失败".to_owned());
     }
@@ -457,7 +457,7 @@ pub async fn put_settings(
     if let Err(error) = next.validate() {
         return api_error(StatusCode::BAD_REQUEST, error);
     }
-    if let Err(error) = save_atomic_async(state.config_path.as_ref(), &next).await {
+    if let Err(error) = save_atomic(state.config_path.as_ref(), &next) {
         tracing::error!(%error, "failed to save settings");
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "保存设置失败".to_owned());
     }
@@ -514,9 +514,9 @@ pub async fn put_raw_config(
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
     };
     let save_result = if repaired {
-        save_atomic_async(state.config_path.as_ref(), &next).await
+        save_atomic(state.config_path.as_ref(), &next)
     } else {
-        save_raw_atomic_async(state.config_path.as_ref(), &input.content).await
+        save_raw_atomic(state.config_path.as_ref(), &input.content)
     };
     if let Err(error) = save_result {
         tracing::error!(%error, "failed to save raw config");
@@ -775,7 +775,7 @@ pub async fn copy_provider(State(state): State<AppState>, Path(id): Path<String>
         Ok(clients) => clients,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
     };
-    if let Err(error) = save_atomic_async(state.config_path.as_ref(), &next).await {
+    if let Err(error) = save_atomic(state.config_path.as_ref(), &next) {
         tracing::error!(%error, "failed to save copied provider");
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,

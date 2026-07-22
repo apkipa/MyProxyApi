@@ -28,7 +28,7 @@ code { font-family: "SFMono-Regular", Consolas, monospace; font-size: 12px; }
 .topbar > .quiet { justify-self: end; }
 
 .page { width: min(1180px, calc(100% - 40px)); margin: 34px auto 80px; }
-.metrics { display: grid; grid-template-columns: repeat(5, 1fr); background: white; border: 1px solid #e4e4df; border-radius: 14px; overflow: hidden; }
+.metrics { display: grid; grid-template-columns: repeat(6, 1fr); background: white; border: 1px solid #e4e4df; border-radius: 14px; overflow: hidden; }
 .metrics > div, .metrics > button { min-width: 0; padding: 20px 22px; border: 0; border-right: 1px solid #ecece8; background: white; color: #171717; text-align: left; }
 .metrics > :last-child { border-right: 0; }
 .metrics > button:hover { background: #f8f8f5; }
@@ -272,7 +272,7 @@ tr:last-child td { border: 0; }
   .metrics { grid-template-columns: 1fr 1fr; }
   .metrics > div, .metrics > button { border-bottom: 1px solid #ecece8; }
   .metrics > :nth-child(2n) { border-right: 0; }
-  .metrics > :last-child { grid-column: 1 / -1; border-bottom: 0; }
+  .metrics > :nth-last-child(-n + 2) { border-bottom: 0; }
   .gateway-recent { grid-template-columns: 1fr; gap: 10px; }
   .provider-row { grid-template-columns: auto 1fr auto; gap: 12px; }
   .priority, .provider-stat { display: none; }

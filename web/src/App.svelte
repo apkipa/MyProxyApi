@@ -980,7 +980,7 @@
   }
 
   function attemptOutcomeLabel(outcome) {
-    return ({ success: '成功', client_closed: '客户端断开', aborted: '任务取消', body_rejected: '请求体拒绝', short_retry: '短失败重试', long_failure: '长失败', skip_provider: '跳过供应商', pass_through: '透传' })[outcome] || outcome || '失败'
+    return ({ success: '成功', client_closed: '客户端断开', aborted: '中止', body_rejected: '请求体拒绝', short_retry: '短失败重试', long_failure: '长失败', skip_provider: '跳过供应商', pass_through: '透传' })[outcome] || outcome || '失败'
   }
 
   function toggleRequestDetails(requestId) {
@@ -1006,7 +1006,7 @@
       inFlightRequests = inFlightRequests.map((request) => request.id === requestId
         ? { ...request, cancel_requested: true }
         : request)
-      toast.success(`已中断请求 #${requestId}`)
+      toast.success(`已请求中断 #${requestId}`)
       await refreshRuntime()
       if (inFlightModalOpen) inFlightRequests = await api('/api/in-flight')
     } catch (error) {
@@ -1145,6 +1145,7 @@
       <div><span>请求</span><strong>{stats.gateway?.requests || 0}</strong></div>
       <div><span>成功</span><strong>{stats.gateway?.successes || 0}</strong></div>
       <div><span>失败</span><strong>{stats.gateway?.failures || 0}</strong></div>
+      <div><span>中止</span><strong>{stats.gateway?.aborted || 0}</strong></div>
       <button class="in-flight-metric" aria-label="查看所有进行中请求" on:click={openInFlightModal}><span>进行中</span><strong>{stats.gateway?.in_flight || 0}</strong></button>
       <div class="token-metric" title={tokenUsageTitle(stats.gateway)}>
         <span>Token</span><strong>{formatTokens(stats.gateway?.total_tokens)}</strong>
@@ -1264,7 +1265,7 @@
           <tbody>{#each visibleHistory as request (request.id)}
             <tr>
               <td>{formatTime(request.finished_at)}</td><td><code>{request.model || '—'}</code></td><td>{providerNameById[request.provider_id] || '—'}</td>
-              <td><span class:danger={!request.success} class="status">{request.status}</span></td>
+              <td><span class:danger={!request.success && !request.aborted} class:off={request.aborted} class="status">{request.status}</span></td>
               <td>
                 <button class="attempt-toggle" disabled={!request.attempts?.length} aria-label="查看上游调用明细" aria-expanded={expandedRequestId === request.id} on:click={() => toggleRequestDetails(request.id)}>
                   <span>{request.attempts?.length || 0}</span>
@@ -1293,7 +1294,7 @@
                     <div class="attempt-item">
                       <span class="attempt-index">#{index + 1}</span>
                       <strong>{attempt.provider_id ? (providerNameById[attempt.provider_id] || '已删除提供商') : '代理入口'}</strong>
-                      <span class:success={attempt.outcome === 'success'} class:neutral={attempt.outcome === 'client_closed'} class:failure={!['success', 'client_closed'].includes(attempt.outcome)} class="attempt-outcome">{attemptOutcomeLabel(attempt.outcome)}</span>
+                      <span class:success={attempt.outcome === 'success'} class:neutral={['client_closed', 'aborted'].includes(attempt.outcome)} class:failure={!['success', 'client_closed', 'aborted'].includes(attempt.outcome)} class="attempt-outcome">{attemptOutcomeLabel(attempt.outcome)}</span>
                       <code>{attempt.status ? `HTTP ${attempt.status}` : attempt.error_kind || '—'}</code>
                       <span class="muted">{attempt.latency_ms} ms</span>
                     </div>

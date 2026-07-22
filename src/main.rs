@@ -32,7 +32,7 @@ use std::env;
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Mutex;
 use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
 use tower_http::compression::{CompressionLayer, CompressionLevel};
 use tower_http::decompression::RequestDecompressionLayer;
@@ -74,7 +74,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             config, clients,
         ))),
         model_catalog: Arc::new(model_catalog::ModelCatalogStore::default()),
-        extractor_refresh_notify: Arc::new(Notify::new()),
+        model_refresh_queue: Arc::new(state::RefreshQueue::default()),
+        extractor_refresh_queue: Arc::new(state::RefreshQueue::default()),
         config_update_lock: Arc::new(Mutex::new(())),
         management_auth: Arc::new(management_auth::ManagementAuthLimiter::new()),
         runtime,
@@ -82,9 +83,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     watcher::spawn(state.clone())?;
     priority::recompute_all(&state).await;
+    model_catalog::spawn_scheduler(state.clone());
+    extractor::spawn_scheduler(state.clone());
     model_catalog::spawn_full_refresh(state.clone());
     extractor::spawn_full_refresh(state.clone());
-    extractor::spawn_scheduler(state.clone());
 
     let mut api = Router::new().route("/health", get(admin::health));
 

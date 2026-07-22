@@ -6,7 +6,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use futures_util::future::join_all;
+use futures_util::{future::join_all, StreamExt};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -132,17 +132,7 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
 }
 
 pub fn spawn_full_refresh(state: AppState) {
-    tokio::spawn(async move {
-        let summary = refresh_all(&state).await;
-        tracing::info!(
-            providers = summary.providers,
-            updated = summary.updated,
-            configured = summary.configured,
-            failed = summary.failed,
-            available_models = summary.available_models,
-            "model catalog startup refresh finished"
-        );
-    });
+    state.model_refresh_queue.request_all();
 }
 
 pub fn spawn_incremental_refresh(
@@ -150,17 +140,50 @@ pub fn spawn_incremental_refresh(
     previous: Arc<ConfigSnapshot>,
     next: Arc<ConfigSnapshot>,
 ) {
+    let previous_by_id: HashMap<_, _> = previous
+        .config
+        .providers
+        .iter()
+        .map(|provider| (provider.id.as_str(), provider))
+        .collect();
+    let changed = next
+        .config
+        .providers
+        .iter()
+        .filter(|provider| previous_by_id.get(provider.id.as_str()).copied() != Some(*provider))
+        .map(|provider| provider.id.clone());
+    state.model_refresh_queue.request_providers(changed);
+}
+
+pub fn spawn_scheduler(state: AppState) {
     tokio::spawn(async move {
-        let summary = refresh_changed(&state, &previous.config, &next.config).await;
-        if summary.providers > 0 {
-            tracing::info!(
-                providers = summary.providers,
-                updated = summary.updated,
-                configured = summary.configured,
-                failed = summary.failed,
-                available_models = summary.available_models,
-                "model catalog incremental refresh finished"
-            );
+        loop {
+            state.model_refresh_queue.notified().await;
+            let (all, provider_ids) = state.model_refresh_queue.take();
+            let summary = if all {
+                refresh_all(&state).await
+            } else {
+                let ids = provider_ids.into_iter().collect::<HashSet<_>>();
+                let snapshot = state.snapshot();
+                let selected = snapshot
+                    .config
+                    .providers
+                    .iter()
+                    .filter(|provider| ids.contains(&provider.id))
+                    .cloned()
+                    .collect();
+                refresh_selected(&state, selected).await
+            };
+            if summary.providers > 0 || all {
+                tracing::info!(
+                    providers = summary.providers,
+                    updated = summary.updated,
+                    configured = summary.configured,
+                    failed = summary.failed,
+                    available_models = summary.available_models,
+                    "model catalog background refresh finished"
+                );
+            }
         }
     });
 }
@@ -168,25 +191,6 @@ pub fn spawn_incremental_refresh(
 pub async fn refresh_all(state: &AppState) -> ModelRefreshSummary {
     let snapshot = state.snapshot();
     refresh_selected(state, snapshot.config.providers.clone()).await
-}
-
-pub async fn refresh_changed(
-    state: &AppState,
-    previous: &AppConfig,
-    next: &AppConfig,
-) -> ModelRefreshSummary {
-    let previous_by_id: HashMap<_, _> = previous
-        .providers
-        .iter()
-        .map(|provider| (provider.id.as_str(), provider))
-        .collect();
-    let changed = next
-        .providers
-        .iter()
-        .filter(|provider| previous_by_id.get(provider.id.as_str()).copied() != Some(*provider))
-        .cloned()
-        .collect();
-    refresh_selected(state, changed).await
 }
 
 pub async fn refresh_provider(
@@ -387,36 +391,50 @@ pub async fn fetch_upstream_models(
     let url = provider
         .models_url()
         .map_err(|error| ModelFetchError::Invalid(error.to_owned()))?;
-    let response = match tokio::time::timeout(
-        Duration::from_secs(provider.timeout_seconds),
-        client.get(url).bearer_auth(&provider.api_key).send(),
-    )
+    let timeout = Duration::from_secs(provider.timeout_seconds);
+    match tokio::time::timeout(timeout, async {
+        let response = client
+            .get(url)
+            .bearer_auth(&provider.api_key)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|error| ModelFetchError::Upstream(format!("拉取模型失败: {error}")))?;
+        let status = response.status();
+        let body = read_model_body(response).await?;
+        if !status.is_success() {
+            return Err(ModelFetchError::Upstream(format!(
+                "模型接口返回 HTTP {}: {}",
+                status.as_u16(),
+                String::from_utf8_lossy(&body)
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+            )));
+        }
+        let value = serde_json::from_slice::<Value>(&body).map_err(|error| {
+            ModelFetchError::Upstream(format!("模型响应不是有效 JSON: {error}"))
+        })?;
+        let mut models = extract_model_names(&value);
+        normalize_models(&mut models);
+        Ok(models)
+    })
     .await
     {
-        Ok(Ok(response)) => response,
-        Ok(Err(error)) => return Err(ModelFetchError::Upstream(format!("拉取模型失败: {error}"))),
-        Err(_) => return Err(ModelFetchError::Timeout("拉取模型超时".to_owned())),
-    };
-    let status = response.status();
-    let body = response
-        .bytes()
-        .await
-        .map_err(|error| ModelFetchError::Upstream(format!("读取模型响应失败: {error}")))?;
-    if !status.is_success() {
-        return Err(ModelFetchError::Upstream(format!(
-            "模型接口返回 HTTP {}: {}",
-            status.as_u16(),
-            String::from_utf8_lossy(&body)
-                .chars()
-                .take(300)
-                .collect::<String>()
-        )));
+        Ok(result) => result,
+        Err(_) => Err(ModelFetchError::Timeout("拉取模型超时".to_owned())),
     }
-    let value = serde_json::from_slice::<Value>(&body)
-        .map_err(|error| ModelFetchError::Upstream(format!("模型响应不是有效 JSON: {error}")))?;
-    let mut models = extract_model_names(&value);
-    normalize_models(&mut models);
-    Ok(models)
+}
+
+async fn read_model_body(response: reqwest::Response) -> Result<Vec<u8>, ModelFetchError> {
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|error| ModelFetchError::Upstream(format!("读取模型响应失败: {error}")))?;
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn normalize_models(models: &mut Vec<String>) {

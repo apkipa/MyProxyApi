@@ -61,9 +61,7 @@ async fn reload(state: &AppState) {
         return;
     }
     if repaired {
-        if let Err(error) =
-            crate::config::save_atomic_async(state.config_path.as_ref(), &next).await
-        {
+        if let Err(error) = crate::config::save_atomic(state.config_path.as_ref(), &next) {
             tracing::warn!(%error, "failed to persist repaired config; keeping previous config");
             return;
         }

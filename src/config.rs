@@ -701,55 +701,41 @@ pub fn save_raw_atomic(path: &Path, content: &str) -> ConfigResult<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let result = (|| -> std::io::Result<()> {
-        let mut file = options.open(&temp_path)?;
-        file.write_all(content.as_bytes())?;
-        drop(file);
-        fs::rename(&temp_path, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
-    }
-    result?;
-    Ok(())
-}
-
-pub async fn save_atomic_async(path: &Path, config: &AppConfig) -> ConfigResult<()> {
-    config.validate().map_err(config_error)?;
-    let yaml = serde_yaml::to_string(config)?;
-    save_raw_atomic_async(path, &yaml).await
-}
-
-pub async fn save_raw_atomic_async(path: &Path, content: &str) -> ConfigResult<()> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let temp_path = config_temp_path(path);
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        options.mode(0o600);
-    }
-    let mut file = match options.open(&temp_path).await {
-        Ok(file) => file,
-        Err(error) => return Err(error.into()),
-    };
-    use tokio::io::AsyncWriteExt;
-    if let Err(error) = file.write_all(content.as_bytes()).await {
-        drop(file);
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(error.into());
-    }
+    let mut temp_guard = TempPathGuard::new(temp_path.clone());
+    let mut file = options.open(&temp_path)?;
+    temp_guard.arm();
+    file.write_all(content.as_bytes())?;
     drop(file);
-    if let Err(error) = tokio::fs::rename(&temp_path, path).await {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(error.into());
-    }
+    fs::rename(&temp_path, path)?;
+    temp_guard.disarm();
     Ok(())
+}
+
+struct TempPathGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempPathGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: false }
+    }
+
+    fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn config_temp_path(path: &Path) -> PathBuf {
