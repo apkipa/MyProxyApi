@@ -948,6 +948,8 @@ pub async fn test_provider(
     };
     let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     let status = response.status();
+    // TODO(timeout): Provider Test 的错误响应体读取目前没有独立超时，供应商只返回响应头
+    // 后停住时会占住管理请求；应与代理请求使用一致的 body 读取超时策略。
     let body = response.bytes().await.unwrap_or_default();
     let preview = String::from_utf8_lossy(&body)
         .chars()

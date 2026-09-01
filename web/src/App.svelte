@@ -46,7 +46,7 @@
     management_key: '',
     api_keys: [],
     websocket: { managed: true },
-    responses: { retry_before_output: true },
+    responses: { retry_before_output: true, stream_error_marks_long_failure: true },
     session_affinity: { ttl_seconds: 86400 },
     history_limit: 1000,
     log_limit: 2000,
@@ -201,7 +201,8 @@
         managed: nextSettings.websocket?.managed ?? true
       },
       responses: {
-        retry_before_output: nextSettings.responses?.retry_before_output ?? true
+        retry_before_output: nextSettings.responses?.retry_before_output ?? true,
+        stream_error_marks_long_failure: nextSettings.responses?.stream_error_marks_long_failure ?? true
       },
       debug: {
         capture_messages: nextSettings.debug?.capture_messages ?? false,
@@ -1394,7 +1395,11 @@
               <span>实际输出前允许重试</span>
               <button type="button" class:checked={settings.responses.retry_before_output} class="switch" aria-label="实际输出前允许重试" aria-pressed={settings.responses.retry_before_output} on:click={() => { settings.responses.retry_before_output = !settings.responses.retry_before_output; settings = { ...settings } }}><span></span></button>
             </div>
-            <p class="settings-note">暂存 created / in_progress / keepalive；流内失败仍由有序失败规则决定是否重试。</p>
+            <div class="provider-option-row">
+              <span>流中途失败时封禁提供商</span>
+              <button type="button" class:checked={settings.responses.stream_error_marks_long_failure} class="switch" aria-label="流中途失败时封禁提供商" aria-pressed={settings.responses.stream_error_marks_long_failure} on:click={() => { settings.responses.stream_error_marks_long_failure = !settings.responses.stream_error_marks_long_failure; settings = { ...settings } }}><span></span></button>
+            </div>
+            <p class="settings-note">关闭后，已开始透传的 HTTP SSE、托管 WS 和透明 WS 遇到中途错误仍会把错误交给客户端，但不会将提供商标记为长失败。</p>
           </section>
 
           <section class="settings-card">

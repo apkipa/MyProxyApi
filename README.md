@@ -150,7 +150,7 @@ HTTP 流式请求还会附加一条 `stream_trace` 调试消息，记录上游�
 
 Responses 流观察到 `response.completed`、`response.done` 或 `response.incomplete` 后锁定本次调用为已返回的终止结果，但不会主动结束上游流；`response.incomplete` 保留原始状态和原因，不触发供应商失败降级。终止后的下游关闭或传输错误只写入日志与 Debug，不会覆盖结果、触发失败规则或标记长失败。0 字节 chunk 直接忽略。
 
-`responses.retry_before_output` 默认开启。普通 HTTP Responses 与托管 WebSocket turn 都会先暂存 `response.created`、`response.in_progress` 和 `keepalive`；在实际输出前收到 `error` 或 `response.failed` 时，丢弃暂存事件并按失败规则处理。关闭后这些事件立即透传，流内失败仍会被正确统计。暂存固定上限为 1 MiB，keepalive 同样计入上限；超限后立即透传并不再重试。无论是否允许重试，普通 HTTP 的提供商 `timeout_seconds` 都覆盖从发起请求到首次实际输出；开始实际输出后，它作为相邻上游数据包之间的最大静默间隔，防止半截流永久挂起。首次输出前结束使用 `error.kind = premature_eof`。
+`responses.retry_before_output` 默认开启。普通 HTTP Responses 与托管 WebSocket turn 都会先暂存 `response.created`、`response.in_progress` 和 `keepalive`；在实际输出前收到 `error` 或 `response.failed` 时，丢弃暂存事件并按失败规则处理。关闭后这些事件立即透传，流内失败仍会被正确统计。暂存固定上限为 1 MiB，keepalive 同样计入上限；超限后立即透传并不再重试。`responses.stream_error_marks_long_failure` 默认开启：已开始向客户端输出的 HTTP SSE、托管 WS 或透明 WS 在终态前出错时，仍按命中规则标记长失败；关闭后错误照常透传和计入失败，但不会封禁提供商。它不影响首个实际输出前的正常重试/降级规则，也不影响终态之后的传输错误。无论是否允许重试，普通 HTTP 的提供商 `timeout_seconds` 都覆盖从发起请求到首次实际输出；开始实际输出后，它作为相邻上游数据包之间的最大静默间隔，防止半截流永久挂起。首次输出前结束使用 `error.kind = premature_eof`。
 
 ## 规则
 
@@ -254,7 +254,7 @@ x86_64-unknown-linux-gnu.2.17
 
 ## 说明
 
-- UI 保存配置时会原子重写 YAML，因此不会保留原文件注释；建议将说明保留在 `config.example.yml`。
+- UI 保存配置时会先将同目录临时文件完整同步到磁盘，再原子替换 YAML，因此磁盘空间不足会使保存失败并保留旧配置；原文件注释仍不会保留，建议将说明保留在 `config.example.yml`。
 - 热重载会更新 API Key、规则、提供商、代理 Client、模型映射、粘性 TTL、请求体上限和内存保留上限。`server.listen`、`server.web_dir` 以及管理界面的启用/禁用状态需要重启才能改变。
 - 内存统计、请求历史、日志、长失败状态和会话粘性在进程重启后清空。
 - 管理 API Key 和提供商 API Key 不会通过管理接口返回浏览器；编辑时留空表示保持原值。

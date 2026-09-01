@@ -466,6 +466,8 @@ impl LiveRequestEntry {
     }
 
     fn request_cancel(&self) -> Option<bool> {
+        // TODO(request-lifecycle): 取消与 terminal 目前不共享同一个结果锁存，
+        // 需要让两者按代理实际处理顺序原子地决定最终结果。
         let mut control = self
             .control
             .lock()
@@ -612,6 +614,8 @@ pub struct RequestRecord {
 #[derive(Debug)]
 pub struct TrackedRequest {
     runtime: Arc<RuntimeStore>,
+    // TODO(config-reload): 当前请求保存了创建时的 history_limit；热更新后最终提交仍可能
+    // 使用旧值，需评估是否应在提交时读取当前配置。
     history_limit: usize,
     entry: Arc<LiveRequestEntry>,
     record: Option<RequestRecord>,
@@ -711,6 +715,8 @@ impl TrackedRequest {
     }
 
     fn mark_terminal(&mut self, terminal: RequestTerminal) {
+        // TODO(request-lifecycle): 终态目前只写入本地 record，真正的 history、统计和
+        // in-flight 移除仍等待 Drop；应在这里完成一次业务结算，再让 Drop 只处理传输尾部。
         if self.terminal.is_some() {
             return;
         }
@@ -773,6 +779,8 @@ impl Drop for TrackedRequest {
             ("owner_dropped", "aborted")
         };
         if let Some(current) = self.current_attempt.take() {
+            // TODO(request-lifecycle): Drop 目前会依据 request terminal 推断未关闭 attempt
+            // 的 outcome；应由正常路径显式关闭 attempt，Drop 仅记录未完成的异常兜底。
             let (outcome, status, error_kind) = match self.terminal {
                 Some(RequestTerminal::Success(status)) => ("success", Some(status), None),
                 Some(RequestTerminal::Failure(status)) => ("pass_through", Some(status), None),
@@ -795,6 +803,8 @@ impl Drop for TrackedRequest {
             ));
         }
         if self.terminal.is_none() {
+            // TODO(request-lifecycle): 未知 owner drop 目前统一记为 499/aborted，可能掩盖
+            // 内部生命周期错误；待统一取消/下游关闭来源后再细分结果。
             if let Some(capture) = record.debug_capture.as_mut() {
                 let (kind, message) = if cancel_requested {
                     ("request_aborted", "请求被管理员中断")
@@ -1497,6 +1507,8 @@ impl RuntimeStore {
     }
 
     pub async fn sticky_provider(&self, keys: &[String], ttl_seconds: u64) -> Option<String> {
+        // TODO(session-affinity): 会话表目前没有容量上限，且只在查询时顺带清理过期项；
+        // 需要增加有界策略，但不能改变粘性业务语义。
         if keys.is_empty() {
             return None;
         }

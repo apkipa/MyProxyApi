@@ -93,12 +93,15 @@ pub struct WebSocketConfig {
 #[serde(default)]
 pub struct ResponsesConfig {
     pub retry_before_output: bool,
+    #[serde(default = "default_true")]
+    pub stream_error_marks_long_failure: bool,
 }
 
 impl Default for ResponsesConfig {
     fn default() -> Self {
         Self {
             retry_before_output: true,
+            stream_error_marks_long_failure: true,
         }
     }
 }
@@ -687,10 +690,12 @@ pub fn save_atomic(path: &Path, config: &AppConfig) -> ConfigResult<()> {
 }
 
 pub fn save_raw_atomic(path: &Path, content: &str) -> ConfigResult<()> {
-    if let Some(parent) = path
+    let parent = path
         .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
+        .filter(|parent| !parent.as_os_str().is_empty());
+    // TODO(durability): 相对路径（如默认的 config.yml）这里没有父目录，当前跳过目录
+    // fsync；后续可将其规范化为当前目录，以完整覆盖断电后的 rename 持久性。
+    if let Some(parent) = parent {
         fs::create_dir_all(parent)?;
     }
     let temp_path = config_temp_path(path);
@@ -705,9 +710,31 @@ pub fn save_raw_atomic(path: &Path, content: &str) -> ConfigResult<()> {
     let mut file = options.open(&temp_path)?;
     temp_guard.arm();
     file.write_all(content.as_bytes())?;
+    // `write_all` can succeed before delayed allocation reaches disk.  Sync the complete
+    // replacement while the old config still exists, so ENOSPC never replaces it with a
+    // partially persisted file.
+    file.sync_all()?;
     drop(file);
     fs::rename(&temp_path, path)?;
     temp_guard.disarm();
+    if let Err(error) = sync_parent_directory(parent) {
+        // The rename has already committed, so returning an error here would make callers keep
+        // stale in-memory settings while the on-disk config is new.  The replacement file itself
+        // was synced before rename; this warning is about surviving an immediate power loss.
+        tracing::warn!(
+            path = %path.display(),
+            %error,
+            "config replacement committed but parent directory sync failed; durability is uncertain"
+        );
+    }
+    Ok(())
+}
+
+fn sync_parent_directory(parent: Option<&Path>) -> ConfigResult<()> {
+    #[cfg(unix)]
+    if let Some(parent) = parent {
+        fs::File::open(parent)?.sync_all()?;
+    }
     Ok(())
 }
 

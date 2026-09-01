@@ -883,6 +883,8 @@ async fn proxy_inner(
             }
 
             let response_headers = filtered_response_headers(upstream.headers());
+            // TODO(timeout): 非 2xx 错误响应体目前直接 bytes().await，未套用与流式响应
+            // 相同的静默/硬超时；上游只发响应头后停住时，整个请求会长期占用 in-flight。
             let response_body = match upstream.bytes().await {
                 Ok(body) => body,
                 Err(error) => {
@@ -1757,6 +1759,9 @@ fn stream_response(
             });
             let mut failure: Option<(&'static str, String)> = None;
             let mut client_closed = false;
+            // Separate semantic model output from bytes already accepted by the downstream
+            // body channel. Lifecycle events may be visible before model output exists.
+            let mut downstream_output_started = false;
             let captured = if content_codings.is_empty() {
                 let mut capture = UsageCapture::new(is_sse);
                 loop {
@@ -1846,6 +1851,9 @@ fn stream_response(
                                     idle_timeout,
                                 )
                                 .await;
+                                if !closed {
+                                    downstream_output_started = true;
+                                }
                                 trace.chunks.record(
                                     "upstream_to_downstream",
                                     chunk_at_ms,
@@ -1857,11 +1865,15 @@ fn stream_response(
                                     client_closed = true;
                                     break;
                                 }
-                            } else if !send_body_with_timeout(&sender, Ok(chunk), idle_timeout)
-                                .await
-                            {
-                                client_closed = true;
-                                break;
+                            } else {
+                                let sent =
+                                    send_body_with_timeout(&sender, Ok(chunk), idle_timeout).await;
+                                if sent {
+                                    downstream_output_started = true;
+                                } else {
+                                    client_closed = true;
+                                    break;
+                                }
                             }
                         }
                         Err(error) => {
@@ -1989,20 +2001,24 @@ fn stream_response(
                                     break;
                                 }
                             }
-                            if preserve_content_encoding
-                                && !send_body_with_timeout(&sender, Ok(chunk), idle_timeout).await
-                            {
-                                if let Some(trace) = stream_trace.as_mut() {
-                                    trace.chunks.record(
-                                        "upstream_encoded",
-                                        chunk_at_ms,
-                                        chunk_bytes,
-                                        &[],
-                                        "closed",
-                                    );
+                            if preserve_content_encoding {
+                                let sent =
+                                    send_body_with_timeout(&sender, Ok(chunk), idle_timeout).await;
+                                if sent {
+                                    downstream_output_started = true;
+                                } else {
+                                    if let Some(trace) = stream_trace.as_mut() {
+                                        trace.chunks.record(
+                                            "upstream_encoded",
+                                            chunk_at_ms,
+                                            chunk_bytes,
+                                            &[],
+                                            "closed",
+                                        );
+                                    }
+                                    client_closed = true;
+                                    break;
                                 }
-                                client_closed = true;
-                                break;
                             }
                             if let Some(trace) = stream_trace.as_mut() {
                                 trace.chunks.record(
@@ -2042,9 +2058,11 @@ fn stream_response(
                 let DecodedStreamOutcome {
                     captured,
                     client_closed: decoder_client_closed,
+                    downstream_output_started: decoder_output_started,
                     error,
                     stream_trace: decoded_trace,
                 } = decode_outcome;
+                downstream_output_started |= decoder_output_started;
                 if let (Some(trace), Some(decoded_trace)) =
                     (stream_trace.as_mut(), decoded_trace)
                 {
@@ -2170,11 +2188,20 @@ fn stream_response(
                         headers: Some(&rule_headers),
                     };
                     let action = first_action(&config.rules, &facts);
-                    if let Some(duration_seconds) = long_failure_duration(&action) {
-                        state
-                            .runtime
-                            .mark_long_failure(&provider_id, duration_seconds, message.clone())
-                            .await;
+                    if !is_sse
+                        || !downstream_output_started
+                        || config.responses.stream_error_marks_long_failure
+                    {
+                        if let Some(duration_seconds) = long_failure_duration(&action) {
+                            state
+                                .runtime
+                                .mark_long_failure(
+                                    &provider_id,
+                                    duration_seconds,
+                                    message.clone(),
+                                )
+                                .await;
+                        }
                     }
                 }
                 record.push_attempt(AttemptRecord::new(
@@ -2289,6 +2316,7 @@ impl Stream for ResponseBodyStream {
 struct DecodedStreamOutcome {
     captured: CapturedResponse,
     client_closed: bool,
+    downstream_output_started: bool,
     error: Option<(&'static str, String)>,
     stream_trace: Option<StreamChunkCollector>,
 }
@@ -2313,6 +2341,7 @@ async fn decode_response_stream(
     let mut capture = UsageCapture::new(is_sse);
     let mut buffer = BytesMut::with_capacity(16 * 1024);
     let mut client_closed = false;
+    let mut downstream_output_started = false;
     let mut failure = None;
 
     loop {
@@ -2364,6 +2393,9 @@ async fn decode_response_stream(
                         let closed =
                             !send_body_with_timeout(sender, Ok(chunk.clone()), downstream_timeout)
                                 .await;
+                        if !closed {
+                            downstream_output_started = true;
+                        }
                         trace.record(
                             "decoded_to_downstream",
                             chunk_at_ms,
@@ -2375,9 +2407,15 @@ async fn decode_response_stream(
                             client_closed = true;
                             break;
                         }
-                    } else if !send_body_with_timeout(sender, Ok(chunk), downstream_timeout).await {
-                        client_closed = true;
-                        break;
+                    } else {
+                        let sent =
+                            send_body_with_timeout(sender, Ok(chunk), downstream_timeout).await;
+                        if sent {
+                            downstream_output_started = true;
+                        } else {
+                            client_closed = true;
+                            break;
+                        }
                     }
                 } else if let Some(trace) = stream_trace.as_mut() {
                     trace.record(
@@ -2410,6 +2448,7 @@ async fn decode_response_stream(
     DecodedStreamOutcome {
         captured: capture.finish(elapsed_ms(started)),
         client_closed,
+        downstream_output_started,
         error: failure,
         stream_trace,
     }
@@ -3177,7 +3216,6 @@ struct CapturedResponse {
 
 struct UsageCapture {
     bytes: Vec<u8>,
-    is_sse: bool,
     response_scanner: Option<ResponseSseScanner>,
     output_started: bool,
 }
@@ -3186,7 +3224,6 @@ impl UsageCapture {
     fn new(is_sse: bool) -> Self {
         Self {
             bytes: Vec::new(),
-            is_sse,
             response_scanner: is_sse.then(ResponseSseScanner::default),
             output_started: false,
         }
@@ -3216,11 +3253,9 @@ impl UsageCapture {
     fn push(&mut self, chunk: &[u8], at_ms: u64) {
         const JSON_LIMIT: usize = 8 * 1024 * 1024;
         const SSE_TAIL_LIMIT: usize = 2 * 1024 * 1024;
-        if self.is_sse {
-            if let Some(scanner) = self.response_scanner.as_mut() {
-                scanner.push(chunk, at_ms);
-                self.output_started |= scanner.output_started;
-            }
+        if let Some(scanner) = self.response_scanner.as_mut() {
+            scanner.push(chunk, at_ms);
+            self.output_started |= scanner.output_started;
             self.bytes.extend_from_slice(chunk);
             if self.bytes.len() > SSE_TAIL_LIMIT {
                 let overflow = self.bytes.len() - SSE_TAIL_LIMIT;
@@ -3236,17 +3271,7 @@ impl UsageCapture {
                 .position(|byte| !byte.is_ascii_whitespace())
                 .map(|index| &self.bytes[index..])
                 .unwrap_or_default();
-            if prefix.starts_with(b"data:") || prefix.starts_with(b"event:") {
-                self.is_sse = true;
-                let mut scanner = ResponseSseScanner::default();
-                scanner.push(&self.bytes, at_ms);
-                self.output_started |= scanner.output_started;
-                self.response_scanner = Some(scanner);
-                if self.bytes.len() > SSE_TAIL_LIMIT {
-                    let overflow = self.bytes.len() - SSE_TAIL_LIMIT;
-                    self.bytes.drain(..overflow);
-                }
-            } else if !prefix.is_empty() {
+            if !prefix.is_empty() {
                 self.output_started = true;
             }
         }

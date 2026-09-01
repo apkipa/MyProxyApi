@@ -28,6 +28,8 @@ use yawc::{
 
 const WEBSOCKET_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const WEBSOCKET_MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+// TODO(request-lifecycle): 透明 WS 当前预读并排队后续 response.create/append；CPA 按
+// 当前 turn 完成后再读取下一条。应评估移除该队列，避免把一个连接复杂化为多个并行生命周期。
 const MAX_PENDING_PASSTHROUGH_TURNS: usize = 64;
 const WEBSOCKET_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -323,15 +325,17 @@ async fn handle_passthrough_socket(
                                 failure.latency_ms,
                             )
                             .await;
-                        if let Some(duration_seconds) = long_failure_duration(&action) {
-                            state
-                                .runtime
-                                .mark_long_failure(
-                                    &provider.id,
-                                    duration_seconds,
-                                    failure.message.clone(),
-                                )
-                                .await;
+                        if config.responses.stream_error_marks_long_failure {
+                            if let Some(duration_seconds) = long_failure_duration(&action) {
+                                state
+                                    .runtime
+                                    .mark_long_failure(
+                                        &provider.id,
+                                        duration_seconds,
+                                        failure.message.clone(),
+                                    )
+                                    .await;
+                            }
                         }
                         send_attempt_failure(&mut downstream, &mut failure).await;
                         return;
@@ -1144,6 +1148,8 @@ async fn relay(
 }
 
 struct PendingPassthroughTurn {
+    // TODO(request-lifecycle): 透明 WS 不应提前登记多个 pending turn；若保留队列，需明确
+    // 每个 queued tracker 的取消/关闭归属和结算时机。
     record: TrackedRequest,
     session_keys: Vec<String>,
     attempt: u32,

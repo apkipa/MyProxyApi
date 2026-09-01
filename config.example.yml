@@ -19,6 +19,9 @@ websocket:
 # 暂存 response.created / response.in_progress / keepalive，使流在实际输出前仍可按失败规则重试。
 responses:
   retry_before_output: true
+  # 流已向客户端输出后发生错误时，是否按命中规则标记提供商长失败。
+  # 关闭后错误仍透传并记录失败，但不封禁提供商。
+  stream_error_marks_long_failure: true
 
 session_affinity:
   ttl_seconds: 86400

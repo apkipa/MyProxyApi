@@ -822,15 +822,17 @@ async fn process_turn(
                                     failure.latency_ms,
                                 )
                                 .await;
-                            if let Some(duration_seconds) = long_failure_duration(&action) {
-                                state
-                                    .runtime
-                                    .mark_long_failure(
-                                        &provider.id,
-                                        duration_seconds,
-                                        failure.message.clone(),
-                                    )
-                                    .await;
+                            if config.responses.stream_error_marks_long_failure {
+                                if let Some(duration_seconds) = long_failure_duration(&action) {
+                                    state
+                                        .runtime
+                                        .mark_long_failure(
+                                            &provider.id,
+                                            duration_seconds,
+                                            failure.message.clone(),
+                                        )
+                                        .await;
+                                }
                             }
                             let alive = send_error_event(downstream, &failure.message).await;
                             return alive;
