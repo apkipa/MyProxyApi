@@ -28,8 +28,9 @@ code { font-family: "SFMono-Regular", Consolas, monospace; font-size: 12px; }
 .topbar > .quiet { justify-self: end; }
 
 .page { width: min(1180px, calc(100% - 40px)); margin: 34px auto 80px; }
-.metrics { display: grid; grid-template-columns: repeat(6, 1fr); background: white; border: 1px solid #e4e4df; border-radius: 14px; overflow: hidden; }
-.metrics > div, .metrics > button { min-width: 0; padding: 20px 22px; border: 0; border-right: 1px solid #ecece8; background: white; color: #171717; text-align: left; }
+.metrics { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)) minmax(0, 3.5fr); background: white; border: 1px solid #e4e4df; border-radius: 14px; overflow: hidden; }
+.metrics > div, .metrics > button { min-width: 0; padding: 20px 22px; display: flex; flex-direction: column; align-items: flex-start; justify-content: flex-start; border: 0; border-right: 1px solid #ecece8; background: white; color: #171717; text-align: left; }
+.metrics > button { appearance: none; font: inherit; }
 .metrics > :last-child { border-right: 0; }
 .metrics > button:hover { background: #f8f8f5; }
 .metrics span, .priority span, .provider-stat span { display: block; color: #888; font-size: 12px; margin-bottom: 5px; }
