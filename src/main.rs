@@ -21,7 +21,7 @@ mod websocket;
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use axum::http::{Extensions, HeaderMap, StatusCode, Version};
+use axum::http::{header, Extensions, HeaderMap, Method, StatusCode, Version};
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::Router;
@@ -35,6 +35,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
 use tower_http::compression::{CompressionLayer, CompressionLevel};
+use tower_http::cors::{Any, CorsLayer};
 use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::services::ServeDir;
 use tracing_subscriber::prelude::*;
@@ -137,7 +138,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         api = api.merge(management);
     }
 
-    let mut app = Router::new()
+    let public_api = Router::new()
         .route("/v1/models", get(model_catalog::list_models))
         .route(
             "/v1/responses",
@@ -145,7 +146,13 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         )
         .route("/v1/alpha/search", post(proxy::alpha_search))
         .route("/backend-api/codex/alpha/search", post(proxy::alpha_search))
-        .nest("/api", api);
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods([Method::GET, Method::POST])
+                .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]),
+        );
+    let mut app = Router::new().merge(public_api).nest("/api", api);
     if management_enabled {
         app = app.fallback_service(ServeDir::new(&web_dir).append_index_html_on_directories(true));
     }
