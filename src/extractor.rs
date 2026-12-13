@@ -5,7 +5,7 @@ use crate::state::{now_unix, AppState, ConfigSnapshot};
 use bytes::{Bytes, BytesMut};
 use futures_util::{future::join_all, StreamExt};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE};
-use rquickjs::{CatchResultExt, Context, Function, Object, Runtime, Value};
+use rquickjs::{CatchResultExt, Context, Function, Object, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use std::collections::{BTreeMap, HashMap};
@@ -607,13 +607,21 @@ pub async fn refresh_all(state: &AppState) -> ExtractorRefreshSummary {
         .iter()
         .map(|provider| provider.id.clone())
         .collect();
-    let mut providers = Vec::new();
-    for provider_id in provider_ids {
-        let result = refresh_provider(state, &provider_id).await;
-        if result.enabled {
-            providers.push(result);
-        }
-    }
+    refresh_provider_ids(state, provider_ids).await
+}
+
+async fn refresh_provider_ids(
+    state: &AppState,
+    provider_ids: Vec<String>,
+) -> ExtractorRefreshSummary {
+    let pending = provider_ids
+        .into_iter()
+        .map(|provider_id| async move { refresh_provider(state, &provider_id).await });
+    let providers: Vec<_> = join_all(pending)
+        .await
+        .into_iter()
+        .filter(|result| result.enabled)
+        .collect();
     let succeeded = providers.iter().filter(|result| result.ok).count();
     let failed = providers.len().saturating_sub(succeeded);
     ExtractorRefreshSummary {
@@ -641,13 +649,17 @@ pub fn spawn_incremental_refresh(
         .iter()
         .map(|provider| (provider.id.as_str(), provider))
         .collect();
-    let changed = next.config.providers.iter().filter_map(|provider| {
-        (templates_changed
-            || previous
-                .get(provider.id.as_str())
-                .is_none_or(|old| *old != provider))
-        .then(|| provider.id.clone())
-    });
+    let changed = next
+        .config
+        .providers
+        .iter()
+        .filter(|provider| {
+            templates_changed
+                || previous
+                    .get(provider.id.as_str())
+                    .is_none_or(|old| *old != *provider)
+        })
+        .map(|provider| provider.id.clone());
     state.extractor_refresh_queue.request_providers(changed);
 }
 
@@ -677,20 +689,7 @@ async fn refresh_queued(state: &AppState) {
     let summary = if all {
         refresh_all(state).await
     } else {
-        let mut providers = Vec::new();
-        for provider_id in provider_ids {
-            let result = refresh_provider(state, &provider_id).await;
-            if result.enabled {
-                providers.push(result);
-            }
-        }
-        let succeeded = providers.iter().filter(|result| result.ok).count();
-        ExtractorRefreshSummary {
-            refreshed: providers.len(),
-            succeeded,
-            failed: providers.len().saturating_sub(succeeded),
-            providers,
-        }
+        refresh_provider_ids(state, provider_ids).await
     };
     if summary.refreshed > 0 || all {
         tracing::info!(
@@ -845,16 +844,11 @@ fn evaluate_config<'js>(
     let params = serde_json::to_string(params)
         .and_then(|value| serde_json::to_string(&value))
         .map_err(|error| format!("编码提取器参数失败: {error}"))?;
+    let deep_freeze = crate::javascript::DEEP_FREEZE_JS;
     let wrapper = format!(
         "(() => {{\n\
          'use strict';\n\
-         const deepFreeze = value => {{\n\
-           if (value && typeof value === 'object' && !Object.isFrozen(value)) {{\n\
-             Object.freeze(value);\n\
-             for (const key of Reflect.ownKeys(value)) deepFreeze(value[key]);\n\
-           }}\n\
-           return value;\n\
-         }};\n\
+         {deep_freeze}\n\
          const params = deepFreeze(JSON.parse({params}));\n\
          return (\n{source}\n);\n\
          }})()"
@@ -868,9 +862,11 @@ fn evaluate_config<'js>(
 fn with_runtime<T>(
     callback: impl for<'js> FnOnce(&rquickjs::Ctx<'js>) -> Result<T, String>,
 ) -> Result<T, String> {
-    let runtime = Runtime::new().map_err(|error| format!("创建 QuickJS Runtime 失败: {error}"))?;
-    runtime.set_memory_limit(EXTRACTOR_MEMORY_LIMIT);
-    runtime.set_max_stack_size(EXTRACTOR_STACK_LIMIT);
+    let runtime = crate::javascript::new_sandbox_runtime(
+        EXTRACTOR_MEMORY_LIMIT,
+        EXTRACTOR_STACK_LIMIT,
+        "提取器 QuickJS",
+    )?;
     let started = Instant::now();
     let _interrupt_guard = crate::javascript::install_interrupt_handler(&runtime, move || {
         started.elapsed() >= EXTRACTOR_TIME_LIMIT

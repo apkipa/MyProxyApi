@@ -86,7 +86,6 @@ async fn proxy_http_endpoint(
     let record = state
         .runtime
         .begin_request_with_context(
-            config.history_limit,
             transport,
             "",
             false,
@@ -168,7 +167,7 @@ async fn proxy_http_task(
                 latency_ms,
             ));
             let response = gateway_error(status, &message, None, 0);
-            return finish_buffered(&state, record, response, config.history_limit).await;
+            return finish_buffered(record, response);
         }
     };
     if let Some(capture) = record.debug_capture.as_mut() {
@@ -186,7 +185,7 @@ async fn proxy_http_task(
         Ok(value) => value,
         Err(_) => {
             let response = gateway_error(StatusCode::BAD_REQUEST, "请求体必须是 JSON", None, 0);
-            return finish_buffered(&state, record, response, config.history_limit).await;
+            return finish_buffered(record, response);
         }
     };
     let model = parsed
@@ -283,7 +282,7 @@ async fn proxy_inner(
                 None,
                 0,
             );
-            return finish_buffered(state, record, response, config.history_limit).await;
+            return finish_buffered(record, response);
         };
         let Some((index, provider)) = config
             .providers
@@ -298,7 +297,7 @@ async fn proxy_inner(
                 Some(provider_id),
                 0,
             );
-            return finish_buffered(state, record, response, config.history_limit).await;
+            return finish_buffered(record, response);
         };
         if !provider.enabled {
             record.set_provider(Some(&provider.id));
@@ -308,7 +307,7 @@ async fn proxy_inner(
                 Some(&provider.id),
                 0,
             );
-            return finish_buffered(state, record, response, config.history_limit).await;
+            return finish_buffered(record, response);
         }
         let upstream_model = if model.trim().is_empty() {
             String::new()
@@ -321,7 +320,7 @@ async fn proxy_inner(
                     Some(&provider.id),
                     0,
                 );
-                return finish_buffered(state, record, response, config.history_limit).await;
+                return finish_buffered(record, response);
             };
             upstream_model
         };
@@ -331,7 +330,7 @@ async fn proxy_inner(
             upstream_model,
         });
     } else {
-        candidates = ranked_candidates(state, &config, &model, sticky.as_deref(), false).await;
+        candidates = ranked_candidates(state, config, &model, sticky.as_deref(), false).await;
     }
 
     if candidates.is_empty() {
@@ -341,7 +340,7 @@ async fn proxy_inner(
             None,
             0,
         );
-        return finish_buffered(state, record, response, config.history_limit).await;
+        return finish_buffered(record, response);
     }
 
     let mut total_attempts = 0usize;
@@ -383,7 +382,7 @@ async fn proxy_inner(
                         total_attempts,
                     );
                     record.set_provider(Some(&provider.id));
-                    return finish_buffered(state, record, response, config.history_limit).await;
+                    return finish_buffered(record, response);
                 }
             };
             if let Some(query) = query {
@@ -400,7 +399,7 @@ async fn proxy_inner(
                         total_attempts,
                     );
                     record.set_provider(Some(&provider.id));
-                    return finish_buffered(state, record, response, config.history_limit).await;
+                    return finish_buffered(record, response);
                 }
             };
 
@@ -416,7 +415,7 @@ async fn proxy_inner(
                         total_attempts,
                     );
                     record.set_provider(Some(&provider.id));
-                    return finish_buffered(state, record, response, config.history_limit).await;
+                    return finish_buffered(record, response);
                 }
             };
             upstream_headers.insert(AUTHORIZATION, authorization);
@@ -505,13 +504,7 @@ async fn proxy_inner(
                             latency_ms,
                         ));
                         record.set_provider(Some(&provider.id));
-                        return finish_buffered(
-                            state,
-                            record,
-                            buffered.into_response(),
-                            config.history_limit,
-                        )
-                        .await;
+                        return finish_buffered(record, buffered.into_response());
                     }
                     let facts = FailureFacts {
                         provider_id: &provider.id,
@@ -590,13 +583,7 @@ async fn proxy_inner(
                                     .await;
                             }
                             record.set_provider(Some(&provider.id));
-                            return finish_buffered(
-                                state,
-                                record,
-                                buffered.into_response(),
-                                config.history_limit,
-                            )
-                            .await;
+                            return finish_buffered(record, buffered.into_response());
                         }
                     }
                 }
@@ -637,13 +624,7 @@ async fn proxy_inner(
                         );
                         if endpoint == ProxyEndpoint::AlphaSearch {
                             record.set_provider(Some(&provider.id));
-                            return finish_buffered(
-                                state,
-                                record,
-                                buffered.into_response(),
-                                config.history_limit,
-                            )
-                            .await;
+                            return finish_buffered(record, buffered.into_response());
                         }
                         state
                             .runtime
@@ -848,12 +829,9 @@ async fn proxy_inner(
                                         total_attempts,
                                     );
                                     return finish_failed_buffered(
-                                        state,
                                         record,
                                         response.into_response(),
-                                        config.history_limit,
-                                    )
-                                    .await;
+                                    );
                                 }
                             }
                         }
@@ -883,13 +861,17 @@ async fn proxy_inner(
             }
 
             let response_headers = filtered_response_headers(upstream.headers());
-            // TODO(timeout): 非 2xx 错误响应体目前直接 bytes().await，未套用与流式响应
-            // 相同的静默/硬超时；上游只发响应头后停住时，整个请求会长期占用 in-flight。
-            let response_body = match upstream.bytes().await {
+            let error_body_timeout = Duration::from_secs(provider.timeout_seconds);
+            let response_body = match read_limited_response_body(
+                upstream,
+                MAX_DECODED_ERROR_BYTES,
+                error_body_timeout,
+            )
+            .await
+            {
                 Ok(body) => body,
-                Err(error) => {
+                Err((error_kind, message)) => {
                     let latency_ms = elapsed_ms(started);
-                    let message = compact_error(&error.to_string());
                     state
                         .runtime
                         .provider_failed(
@@ -910,17 +892,11 @@ async fn proxy_inner(
                         provider_attempt,
                         "pass_through",
                         Some(status.as_u16()),
-                        Some("body"),
+                        Some(error_kind),
                         latency_ms,
                     ));
                     record.set_provider(Some(&provider.id));
-                    return finish_buffered(
-                        state,
-                        record,
-                        buffered.into_response(),
-                        config.history_limit,
-                    )
-                    .await;
+                    return finish_buffered(record, buffered.into_response());
                 }
             };
             let content_codings = content_codings(&response_headers);
@@ -988,13 +964,7 @@ async fn proxy_inner(
                     latency_ms,
                 ));
                 record.set_provider(Some(&provider.id));
-                return finish_buffered(
-                    state,
-                    record,
-                    buffered.into_response(),
-                    config.history_limit,
-                )
-                .await;
+                return finish_buffered(record, buffered.into_response());
             }
             let facts = FailureFacts {
                 provider_id: &provider.id,
@@ -1068,13 +1038,7 @@ async fn proxy_inner(
                             .await;
                     }
                     record.set_provider(Some(&provider.id));
-                    return finish_buffered(
-                        state,
-                        record,
-                        buffered.into_response(),
-                        config.history_limit,
-                    )
-                    .await;
+                    return finish_buffered(record, buffered.into_response());
                 }
             }
         }
@@ -1092,7 +1056,7 @@ async fn proxy_inner(
         None,
         total_attempts,
     );
-    finish_buffered(state, record, response, config.history_limit).await
+    finish_buffered(record, response)
 }
 
 enum StreamPreflight {
@@ -1762,6 +1726,16 @@ fn stream_response(
             // Separate semantic model output from bytes already accepted by the downstream
             // body channel. Lifecycle events may be visible before model output exists.
             let mut downstream_output_started = false;
+            let mut success_committer = StreamSuccessCommitter {
+                state: &state,
+                provider_id: &provider_id,
+                provider_attempt,
+                status: status.as_u16(),
+                manage_response_routing,
+                session_keys: &session_keys,
+                session_ttl_seconds: config.session_affinity.ttl_seconds,
+                committed: false,
+            };
             let captured = if content_codings.is_empty() {
                 let mut capture = UsageCapture::new(is_sse);
                 loop {
@@ -1833,11 +1807,12 @@ fn stream_response(
                                 }
                                 continue;
                             }
-                    capture.push(&chunk, chunk_at_ms);
-                    if let Some(terminal) = capture.terminal_snapshot() {
-                        record.apply_usage(&terminal.usage);
-                        record.mark_success(status.as_u16());
-                    }
+                            capture.push(&chunk, chunk_at_ms);
+                            if let Some(terminal) = capture.terminal_snapshot() {
+                                success_committer
+                                    .commit_if_needed(&mut record, &terminal, started)
+                                    .await;
+                            }
                             if let (Some(debug), Some(index)) =
                                 (record.debug_capture.as_mut(), debug_response_index)
                             {
@@ -1909,7 +1884,7 @@ fn stream_response(
                     decoded_output,
                     is_sse,
                     &mut record,
-                    status.as_u16(),
+                    &mut success_committer,
                     debug_response_index,
                     started,
                     decoded_trace,
@@ -2167,7 +2142,7 @@ fn stream_response(
                         provider_base_url: &provider.base_url,
                         provider_priority: provider.priority,
                         model: &record.model,
-                        stream: true,
+                        stream: record.stream,
                         attempt: provider_attempt,
                         status: Some(status.as_u16()),
                         error_kind: kind,
@@ -2227,48 +2202,9 @@ fn stream_response(
                 let latency_ms = captured
                     .completed_at_ms
                     .unwrap_or_else(|| elapsed_ms(started));
-                record.mark_success(status.as_u16());
-                if manage_response_routing {
-                    state
-                        .runtime
-                        .provider_succeeded(&provider_id, status.as_u16(), latency_ms)
-                        .await;
-                    state
-                        .runtime
-                        .bind_sessions(
-                            &session_keys,
-                            &provider_id,
-                            config.session_affinity.ttl_seconds,
-                        )
-                        .await;
-                    if let Some(response_id) = captured.response_id.as_deref() {
-                        state
-                            .runtime
-                            .bind_response(
-                                response_id,
-                                &provider_id,
-                                config.session_affinity.ttl_seconds,
-                            )
-                            .await;
-                    }
-                } else {
-                    state
-                        .runtime
-                        .provider_succeeded_without_recovery(
-                            &provider_id,
-                            status.as_u16(),
-                            latency_ms,
-                        )
-                        .await;
-                }
-                record.push_attempt(AttemptRecord::new(
-                    &provider_id,
-                    provider_attempt,
-                    "success",
-                    Some(status.as_u16()),
-                    None,
-                    latency_ms,
-                ));
+                success_committer
+                    .commit_if_needed(&mut record, &captured, started)
+                    .await;
                 tracing::info!(provider = %provider_id, status = status.as_u16(), latency_ms, "proxied responses stream completed");
             }
             },
@@ -2321,6 +2257,74 @@ struct DecodedStreamOutcome {
     stream_trace: Option<StreamChunkCollector>,
 }
 
+struct StreamSuccessCommitter<'a> {
+    state: &'a AppState,
+    provider_id: &'a str,
+    provider_attempt: u32,
+    status: u16,
+    manage_response_routing: bool,
+    session_keys: &'a [String],
+    session_ttl_seconds: u64,
+    committed: bool,
+}
+
+impl StreamSuccessCommitter<'_> {
+    async fn commit_if_needed(
+        &mut self,
+        record: &mut TrackedRequest,
+        captured: &CapturedResponse,
+        started: Instant,
+    ) {
+        if record.usage_expected {
+            record.apply_usage(&captured.usage);
+        }
+        record.set_provider(Some(self.provider_id));
+        if self.manage_response_routing {
+            if let Some(response_id) = captured.response_id.as_deref() {
+                self.state
+                    .runtime
+                    .bind_response(response_id, self.provider_id, self.session_ttl_seconds)
+                    .await;
+            }
+        }
+        if self.committed {
+            return;
+        }
+        self.committed = true;
+        let latency_ms = captured
+            .completed_at_ms
+            .unwrap_or_else(|| elapsed_ms(started));
+        record.mark_success(self.status);
+        if self.manage_response_routing {
+            self.state
+                .runtime
+                .provider_succeeded(self.provider_id, self.status, latency_ms)
+                .await;
+            self.state
+                .runtime
+                .bind_sessions(
+                    self.session_keys,
+                    self.provider_id,
+                    self.session_ttl_seconds,
+                )
+                .await;
+        } else {
+            self.state
+                .runtime
+                .provider_succeeded_without_recovery(self.provider_id, self.status, latency_ms)
+                .await;
+        }
+        record.push_attempt(AttemptRecord::new(
+            self.provider_id,
+            self.provider_attempt,
+            "success",
+            Some(self.status),
+            None,
+            latency_ms,
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn decode_response_stream(
     receiver: mpsc::Receiver<Result<Bytes, IoError>>,
@@ -2328,7 +2332,7 @@ async fn decode_response_stream(
     mut output: Option<mpsc::Sender<Result<Bytes, IoError>>>,
     is_sse: bool,
     record: &mut TrackedRequest,
-    success_status: u16,
+    success_committer: &mut StreamSuccessCommitter<'_>,
     debug_response_index: Option<usize>,
     started: Instant,
     mut stream_trace: Option<StreamChunkCollector>,
@@ -2379,8 +2383,9 @@ async fn decode_response_stream(
                 let chunk = buffer.split().freeze();
                 capture.push(&chunk, chunk_at_ms);
                 if let Some(terminal) = capture.terminal_snapshot() {
-                    record.apply_usage(&terminal.usage);
-                    record.mark_success(success_status);
+                    success_committer
+                        .commit_if_needed(record, &terminal, started)
+                        .await;
                 }
                 if let (Some(debug), Some(index)) =
                     (record.debug_capture.as_mut(), debug_response_index)
@@ -2454,12 +2459,7 @@ async fn decode_response_stream(
     }
 }
 
-async fn finish_buffered(
-    _state: &AppState,
-    mut record: TrackedRequest,
-    response: Response,
-    _history_limit: usize,
-) -> Response {
+fn finish_buffered(mut record: TrackedRequest, response: Response) -> Response {
     if response.status().is_success() {
         record.mark_success(response.status().as_u16());
     } else {
@@ -2468,14 +2468,43 @@ async fn finish_buffered(
     response
 }
 
-async fn finish_failed_buffered(
-    _state: &AppState,
-    mut record: TrackedRequest,
-    response: Response,
-    _history_limit: usize,
-) -> Response {
+fn finish_failed_buffered(mut record: TrackedRequest, response: Response) -> Response {
     record.mark_failure(response.status().as_u16());
     response
+}
+
+pub(crate) async fn read_limited_response_body(
+    response: reqwest::Response,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Bytes, (&'static str, String)> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(("body", format!("上游响应体超过 {} 字节限制", max_bytes)));
+    }
+    tokio::time::timeout(timeout, async {
+        let mut body = BytesMut::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| {
+                let kind = if error.is_timeout() {
+                    "timeout"
+                } else {
+                    "body"
+                };
+                (kind, compact_error(&error.to_string()))
+            })?;
+            if body.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(("body", format!("上游响应体超过 {} 字节限制", max_bytes)));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body.freeze())
+    })
+    .await
+    .map_err(|_| ("timeout", "读取上游响应体超时".to_owned()))?
 }
 
 struct BufferedResponse {
@@ -3217,6 +3246,7 @@ struct CapturedResponse {
 struct UsageCapture {
     bytes: Vec<u8>,
     response_scanner: Option<ResponseSseScanner>,
+    sse_json_fallback_eligible: bool,
     output_started: bool,
 }
 
@@ -3225,6 +3255,7 @@ impl UsageCapture {
         Self {
             bytes: Vec::new(),
             response_scanner: is_sse.then(ResponseSseScanner::default),
+            sse_json_fallback_eligible: is_sse,
             output_started: false,
         }
     }
@@ -3252,14 +3283,33 @@ impl UsageCapture {
 
     fn push(&mut self, chunk: &[u8], at_ms: u64) {
         const JSON_LIMIT: usize = 8 * 1024 * 1024;
-        const SSE_TAIL_LIMIT: usize = 2 * 1024 * 1024;
+        const SSE_JSON_FALLBACK_LIMIT: usize = 2 * 1024 * 1024;
         if let Some(scanner) = self.response_scanner.as_mut() {
             scanner.push(chunk, at_ms);
             self.output_started |= scanner.output_started;
-            self.bytes.extend_from_slice(chunk);
-            if self.bytes.len() > SSE_TAIL_LIMIT {
-                let overflow = self.bytes.len() - SSE_TAIL_LIMIT;
-                self.bytes.drain(..overflow);
+            if self.sse_json_fallback_eligible {
+                if scanner.event_has_data || scanner.completed || scanner.output_started {
+                    self.sse_json_fallback_eligible = false;
+                    self.bytes.clear();
+                } else {
+                    if self.bytes.is_empty() {
+                        if let Some(&first_non_ws) =
+                            chunk.iter().find(|byte| !byte.is_ascii_whitespace())
+                        {
+                            if first_non_ws != b'{' {
+                                self.sse_json_fallback_eligible = false;
+                            }
+                        }
+                    }
+                    if self.sse_json_fallback_eligible {
+                        if self.bytes.len().saturating_add(chunk.len()) <= SSE_JSON_FALLBACK_LIMIT {
+                            self.bytes.extend_from_slice(chunk);
+                        } else {
+                            self.sse_json_fallback_eligible = false;
+                            self.bytes.clear();
+                        }
+                    }
+                }
             }
         } else if self.bytes.len() < JSON_LIMIT {
             let remaining = JSON_LIMIT - self.bytes.len();
@@ -3293,8 +3343,10 @@ impl UsageCapture {
             captured.usage = scanner.usage;
             captured.response_id = scanner.response_id;
         }
-        if let Ok(value) = serde_json::from_slice::<Value>(&self.bytes) {
-            merge_capture(&mut captured, &value);
+        if !self.bytes.is_empty() {
+            if let Ok(value) = serde_json::from_slice::<Value>(&self.bytes) {
+                merge_capture(&mut captured, &value);
+            }
         }
         if captured.completed && captured.completed_at_ms.is_none() {
             captured.completed_at_ms = Some(at_ms);
@@ -3344,11 +3396,11 @@ fn merge_capture(captured: &mut CapturedResponse, value: &Value) {
     captured.usage.observe_event(value);
 }
 
-fn elapsed_ms(started: Instant) -> u64 {
+pub(crate) fn elapsed_ms(started: Instant) -> u64 {
     started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
 
-fn compact_error(message: &str) -> String {
+pub(crate) fn compact_error(message: &str) -> String {
     const MAX_CHARS: usize = 240;
     let mut compact = message.split_whitespace().collect::<Vec<_>>().join(" ");
     if compact.chars().count() > MAX_CHARS {
@@ -3356,4 +3408,504 @@ fn compact_error(message: &str) -> String {
         compact.push('…');
     }
     compact
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AppConfig, ProviderConfig, ProviderExtractorConfig, ProviderModels};
+    use crate::rules::{Condition, Operator, Predicate, Rule, RuleAction};
+    use crate::state::{build_provider_clients, RefreshQueue, RuntimeStore};
+    use axum::routing::post;
+    use axum::Router;
+    use http_body_util::BodyExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::{Mutex, Notify};
+
+    fn test_provider(id: &str, base_url: String, priority: i32, timeout_seconds: u64) -> ProviderConfig {
+        ProviderConfig {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            base_url,
+            api_key: "sk-upstream".to_owned(),
+            priority,
+            enabled: true,
+            websockets: true,
+            compaction_replay: false,
+            proxy_url: String::new(),
+            timeout_seconds,
+            test_model: String::new(),
+            extractor: ProviderExtractorConfig::default(),
+            models: ProviderModels::default(),
+        }
+    }
+
+    async fn build_test_state(config: AppConfig) -> AppState {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let runtime = Arc::new(RuntimeStore::new(
+            config.history_limit,
+            config.log_limit,
+            config.debug.capture_messages,
+            config.debug.message_limit,
+        ));
+        runtime
+            .reconcile(
+                config
+                    .providers
+                    .iter()
+                    .map(|provider| (provider.id.as_str(), f64::from(provider.priority))),
+            )
+            .await;
+        let clients = build_provider_clients(&config).unwrap();
+        let state = AppState {
+            config_path: Arc::new(PathBuf::from("test-config.yml")),
+            snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ConfigSnapshot::new(
+                config, clients,
+            ))),
+            model_catalog: Arc::new(crate::model_catalog::ModelCatalogStore::default()),
+            model_refresh_queue: Arc::new(RefreshQueue::default()),
+            extractor_refresh_queue: Arc::new(RefreshQueue::default()),
+            config_update_lock: Arc::new(Mutex::new(())),
+            management_auth: Arc::new(crate::management_auth::ManagementAuthLimiter::new()),
+            runtime,
+        };
+        crate::priority::recompute_all(&state).await;
+        state
+    }
+
+    async fn spawn_mock_router(router: Router) -> (String, AbortOnDropHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = AbortOnDropHandle::new(tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        }));
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    async fn wait_for_in_flight_zero(runtime: &RuntimeStore) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if runtime.snapshot().await.gateway.in_flight == 0 {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for in_flight to reach 0"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn content_encoding_negotiation_and_bounded_decode() {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("zstd, gzip;q=0.5, br;q=0"));
+        assert!(client_accepts_content_codings(&headers, &[ContentCoding::Zstd]));
+        assert!(client_accepts_content_codings(&headers, &[ContentCoding::Gzip]));
+        assert!(!client_accepts_content_codings(&headers, &[ContentCoding::Brotli]));
+        assert!(!client_accepts_content_codings(
+            &headers,
+            &[ContentCoding::Gzip, ContentCoding::Brotli]
+        ));
+
+        let mut wildcard = HeaderMap::new();
+        wildcard.insert(ACCEPT_ENCODING, HeaderValue::from_static("*;q=0.8, gzip;q=0"));
+        assert!(client_accepts_content_codings(&wildcard, &[ContentCoding::Zstd]));
+        assert!(!client_accepts_content_codings(&wildcard, &[ContentCoding::Gzip]));
+
+        let payload = b"hello myproxyapi compression test".repeat(32);
+        let compressed = Bytes::from(zstd::stream::encode_all(Cursor::new(&payload), 1).unwrap());
+        let decoded = decode_body(compressed.clone(), &[ContentCoding::Zstd], payload.len())
+            .await
+            .unwrap();
+        assert_eq!(decoded.as_ref(), payload.as_slice());
+
+        let too_big = decode_body(compressed, &[ContentCoding::Zstd], 16).await;
+        assert!(too_big.is_err());
+    }
+
+    #[tokio::test]
+    async fn sse_early_disconnect_after_completed_commits_provider_stats_and_response_binding() {
+        let sse_body = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_abc\"}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_abc\",\"usage\":{\"input_tokens\":12,\"output_tokens\":8,\"total_tokens\":20}}}\n\n",
+        );
+        let upstream_router = Router::new().route(
+            "/v1/responses",
+            post(move || async move {
+                let stream = async_stream::stream! {
+                    yield Ok::<Bytes, IoError>(Bytes::from_static(sse_body.as_bytes()));
+                    // Hold upstream stream open to simulate slow FIN after response.completed.
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                };
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(stream))
+                    .unwrap()
+            }),
+        );
+        let (base_url, _server) = spawn_mock_router(upstream_router).await;
+
+        let config = AppConfig {
+            api_keys: vec!["sk-client".to_owned()],
+            providers: vec![test_provider("p1", base_url, 100, 10)],
+            ..AppConfig::default()
+        };
+        let state = build_test_state(config).await;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer sk-client"));
+        let mut response = responses(
+            State(state.clone()),
+            OriginalUri("/v1/responses".parse().unwrap()),
+            headers,
+            Body::from("{\"model\":\"gpt-5\",\"stream\":true,\"input\":\"hi\"}"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Read until response.completed arrives, then drop response immediately without waiting for EOF.
+        let mut collected = Vec::new();
+        while let Some(frame) = response.body_mut().frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                collected.extend_from_slice(&data);
+                if String::from_utf8_lossy(&collected).contains("response.completed") {
+                    break;
+                }
+            }
+        }
+        drop(response);
+
+        wait_for_in_flight_zero(&state.runtime).await;
+        let snap = state.runtime.snapshot().await;
+        assert_eq!(snap.gateway.successes, 1);
+        assert_eq!(snap.gateway.aborted, 0);
+        assert_eq!(snap.gateway.total_tokens, 20);
+        let p1 = snap.providers.get("p1").unwrap();
+        assert_eq!(p1.successes, 1);
+        assert_eq!(p1.total_tokens, 20);
+        assert_eq!(
+            state
+                .runtime
+                .sticky_provider(&["response:resp_abc".to_owned()], 60)
+                .await
+                .as_deref(),
+            Some("p1")
+        );
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_mid_stream_aborts_upstream_and_releases_in_flight() {
+        let upstream_dropped = Arc::new(AtomicBool::new(false));
+        let dropped_notify = Arc::new(Notify::new());
+        let flag = Arc::clone(&upstream_dropped);
+        let notify = Arc::clone(&dropped_notify);
+
+        struct DropSignal {
+            flag: Arc<AtomicBool>,
+            notify: Arc<Notify>,
+        }
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.flag.store(true, Ordering::SeqCst);
+                self.notify.notify_waiters();
+            }
+        }
+
+        let upstream_router = Router::new().route(
+            "/v1/responses",
+            post(move || {
+                let flag = Arc::clone(&flag);
+                let notify = Arc::clone(&notify);
+                async move {
+                    let stream = async_stream::stream! {
+                        let _guard = DropSignal { flag, notify };
+                        yield Ok::<Bytes, IoError>(Bytes::from_static(
+                            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"chunk1\"}\n\n"
+                        ));
+                        loop {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            yield Ok::<Bytes, IoError>(Bytes::from_static(
+                                b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"more\"}\n\n"
+                            ));
+                        }
+                    };
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        );
+        let (base_url, _server) = spawn_mock_router(upstream_router).await;
+
+        let config = AppConfig {
+            api_keys: vec!["sk-client".to_owned()],
+            providers: vec![test_provider("p1", base_url, 100, 10)],
+            ..AppConfig::default()
+        };
+        let state = build_test_state(config).await;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer sk-client"));
+        let mut response = responses(
+            State(state.clone()),
+            OriginalUri("/v1/responses".parse().unwrap()),
+            headers,
+            Body::from("{\"model\":\"gpt-5\",\"stream\":true,\"input\":\"hi\"}"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Consume first chunk then disconnect mid-stream.
+        let first = response.body_mut().frame().await.unwrap().unwrap();
+        assert!(!first.into_data().unwrap().is_empty());
+        drop(response);
+
+        wait_for_in_flight_zero(&state.runtime).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !upstream_dropped.load(Ordering::SeqCst) {
+                dropped_notify.notified().await;
+            }
+        })
+        .await
+        .expect("upstream stream should be closed promptly after client disconnect");
+
+        let snap = state.runtime.snapshot().await;
+        assert_eq!(snap.gateway.aborted, 1);
+        assert_eq!(snap.gateway.successes, 0);
+        let history = state.runtime.history().await;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, 499);
+        assert!(history[0].aborted);
+    }
+
+    #[tokio::test]
+    async fn retry_before_output_fails_over_after_response_failed() {
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let primary_hits_clone = Arc::clone(&primary_hits);
+        let primary_router = Router::new().route(
+            "/v1/responses",
+            post(move || {
+                let hits = Arc::clone(&primary_hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let body = concat!(
+                        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_bad\"}}\n\n",
+                        "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"overloaded\"}}}\n\n",
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(body))
+                        .unwrap()
+                }
+            }),
+        );
+        let backup_router = Router::new().route(
+            "/v1/responses",
+            post(|| async {
+                let body = concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"usage\":{\"input_tokens\":3,\"output_tokens\":4,\"total_tokens\":7}}}\n\n",
+                );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(body))
+                    .unwrap()
+            }),
+        );
+        let (primary_url, _s1) = spawn_mock_router(primary_router).await;
+        let (backup_url, _s2) = spawn_mock_router(backup_router).await;
+
+        let config = AppConfig {
+            api_keys: vec!["sk-client".to_owned()],
+            responses: crate::config::ResponsesConfig {
+                retry_before_output: true,
+                ..Default::default()
+            },
+            rules: vec![Rule {
+                name: "failover-response-error".to_owned(),
+                when: Condition::Predicate(Predicate {
+                    field: "error.kind".to_owned(),
+                    op: Operator::Eq,
+                    value: serde_yaml::Value::String("response".to_owned()),
+                }),
+                action: RuleAction::LongFailure {
+                    duration_seconds: 60,
+                },
+            }],
+            providers: vec![
+                test_provider("primary", primary_url, 100, 10),
+                test_provider("backup", backup_url, 50, 10),
+            ],
+            ..AppConfig::default()
+        };
+        let state = build_test_state(config).await;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer sk-client"));
+        let response = responses(
+            State(state.clone()),
+            OriginalUri("/v1/responses".parse().unwrap()),
+            headers,
+            Body::from("{\"model\":\"gpt-5\",\"stream\":true,\"input\":\"hi\"}"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get("x-myproxy-provider").unwrap(),
+            "backup"
+        );
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("resp_ok"));
+
+        wait_for_in_flight_zero(&state.runtime).await;
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        let snap = state.runtime.snapshot().await;
+        assert_eq!(snap.providers["primary"].health, "long_failed");
+        assert_eq!(snap.providers["backup"].successes, 1);
+        assert_eq!(snap.gateway.total_tokens, 7);
+    }
+
+    #[tokio::test]
+    async fn non_2xx_stalled_error_body_times_out_and_releases_in_flight() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\n\r\npart")
+                    .await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        }));
+
+        let config = AppConfig {
+            api_keys: vec!["sk-client".to_owned()],
+            providers: vec![test_provider("p1", format!("http://{addr}/v1"), 100, 1)],
+            ..AppConfig::default()
+        };
+        let state = build_test_state(config).await;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer sk-client"));
+        let started = Instant::now();
+        let response = responses(
+            State(state.clone()),
+            OriginalUri("/v1/responses".parse().unwrap()),
+            headers,
+            Body::from("{\"model\":\"gpt-5\",\"stream\":false,\"input\":\"hi\"}"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "stalled error body should time out quickly"
+        );
+        wait_for_in_flight_zero(&state.runtime).await;
+        let history = state.runtime.history().await;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].attempts[0].error_kind.as_deref(), Some("timeout"));
+    }
+
+    #[tokio::test]
+    async fn zstd_encoded_sse_preserves_encoding_on_match_and_decodes_on_mismatch() {
+        let raw_sse = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_zstd\",\"usage\":{\"input_tokens\":5,\"output_tokens\":6,\"total_tokens\":11}}}\n\n",
+        );
+        let compressed = Bytes::from(zstd::stream::encode_all(Cursor::new(raw_sse.as_bytes()), 1).unwrap());
+        let compressed_for_router = compressed.clone();
+        let upstream_router = Router::new().route(
+            "/v1/responses",
+            post(move || {
+                let body = compressed_for_router.clone();
+                async move {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "text/event-stream")
+                        .header(CONTENT_ENCODING, "zstd")
+                        .body(Body::from(body))
+                        .unwrap()
+                }
+            }),
+        );
+        let (base_url, _server) = spawn_mock_router(upstream_router).await;
+
+        let config = AppConfig {
+            api_keys: vec!["sk-client".to_owned()],
+            providers: vec![test_provider("p1", base_url, 100, 10)],
+            ..AppConfig::default()
+        };
+        let state = build_test_state(config).await;
+
+        // 1. Client accepts zstd -> transparent compressed passthrough + async usage extraction.
+        let mut accept_zstd = HeaderMap::new();
+        accept_zstd.insert(AUTHORIZATION, HeaderValue::from_static("Bearer sk-client"));
+        accept_zstd.insert(ACCEPT_ENCODING, HeaderValue::from_static("zstd"));
+        let resp1 = responses(
+            State(state.clone()),
+            OriginalUri("/v1/responses".parse().unwrap()),
+            accept_zstd,
+            Body::from("{\"model\":\"gpt-5\",\"stream\":true,\"input\":\"hi\"}"),
+        )
+        .await;
+        assert_eq!(resp1.status(), StatusCode::OK);
+        assert_eq!(resp1.headers().get(CONTENT_ENCODING).unwrap(), "zstd");
+        let body1 = to_bytes(resp1.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(body1, compressed);
+        wait_for_in_flight_zero(&state.runtime).await;
+        assert_eq!(state.runtime.snapshot().await.gateway.total_tokens, 11);
+
+        // 2. Client rejects zstd -> proxy strips Content-Encoding and streams decoded plaintext.
+        let mut reject_zstd = HeaderMap::new();
+        reject_zstd.insert(AUTHORIZATION, HeaderValue::from_static("Bearer sk-client"));
+        reject_zstd.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let resp2 = responses(
+            State(state.clone()),
+            OriginalUri("/v1/responses".parse().unwrap()),
+            reject_zstd,
+            Body::from("{\"model\":\"gpt-5\",\"stream\":true,\"input\":\"hi\"}"),
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert!(resp2.headers().get(CONTENT_ENCODING).is_none());
+        let body2 = to_bytes(resp2.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(body2.as_ref(), raw_sse.as_bytes());
+        wait_for_in_flight_zero(&state.runtime).await;
+        assert_eq!(state.runtime.snapshot().await.gateway.total_tokens, 22);
+    }
+
+    #[test]
+    fn usage_capture_skips_raw_buffer_for_normal_sse_but_falls_back_for_json_body() {
+        let mut sse = UsageCapture::new(true);
+        sse.push(
+            b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"total_tokens\":9}}}\n\n",
+            10,
+        );
+        assert!(sse.bytes.is_empty(), "normal SSE should not copy into fallback buffer");
+        let captured = sse.finish(10);
+        assert!(captured.completed);
+        assert_eq!(captured.usage.total_tokens, 9);
+
+        let mut json_as_sse = UsageCapture::new(true);
+        json_as_sse.push(
+            b"{\"id\":\"resp_2\",\"status\":\"completed\",\"usage\":{\"input_tokens\":4,\"output_tokens\":5,\"total_tokens\":9}}",
+            12,
+        );
+        let captured = json_as_sse.finish(12);
+        assert!(captured.completed);
+        assert_eq!(captured.response_id.as_deref(), Some("resp_2"));
+        assert_eq!(captured.usage.total_tokens, 9);
+    }
 }

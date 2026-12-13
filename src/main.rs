@@ -53,6 +53,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let management_enabled = !config.management.key.is_empty();
 
     let runtime = Arc::new(RuntimeStore::new(
+        config.history_limit,
         config.log_limit,
         config.debug.capture_messages,
         config.debug.message_limit,
@@ -65,7 +66,12 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .with(MemoryLogLayer::new(runtime.clone()))
         .init();
     runtime
-        .reconcile(config.providers.iter().map(|provider| provider.id.as_str()))
+        .reconcile(
+            config
+                .providers
+                .iter()
+                .map(|provider| (provider.id.as_str(), f64::from(provider.priority))),
+        )
         .await;
     let clients = build_provider_clients(&config)
         .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
@@ -157,10 +163,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         app = app.fallback_service(ServeDir::new(&web_dir).append_index_html_on_directories(true));
     }
 
-    let compression_predicate = SizeAbove::new(256)
-        .and(NotForContentType::GRPC)
-        .and(NotForContentType::IMAGES)
-        .and(compressible_status as fn(StatusCode, Version, &HeaderMap, &Extensions) -> bool);
+    let compression_predicate = response_compression_predicate();
     let app = app
         .layer(
             CompressionLayer::new()
@@ -181,8 +184,48 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await?;
+    tracing::info!("myproxyapi stopped");
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::warn!(%error, "failed to listen for Ctrl+C shutdown signal");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to listen for SIGTERM shutdown signal");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("received SIGINT; starting graceful shutdown"),
+        _ = terminate => tracing::info!("received SIGTERM; starting graceful shutdown"),
+    }
+}
+
+fn response_compression_predicate() -> impl Predicate {
+    SizeAbove::new(256)
+        .and(NotForContentType::GRPC)
+        .and(NotForContentType::IMAGES)
+        .and(NotForContentType::SSE)
+        .and(compressible_status as fn(StatusCode, Version, &HeaderMap, &Extensions) -> bool)
 }
 
 fn compressible_status(
@@ -206,4 +249,44 @@ fn config_path() -> PathBuf {
     env::var_os("MYPROXY_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("config.yml"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Response;
+
+    #[test]
+    fn compression_predicate_skips_sse_and_upgrade_but_compresses_json() {
+        let predicate = response_compression_predicate();
+
+        let sse = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+            .body(Body::empty())
+            .unwrap();
+        assert!(!predicate.should_compress(&sse));
+
+        let switching = Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(vec![b'a'; 512]))
+            .unwrap();
+        assert!(!predicate.should_compress(&switching));
+
+        let large_json = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(vec![b'a'; 512]))
+            .unwrap();
+        assert!(predicate.should_compress(&large_json));
+
+        let tiny_json = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{\"ok\":true}"))
+            .unwrap();
+        assert!(!predicate.should_compress(&tiny_json));
+    }
 }

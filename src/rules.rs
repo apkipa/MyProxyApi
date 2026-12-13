@@ -1,26 +1,20 @@
+use crate::javascript::{CachedFunctionRuntime, DEEP_FREEZE_JS};
 use axum::http::HeaderMap;
-use rquickjs::{CatchResultExt, Context, Function, Persistent, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use serde_yaml::Value;
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const DEFAULT_LONG_FAILURE_SECONDS: u64 = 300;
 const JAVASCRIPT_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 const JAVASCRIPT_STACK_LIMIT: usize = 256 * 1024;
 const JAVASCRIPT_TIME_LIMIT: Duration = Duration::from_millis(5);
+const JAVASCRIPT_MAX_BYTES: usize = 256 * 1024;
 const JAVASCRIPT_CACHE_LIMIT: usize = 256;
 
-struct JavaScriptRuntime {
-    functions: HashMap<String, Persistent<Function<'static>>>,
-    context: Context,
-    runtime: Runtime,
-}
-
 thread_local! {
-    static JAVASCRIPT_RUNTIME: RefCell<Option<Result<JavaScriptRuntime, String>>> = const { RefCell::new(None) };
+    static JAVASCRIPT_RUNTIME: RefCell<Option<Result<CachedFunctionRuntime, String>>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -157,12 +151,14 @@ impl Rule {
                     return Err(format!("规则 {} 的 max_attempts 必须大于 0", self.name));
                 }
             }
-            RuleAction::LongFailure { duration_seconds } if duration_seconds == 0 => {
+            RuleAction::LongFailure {
+                duration_seconds: 0,
+            } => {
                 return Err(format!("规则 {} 的 duration_seconds 必须大于 0", self.name));
             }
             RuleAction::PassThrough {
-                long_failure_seconds: Some(duration_seconds),
-            } if duration_seconds == 0 => {
+                long_failure_seconds: Some(0),
+            } => {
                 return Err(format!(
                     "规则 {} 的 long_failure_seconds 必须大于 0",
                     self.name
@@ -513,92 +509,47 @@ fn yaml_number(value: &Value) -> Option<f64> {
 }
 
 fn validate_javascript(source: &str) -> Result<(), String> {
-    if source.trim().is_empty() {
-        return Err("JavaScript 条件不能为空".to_owned());
-    }
-    with_javascript_runtime(|engine| {
-        engine.context.with(|context| {
-            context
-                .eval::<Function<'_>, _>(format!("ctx => (\n{source}\n)"))
-                .catch(&context)
-                .map(|_| ())
-                .map_err(|error| format!("JavaScript 条件语法错误: {error}"))
-        })
-    })
+    crate::javascript::validate_expression(
+        source,
+        "ctx",
+        JAVASCRIPT_MAX_BYTES,
+        JAVASCRIPT_MEMORY_LIMIT,
+        JAVASCRIPT_STACK_LIMIT,
+        JAVASCRIPT_TIME_LIMIT,
+        "JavaScript 条件",
+    )
 }
 
 fn evaluate_javascript(source: &str, facts: &FailureFacts<'_>) -> Result<bool, String> {
     let facts = serde_json::to_string(&javascript_facts(facts))
         .map_err(|error| format!("序列化 JavaScript 条件上下文失败: {error}"))?;
     with_javascript_runtime(|engine| {
-        let started = Instant::now();
-        let _interrupt_guard =
-            crate::javascript::install_interrupt_handler(&engine.runtime, move || {
-                started.elapsed() >= JAVASCRIPT_TIME_LIMIT
-            });
-        let result = (|| {
-            let JavaScriptRuntime {
-                functions, context, ..
-            } = engine;
-            context.with(|context| {
-                if !functions.contains_key(source) {
-                    if functions.len() >= JAVASCRIPT_CACHE_LIMIT {
-                        functions.clear();
-                    }
-                    let script = format!(
-                        "ctxJson => {{\n\
-                     'use strict';\n\
-                     const deepFreeze = value => {{\n\
-                       if (value && typeof value === 'object' && !Object.isFrozen(value)) {{\n\
-                         Object.freeze(value);\n\
-                         for (const key of Reflect.ownKeys(value)) deepFreeze(value[key]);\n\
-                       }}\n\
-                       return value;\n\
-                     }};\n\
-                     const ctx = deepFreeze(JSON.parse(ctxJson));\n\
-                     return (\n{source}\n);\n\
-                     }}"
-                    );
-                    let function = context
-                        .eval::<Function<'_>, _>(script)
-                        .catch(&context)
-                        .map_err(|error| format!("JavaScript 条件编译失败: {error}"))?;
-                    functions.insert(source.to_owned(), Persistent::save(&context, function));
-                }
-                let function = functions
-                    .get(source)
-                    .expect("cached JavaScript condition exists")
-                    .clone()
-                    .restore(&context)
-                    .map_err(|error| format!("恢复 JavaScript 条件失败: {error}"))?;
-                function
-                    .call::<_, bool>((facts.as_str(),))
-                    .catch(&context)
-                    .map_err(|error| format!("JavaScript 条件执行失败: {error}"))
-            })
-        })();
-        result
+        engine.call_cached(source, &facts, "JavaScript 条件", |source| {
+            format!(
+                "ctxJson => {{\n\
+                 'use strict';\n\
+                 {DEEP_FREEZE_JS}\n\
+                 const ctx = deepFreeze(JSON.parse(ctxJson));\n\
+                 return (\n{source}\n);\n\
+                 }}"
+            )
+        })
     })
 }
 
 fn with_javascript_runtime<T>(
-    callback: impl FnOnce(&mut JavaScriptRuntime) -> Result<T, String>,
+    callback: impl FnOnce(&mut CachedFunctionRuntime) -> Result<T, String>,
 ) -> Result<T, String> {
     JAVASCRIPT_RUNTIME.with(|slot| {
         let mut slot = slot.borrow_mut();
         let runtime = slot.get_or_insert_with(|| {
-            let runtime =
-                Runtime::new().map_err(|error| format!("创建 JavaScript Runtime 失败: {error}"))?;
-            runtime.set_memory_limit(JAVASCRIPT_MEMORY_LIMIT);
-            runtime.set_max_stack_size(JAVASCRIPT_STACK_LIMIT);
-            let context = Context::full(&runtime)
-                .map_err(|error| format!("创建 JavaScript 上下文失败: {error}"))?;
-            crate::javascript::harden_context(&context)?;
-            Ok(JavaScriptRuntime {
-                functions: HashMap::new(),
-                context,
-                runtime,
-            })
+            CachedFunctionRuntime::new(
+                JAVASCRIPT_MEMORY_LIMIT,
+                JAVASCRIPT_STACK_LIMIT,
+                JAVASCRIPT_TIME_LIMIT,
+                JAVASCRIPT_CACHE_LIMIT,
+                "JavaScript 条件",
+            )
         });
         match runtime {
             Ok(runtime) => callback(runtime),
@@ -644,4 +595,65 @@ fn javascript_facts(facts: &FailureFacts<'_>) -> JsonValue {
             "message": facts.error_message,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn sample_facts() -> FailureFacts<'static> {
+        FailureFacts {
+            provider_id: "p1",
+            provider_name: "Primary",
+            provider_base_url: "https://example.com/v1",
+            provider_priority: 100,
+            model: "gpt-5",
+            stream: true,
+            attempt: 1,
+            status: Some(429),
+            error_kind: "http",
+            error_code: Some("rate_limit_exceeded"),
+            error_type: Some("rate_limit_error"),
+            error_message: Some("too many requests"),
+            http_body: Some("{\"error\":{\"message\":\"too many requests\"}}"),
+            headers: None,
+        }
+    }
+
+    #[test]
+    fn validate_javascript_rejects_escaped_infinite_loop_and_oversized_source() {
+        assert!(validate_javascript("ctx.http.status === 429").is_ok());
+
+        let started = Instant::now();
+        let err = validate_javascript("true); while(true){} //").unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "validation took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(err.contains("语法错误"), "unexpected error: {err}");
+
+        let oversized = "a".repeat(JAVASCRIPT_MAX_BYTES + 1);
+        assert!(validate_javascript(&oversized).is_err());
+    }
+
+    #[test]
+    fn evaluate_javascript_enforces_sandbox_timeout_and_readonly_context() {
+        let facts = sample_facts();
+        assert_eq!(
+            evaluate_javascript("ctx.http.status === 429 && ctx.request.stream", &facts),
+            Ok(true)
+        );
+        assert_eq!(
+            evaluate_javascript("ctx.http.status === 500", &facts),
+            Ok(false)
+        );
+        assert!(evaluate_javascript("(() => { ctx.http.status = 200; return true; })()", &facts).is_err());
+        assert!(evaluate_javascript("(() => { globalThis.pwn = 1; return true; })()", &facts).is_err());
+
+        let started = Instant::now();
+        assert!(evaluate_javascript("(() => { while (true) {} })()", &facts).is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 }

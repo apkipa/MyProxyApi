@@ -1,6 +1,6 @@
 use crate::config::{AppConfig, ProviderConfig};
 use crate::debug_capture::DebugCaptureBuilder;
-use crate::proxy::authorized;
+use crate::proxy::{authorized, compact_error, elapsed_ms};
 use crate::response_event::{ResponseErrorInfo as ErrorInfo, ResponseEventKind};
 use crate::routing::{extract_session_keys, ranked_candidates};
 use crate::rules::{
@@ -147,7 +147,6 @@ async fn handle_passthrough_socket(
     let record = state
         .runtime
         .begin_request_with_context(
-            config.history_limit,
             "websocket_passthrough",
             &model,
             true,
@@ -444,18 +443,16 @@ async fn handle_passthrough_socket(
     }
 
     finish_failed_websocket(
-        &state,
         &mut downstream,
         active_record
             .take()
             .expect("failed websocket request remains active"),
         &format!("无可用提供商：所有候选提供商均已失败或进入长失败状态；最后错误：{last_error}"),
-        config.history_limit,
     )
     .await;
 }
 
-async fn connect_upstream(
+pub(crate) async fn connect_upstream(
     provider: &ProviderConfig,
     query: Option<&str>,
     incoming_headers: &HeaderMap,
@@ -575,7 +572,6 @@ async fn relay(
                 .await;
                 finish_pending_passthrough_turns(
                     state,
-                    config.history_limit,
                     provider,
                     &mut pending_turns,
                     false,
@@ -610,18 +606,14 @@ async fn relay(
                                     .await;
                                     send_error(downstream, "WebSocket 消息解压后大小超过限制").await;
                                     finish_active_passthrough_client_closed(
-                                        state,
-                                        config.history_limit,
                                         provider,
                                         active_record,
                                         &active_capture,
                                         active_attempt,
                                         active_started,
-                                    )
-                                    .await;
+                                    );
                                     finish_pending_passthrough_turns(
                                         state,
-                                        config.history_limit,
                                         provider,
                                         &mut pending_turns,
                                         true,
@@ -653,18 +645,14 @@ async fn relay(
                                         )
                                         .await;
                                         finish_active_passthrough_client_closed(
-                                            state,
-                                            config.history_limit,
                                             provider,
                                             active_record,
                                             &active_capture,
                                             active_attempt,
                                             active_started,
-                                        )
-                                        .await;
+                                        );
                                         finish_pending_passthrough_turns(
                                             state,
-                                            config.history_limit,
                                             provider,
                                             &mut pending_turns,
                                             true,
@@ -686,7 +674,6 @@ async fn relay(
                                     let record = state
                                         .runtime
                                         .begin_request_with_context(
-                                            config.history_limit,
                                             "websocket_passthrough",
                                             &requested_model,
                                             true,
@@ -769,7 +756,6 @@ async fn relay(
                                     );
                                     finish_pending_passthrough_turns(
                                         state,
-                                        config.history_limit,
                                         provider,
                                         &mut pending_turns,
                                         false,
@@ -795,18 +781,14 @@ async fn relay(
                                 let _ = send_websocket_until(upstream, message, None).await;
                                 acknowledge_received_close(downstream).await;
                                 finish_active_passthrough_client_closed(
-                                    state,
-                                    config.history_limit,
                                     provider,
                                     active_record,
                                     &active_capture,
                                     active_attempt,
                                     active_started,
-                                )
-                                .await;
+                                );
                                 finish_pending_passthrough_turns(
                                     state,
-                                    config.history_limit,
                                     provider,
                                     &mut pending_turns,
                                     true,
@@ -828,18 +810,14 @@ async fn relay(
                         )
                         .await;
                         finish_active_passthrough_client_closed(
-                            state,
-                            config.history_limit,
                             provider,
                             active_record,
                             &active_capture,
                             active_attempt,
                             active_started,
-                        )
-                        .await;
+                        );
                         finish_pending_passthrough_turns(
                             state,
-                            config.history_limit,
                             provider,
                             &mut pending_turns,
                             true,
@@ -884,7 +862,6 @@ async fn relay(
                             }
                             finish_pending_passthrough_turns(
                                 state,
-                                config.history_limit,
                                 provider,
                                 &mut pending_turns,
                                 false,
@@ -948,7 +925,6 @@ async fn relay(
                                         .await;
                                         finish_pending_passthrough_turns(
                                             state,
-                                            config.history_limit,
                                             provider,
                                             &mut pending_turns,
                                             false,
@@ -1009,18 +985,14 @@ async fn relay(
                                     )
                                     .await;
                                     finish_active_passthrough_client_closed(
-                                        state,
-                                        config.history_limit,
                                         provider,
                                         active_record,
                                         &active_capture,
                                         active_attempt,
                                         active_started,
-                                    )
-                                    .await;
+                                    );
                                     finish_pending_passthrough_turns(
                                         state,
-                                        config.history_limit,
                                         provider,
                                         &mut pending_turns,
                                         true,
@@ -1075,7 +1047,6 @@ async fn relay(
                                 acknowledge_received_close(upstream).await;
                                 finish_pending_passthrough_turns(
                                     state,
-                                    config.history_limit,
                                     provider,
                                     &mut pending_turns,
                                     false,
@@ -1120,7 +1091,6 @@ async fn relay(
                         );
                         finish_pending_passthrough_turns(
                             state,
-                            config.history_limit,
                             provider,
                             &mut pending_turns,
                             false,
@@ -1223,9 +1193,7 @@ async fn finish_passthrough_success(
     }
 }
 
-async fn finish_active_passthrough_client_closed(
-    _state: &AppState,
-    _history_limit: usize,
+fn finish_active_passthrough_client_closed(
     provider: &ProviderConfig,
     active_record: &mut Option<TrackedRequest>,
     capture: &WebSocketCapture,
@@ -1251,7 +1219,6 @@ async fn finish_active_passthrough_client_closed(
 #[allow(clippy::too_many_arguments)]
 async fn finish_pending_passthrough_turns(
     state: &AppState,
-    _history_limit: usize,
     provider: &ProviderConfig,
     pending_turns: &mut VecDeque<PendingPassthroughTurn>,
     client_closed: bool,
@@ -1361,11 +1328,9 @@ async fn send_attempt_failure(socket: &mut HttpWebSocket, failure: &mut AttemptF
 }
 
 async fn finish_failed_websocket(
-    _state: &AppState,
     downstream: &mut HttpWebSocket,
     mut record: TrackedRequest,
     message: &str,
-    _history_limit: usize,
 ) {
     record.mark_failure(502);
     send_error(downstream, message).await;
@@ -1479,6 +1444,7 @@ fn websocket_handshake_header(name: &HeaderName) -> bool {
             | "sec-websocket-version"
             | "sec-websocket-protocol"
             | "sec-websocket-extensions"
+            | "transfer-encoding"
     )
 }
 
@@ -1613,22 +1579,8 @@ fn websocket_json(message: &Frame) -> Option<Value> {
         .flatten()
 }
 
-struct ConnectFailure {
-    kind: &'static str,
-    status: Option<u16>,
-    message: String,
-}
-
-fn elapsed_ms(started: Instant) -> u64 {
-    started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
-}
-
-fn compact_error(message: &str) -> String {
-    const MAX_CHARS: usize = 240;
-    let mut compact = message.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.chars().count() > MAX_CHARS {
-        compact = compact.chars().take(MAX_CHARS).collect();
-        compact.push('…');
-    }
-    compact
+pub(crate) struct ConnectFailure {
+    pub(crate) kind: &'static str,
+    pub(crate) status: Option<u16>,
+    pub(crate) message: String,
 }

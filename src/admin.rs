@@ -7,8 +7,8 @@ use crate::management_auth::{self, AuthResult};
 use crate::model_catalog::{self, ModelFetchError, ProviderModelRefresh};
 use crate::rules::Rule;
 use crate::state::{
-    build_provider_client, build_provider_clients, provider_by_id, AppState, ConfigSnapshot,
-    GatewayStats, ProviderSnapshot,
+    build_provider_client, build_provider_clients_reusing, provider_by_id, AppState,
+    ConfigSnapshot, GatewayStats, ProviderSnapshot,
 };
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
@@ -365,7 +365,7 @@ pub async fn put_config(State(state): State<AppState>, Json(input): Json<ConfigI
     if let Err(error) = next.validate() {
         return api_error(StatusCode::BAD_REQUEST, error);
     }
-    let clients = match build_provider_clients(&next) {
+    let clients = match build_provider_clients_reusing(&current_snapshot, &next) {
         Ok(clients) => clients,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
     };
@@ -374,20 +374,10 @@ pub async fn put_config(State(state): State<AppState>, Json(input): Json<ConfigI
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "保存配置失败".to_owned());
     }
 
-    state
-        .runtime
-        .reconcile(next.providers.iter().map(|provider| provider.id.as_str()))
-        .await;
-    state.runtime.set_log_limit(next.log_limit);
     let next_snapshot = Arc::new(ConfigSnapshot::new(next, clients));
-    state.snapshot.store(next_snapshot.clone());
-    crate::priority::recompute_after_config_change(&state, current).await;
-    model_catalog::spawn_incremental_refresh(
-        state.clone(),
-        current_snapshot.clone(),
-        next_snapshot.clone(),
-    );
-    extractor::spawn_incremental_refresh(state.clone(), current_snapshot, next_snapshot.clone());
+    state
+        .apply_config_update(current_snapshot, next_snapshot.clone(), true, true, true)
+        .await;
     Json(config_view(&next_snapshot.config)).into_response()
 }
 
@@ -461,22 +451,13 @@ pub async fn put_settings(
         tracing::error!(%error, "failed to save settings");
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "保存设置失败".to_owned());
     }
-    state.runtime.set_log_limit(next.log_limit);
-    state
-        .runtime
-        .configure_debug_capture(next.debug.capture_messages, next.debug.message_limit)
-        .await;
     let next_snapshot = Arc::new(ConfigSnapshot {
         config: next,
         clients: current_snapshot.clients.clone(),
     });
-    state.snapshot.store(next_snapshot.clone());
-    crate::priority::recompute_after_config_change(&state, current).await;
-    extractor::spawn_incremental_refresh(
-        state.clone(),
-        current_snapshot.clone(),
-        next_snapshot.clone(),
-    );
+    state
+        .apply_config_update(current_snapshot, next_snapshot.clone(), false, false, true)
+        .await;
     Json(settings_view(&state, &next_snapshot.config)).into_response()
 }
 
@@ -509,7 +490,7 @@ pub async fn put_raw_config(
     if let Err(error) = next.validate() {
         return api_error(StatusCode::BAD_REQUEST, error);
     }
-    let clients = match build_provider_clients(&next) {
+    let clients = match build_provider_clients_reusing(&current_snapshot, &next) {
         Ok(clients) => clients,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
     };
@@ -525,28 +506,16 @@ pub async fn put_raw_config(
             "保存配置文件失败".to_owned(),
         );
     }
-    state
-        .runtime
-        .reconcile(next.providers.iter().map(|provider| provider.id.as_str()))
-        .await;
-    state.runtime.set_log_limit(next.log_limit);
-    state
-        .runtime
-        .configure_debug_capture(next.debug.capture_messages, next.debug.message_limit)
-        .await;
     let next_snapshot = Arc::new(ConfigSnapshot::new(next, clients));
-    state.snapshot.store(next_snapshot.clone());
-    crate::priority::recompute_after_config_change(&state, current).await;
-    model_catalog::spawn_incremental_refresh(
-        state.clone(),
-        current_snapshot.clone(),
-        next_snapshot.clone(),
-    );
-    extractor::spawn_incremental_refresh(
-        state.clone(),
-        current_snapshot.clone(),
-        next_snapshot.clone(),
-    );
+    state
+        .apply_config_update(
+            current_snapshot.clone(),
+            next_snapshot.clone(),
+            true,
+            true,
+            true,
+        )
+        .await;
     Json(json!({
         "ok": true,
         "path": state.config_path.display().to_string(),
@@ -771,7 +740,7 @@ pub async fn copy_provider(State(state): State<AppState>, Path(id): Path<String>
 
     let mut next = current.clone();
     next.providers.insert(index + 1, duplicate);
-    let clients = match build_provider_clients(&next) {
+    let clients = match build_provider_clients_reusing(&current_snapshot, &next) {
         Ok(clients) => clients,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
     };
@@ -782,19 +751,10 @@ pub async fn copy_provider(State(state): State<AppState>, Path(id): Path<String>
             "保存提供商副本失败".to_owned(),
         );
     }
-    state
-        .runtime
-        .reconcile(next.providers.iter().map(|provider| provider.id.as_str()))
-        .await;
     let next_snapshot = Arc::new(ConfigSnapshot::new(next, clients));
-    state.snapshot.store(next_snapshot.clone());
-    crate::priority::recompute_after_config_change(&state, &current).await;
-    model_catalog::spawn_incremental_refresh(
-        state.clone(),
-        current_snapshot.clone(),
-        next_snapshot.clone(),
-    );
-    extractor::spawn_incremental_refresh(state.clone(), current_snapshot, next_snapshot.clone());
+    state
+        .apply_config_update(current_snapshot, next_snapshot.clone(), true, true, true)
+        .await;
     Json(config_view(&next_snapshot.config)).into_response()
 }
 
@@ -948,9 +908,24 @@ pub async fn test_provider(
     };
     let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     let status = response.status();
-    // TODO(timeout): Provider Test 的错误响应体读取目前没有独立超时，供应商只返回响应头
-    // 后停住时会占住管理请求；应与代理请求使用一致的 body 读取超时策略。
-    let body = response.bytes().await.unwrap_or_default();
+    let body = match crate::proxy::read_limited_response_body(
+        response,
+        crate::proxy::MAX_DECODED_ERROR_BYTES,
+        Duration::from_secs(provider.timeout_seconds),
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err((_, error)) => {
+            return Json(json!({
+                "ok": false,
+                "status": status.as_u16(),
+                "latency_ms": started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                "message": format!("读取测试响应体失败: {error}")
+            }))
+            .into_response();
+        }
+    };
     let preview = String::from_utf8_lossy(&body)
         .chars()
         .take(500)

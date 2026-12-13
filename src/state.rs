@@ -20,6 +20,8 @@ use tokio::sync::{Mutex, Notify};
 
 const RECENT_REQUEST_BUCKET_SECONDS: u64 = 10 * 60;
 const RECENT_REQUEST_BUCKET_COUNT: usize = 20;
+const MAX_SESSION_ENTRIES: usize = 65_536;
+const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -104,6 +106,72 @@ impl AppState {
     pub fn snapshot(&self) -> Arc<ConfigSnapshot> {
         self.snapshot.load_full()
     }
+
+    pub async fn apply_config_update(
+        &self,
+        previous_snapshot: Arc<ConfigSnapshot>,
+        next_snapshot: Arc<ConfigSnapshot>,
+        reconcile_providers: bool,
+        refresh_models: bool,
+        refresh_extractors: bool,
+    ) {
+        let previous = &previous_snapshot.config;
+        let next = &next_snapshot.config;
+        if reconcile_providers {
+            self.runtime
+                .reconcile(
+                    next.providers
+                        .iter()
+                        .map(|provider| (provider.id.as_str(), f64::from(provider.priority))),
+                )
+                .await;
+        }
+        self.runtime.set_history_limit(next.history_limit);
+        self.runtime.set_log_limit(next.log_limit);
+        self.runtime
+            .configure_debug_capture(next.debug.capture_messages, next.debug.message_limit)
+            .await;
+        crate::priority::recompute_after_config_change_for(self, previous, next).await;
+        self.snapshot.store(next_snapshot.clone());
+        if refresh_models {
+            crate::model_catalog::spawn_incremental_refresh(
+                self.clone(),
+                previous_snapshot.clone(),
+                next_snapshot.clone(),
+            );
+        }
+        if refresh_extractors {
+            crate::extractor::spawn_incremental_refresh(
+                self.clone(),
+                previous_snapshot,
+                next_snapshot,
+            );
+        }
+    }
+}
+
+pub fn build_provider_clients_reusing(
+    previous: &ConfigSnapshot,
+    next: &AppConfig,
+) -> Result<HashMap<String, Client>, String> {
+    let previous_proxy: HashMap<&str, &str> = previous
+        .config
+        .providers
+        .iter()
+        .map(|provider| (provider.id.as_str(), normalized_proxy_url(&provider.proxy_url)))
+        .collect();
+    let mut clients = HashMap::with_capacity(next.providers.len());
+    for provider in &next.providers {
+        let next_proxy = normalized_proxy_url(&provider.proxy_url);
+        if previous_proxy.get(provider.id.as_str()).copied() == Some(next_proxy) {
+            if let Some(existing) = previous.clients.get(&provider.id) {
+                clients.insert(provider.id.clone(), existing.clone());
+                continue;
+            }
+        }
+        clients.insert(provider.id.clone(), build_provider_client(provider)?);
+    }
+    Ok(clients)
 }
 
 pub fn build_provider_clients(config: &AppConfig) -> Result<HashMap<String, Client>, String> {
@@ -132,13 +200,22 @@ pub fn build_provider_websocket_client(
         .map_err(|error| format!("创建提供商 WebSocket Client 失败: {error}"))
 }
 
+fn normalized_proxy_url(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("direct")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        ""
+    } else {
+        trimmed
+    }
+}
+
 fn provider_client_builder(provider: &ProviderConfig) -> Result<ClientBuilder, String> {
     let mut builder = Client::builder().redirect(Policy::none()).no_proxy();
-    let proxy_url = provider.proxy_url.trim();
-    if !proxy_url.is_empty()
-        && !proxy_url.eq_ignore_ascii_case("direct")
-        && !proxy_url.eq_ignore_ascii_case("none")
-    {
+    let proxy_url = normalized_proxy_url(&provider.proxy_url);
+    if !proxy_url.is_empty() {
         let proxy = reqwest::Proxy::all(proxy_url)
             .map_err(|error| format!("提供商代理配置无效: {error}"))?;
         builder = Client::builder()
@@ -154,6 +231,7 @@ pub struct RuntimeStore {
     inner: StdMutex<RuntimeData>,
     logs: StdMutex<VecDeque<LogEntry>>,
     next_log_id: AtomicU64,
+    history_limit: AtomicUsize,
     log_limit: AtomicUsize,
     debug_capture_enabled: AtomicBool,
     debug_capture_limit: AtomicUsize,
@@ -163,8 +241,10 @@ pub struct RuntimeStore {
 struct RuntimeData {
     gateway: GatewayStats,
     recent: RecentStatistics,
+    configured_providers: Option<HashSet<String>>,
     providers: HashMap<String, ProviderRuntime>,
     sessions: HashMap<String, SessionEntry>,
+    next_session_cleanup: Instant,
     active_requests: HashMap<u64, Arc<LiveRequestEntry>>,
     history: VecDeque<RequestRecord>,
     debug_captures: VecDeque<Arc<DebugCapture>>,
@@ -280,7 +360,7 @@ impl RecentRequestRing {
 
 #[derive(Clone, Debug, Default)]
 struct ProviderRuntime {
-    effective_priority: f64,
+    effective_priority: Option<f64>,
     priority_error: Option<String>,
     attempts: u64,
     successes: u64,
@@ -307,6 +387,11 @@ struct ProviderRuntime {
     extractor_operation_id: Option<u64>,
 }
 
+// TODO(circuit-breaker): 当前为面向低并发场景的轻量两态冷却（单请求命中规则即封禁，
+// 冷却到期后直接恢复）。若未来演进至高并发多租户，可与 rules 故障分类正交分层，升级为
+// 经典三态滑动窗口熔断器：Closed 按窗口失败率/最小样本数触发（401/403 等确定性错误保留
+// 快速直通 Open），Open 到期后先入 Half-Open 放行少量探活防恢复惊群，并按需细化到
+// (provider, model) 粒度。
 #[derive(Clone, Debug)]
 struct LongFailure {
     until: Instant,
@@ -423,6 +508,7 @@ struct LiveRequestControl {
     abort_handle: AbortHandle,
     cancel_requested: bool,
     downstream_dropped: bool,
+    terminal_latched: bool,
     active: bool,
 }
 
@@ -458,21 +544,22 @@ impl LiveRequestEntry {
             .control
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if control.cancel_requested && control.active {
+        if !control.active || control.terminal_latched {
+            return;
+        }
+        if control.cancel_requested {
             handle.abort();
-        } else if control.active {
+        } else {
             control.abort_handle = handle;
         }
     }
 
     fn request_cancel(&self) -> Option<bool> {
-        // TODO(request-lifecycle): 取消与 terminal 目前不共享同一个结果锁存，
-        // 需要让两者按代理实际处理顺序原子地决定最终结果。
         let mut control = self
             .control
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if !control.active {
+        if !control.active || control.terminal_latched {
             return None;
         }
         let already_requested = control.cancel_requested;
@@ -481,6 +568,15 @@ impl LiveRequestEntry {
         drop(control);
         handle.abort();
         Some(!already_requested)
+    }
+
+    fn latch_terminal(&self) {
+        let mut control = self
+            .control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        control.terminal_latched = true;
+        control.active = false;
     }
 
     fn deactivate(&self) -> (bool, bool) {
@@ -614,9 +710,6 @@ pub struct RequestRecord {
 #[derive(Debug)]
 pub struct TrackedRequest {
     runtime: Arc<RuntimeStore>,
-    // TODO(config-reload): 当前请求保存了创建时的 history_limit；热更新后最终提交仍可能
-    // 使用旧值，需评估是否应在提交时读取当前配置。
-    history_limit: usize,
     entry: Arc<LiveRequestEntry>,
     record: Option<RequestRecord>,
     current_attempt: Option<TrackedAttempt>,
@@ -715,11 +808,10 @@ impl TrackedRequest {
     }
 
     fn mark_terminal(&mut self, terminal: RequestTerminal) {
-        // TODO(request-lifecycle): 终态目前只写入本地 record，真正的 history、统计和
-        // in-flight 移除仍等待 Drop；应在这里完成一次业务结算，再让 Drop 只处理传输尾部。
         if self.terminal.is_some() {
             return;
         }
+        self.entry.latch_terminal();
         let record = self.record_mut();
         record.finished_at = now_unix();
         match terminal {
@@ -835,7 +927,7 @@ impl Drop for TrackedRequest {
                 "request owner dropped before terminal outcome"
             );
         }
-        self.runtime.commit_request(record, self.history_limit);
+        self.runtime.commit_request(record);
     }
 }
 
@@ -970,7 +1062,12 @@ pub struct LogEntry {
 }
 
 impl RuntimeStore {
-    pub fn new(log_limit: usize, debug_capture_enabled: bool, debug_capture_limit: usize) -> Self {
+    pub fn new(
+        history_limit: usize,
+        log_limit: usize,
+        debug_capture_enabled: bool,
+        debug_capture_limit: usize,
+    ) -> Self {
         Self {
             inner: StdMutex::new(RuntimeData {
                 gateway: GatewayStats {
@@ -992,8 +1089,10 @@ impl RuntimeStore {
                     recent_requests: Vec::new(),
                 },
                 recent: RecentStatistics::default(),
+                configured_providers: None,
                 providers: HashMap::new(),
                 sessions: HashMap::new(),
+                next_session_cleanup: Instant::now() + SESSION_CLEANUP_INTERVAL,
                 active_requests: HashMap::new(),
                 history: VecDeque::new(),
                 debug_captures: VecDeque::new(),
@@ -1003,6 +1102,7 @@ impl RuntimeStore {
             }),
             logs: StdMutex::new(VecDeque::new()),
             next_log_id: AtomicU64::new(1),
+            history_limit: AtomicUsize::new(history_limit),
             log_limit: AtomicUsize::new(log_limit),
             debug_capture_enabled: AtomicBool::new(debug_capture_enabled),
             debug_capture_limit: AtomicUsize::new(debug_capture_limit),
@@ -1013,22 +1113,45 @@ impl RuntimeStore {
         self.inner.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    pub async fn reconcile<'a>(&self, provider_ids: impl IntoIterator<Item = &'a str>) {
-        let ids: HashSet<String> = provider_ids.into_iter().map(str::to_owned).collect();
+    fn provider_entry_mut<'a>(
+        inner: &'a mut RuntimeData,
+        id: &str,
+    ) -> Option<&'a mut ProviderRuntime> {
+        if let Some(configured) = inner.configured_providers.as_ref() {
+            if !configured.contains(id) {
+                return None;
+            }
+        }
+        Some(inner.providers.entry(id.to_owned()).or_default())
+    }
+
+    pub async fn reconcile<'a>(&self, providers: impl IntoIterator<Item = (&'a str, f64)>) {
+        let mut ids = HashSet::new();
+        let entries: Vec<(String, f64)> = providers
+            .into_iter()
+            .map(|(id, priority)| {
+                let id = id.to_owned();
+                ids.insert(id.clone());
+                (id, priority)
+            })
+            .collect();
         let mut inner = self.lock_inner();
         inner.providers.retain(|id, _| ids.contains(id));
         inner.recent.providers.retain(|id, _| ids.contains(id));
         inner
             .sessions
             .retain(|_, entry| ids.contains(&entry.provider_id));
-        for id in ids {
-            inner.providers.entry(id).or_default();
+        for (id, priority) in entries {
+            let runtime = inner.providers.entry(id).or_default();
+            if runtime.effective_priority.is_none() {
+                runtime.effective_priority = Some(priority);
+            }
         }
+        inner.configured_providers = Some(ids);
     }
 
     pub async fn begin_request_with_context(
         self: &Arc<Self>,
-        history_limit: usize,
         transport: &str,
         model: &str,
         stream: bool,
@@ -1055,6 +1178,7 @@ impl RuntimeStore {
                 abort_handle,
                 cancel_requested: false,
                 downstream_dropped: false,
+                terminal_latched: false,
                 active: true,
             }),
         });
@@ -1066,7 +1190,6 @@ impl RuntimeStore {
             .map(|max_bytes| DebugCaptureBuilder::new(id, transport, max_bytes));
         TrackedRequest {
             runtime: Arc::clone(self),
-            history_limit,
             entry,
             record: Some(RequestRecord {
                 id,
@@ -1118,7 +1241,8 @@ impl RuntimeStore {
         entry.request_cancel()
     }
 
-    fn commit_request(&self, mut record: RequestRecord, history_limit: usize) {
+    fn commit_request(&self, mut record: RequestRecord) {
+        let history_limit = self.history_limit.load(Ordering::Relaxed);
         let debug_builder = record.debug_capture.take();
         let debug_capture = if self.debug_capture_enabled.load(Ordering::Relaxed)
             && self.debug_capture_limit.load(Ordering::Relaxed) > 0
@@ -1195,35 +1319,40 @@ impl RuntimeStore {
             .total_tokens
             .saturating_add(record.total_tokens);
         if let Some(provider_id) = record.provider_id.as_deref() {
-            let runtime = inner.providers.entry(provider_id.to_owned()).or_default();
-            if record.usage_expected {
-                if record.usage_reported {
-                    runtime.usage_reported_requests =
-                        runtime.usage_reported_requests.saturating_add(1);
-                } else if record.success {
-                    runtime.usage_missing_requests =
-                        runtime.usage_missing_requests.saturating_add(1);
+            if let Some(runtime) = Self::provider_entry_mut(&mut inner, provider_id) {
+                if record.usage_expected {
+                    if record.usage_reported {
+                        runtime.usage_reported_requests =
+                            runtime.usage_reported_requests.saturating_add(1);
+                    } else if record.success {
+                        runtime.usage_missing_requests =
+                            runtime.usage_missing_requests.saturating_add(1);
+                    }
                 }
+                runtime.input_tokens = runtime.input_tokens.saturating_add(record.input_tokens);
+                runtime.output_tokens = runtime.output_tokens.saturating_add(record.output_tokens);
+                runtime.reasoning_tokens = runtime
+                    .reasoning_tokens
+                    .saturating_add(record.reasoning_tokens);
+                runtime.cached_tokens = runtime.cached_tokens.saturating_add(record.cached_tokens);
+                runtime.cache_read_tokens = runtime
+                    .cache_read_tokens
+                    .saturating_add(record.cache_read_tokens);
+                runtime.cache_creation_tokens = runtime
+                    .cache_creation_tokens
+                    .saturating_add(record.cache_creation_tokens);
+                runtime.total_tokens = runtime.total_tokens.saturating_add(record.total_tokens);
             }
-            runtime.input_tokens = runtime.input_tokens.saturating_add(record.input_tokens);
-            runtime.output_tokens = runtime.output_tokens.saturating_add(record.output_tokens);
-            runtime.reasoning_tokens = runtime
-                .reasoning_tokens
-                .saturating_add(record.reasoning_tokens);
-            runtime.cached_tokens = runtime.cached_tokens.saturating_add(record.cached_tokens);
-            runtime.cache_read_tokens = runtime
-                .cache_read_tokens
-                .saturating_add(record.cache_read_tokens);
-            runtime.cache_creation_tokens = runtime
-                .cache_creation_tokens
-                .saturating_add(record.cache_creation_tokens);
-            runtime.total_tokens = runtime.total_tokens.saturating_add(record.total_tokens);
         }
         let finished_at = record.finished_at;
         inner.recent.gateway.record(finished_at, recent_outcome);
         for attempt in &record.attempts {
             if matches!(attempt.outcome.as_str(), "client_closed" | "aborted")
                 || attempt.provider_id.is_empty()
+                || inner
+                    .configured_providers
+                    .as_ref()
+                    .is_some_and(|configured| !configured.contains(&attempt.provider_id))
             {
                 continue;
             }
@@ -1275,7 +1404,9 @@ impl RuntimeStore {
 
     pub async fn provider_available(&self, id: &str) -> bool {
         let mut inner = self.lock_inner();
-        let runtime = inner.providers.entry(id.to_owned()).or_default();
+        let Some(runtime) = Self::provider_entry_mut(&mut inner, id) else {
+            return false;
+        };
         if runtime
             .long_failure
             .as_ref()
@@ -1307,27 +1438,21 @@ impl RuntimeStore {
                     return None;
                 }
                 runtime.long_failure = None;
-                Some(runtime.effective_priority)
+                Some(runtime.effective_priority.unwrap_or(fallback))
             })
             .collect()
     }
 
     pub async fn provider_attempt(&self, id: &str) {
         let mut inner = self.lock_inner();
-        let runtime = inner.providers.entry(id.to_owned()).or_default();
-        runtime.attempts += 1;
-        runtime.last_used_at = Some(now_unix());
+        if let Some(runtime) = Self::provider_entry_mut(&mut inner, id) {
+            runtime.attempts += 1;
+            runtime.last_used_at = Some(now_unix());
+        }
     }
 
     pub async fn provider_succeeded(&self, id: &str, status: u16, latency_ms: u64) {
-        let mut inner = self.lock_inner();
-        let runtime = inner.providers.entry(id.to_owned()).or_default();
-        runtime.successes += 1;
-        runtime.last_status = Some(status);
-        runtime.last_error = None;
-        runtime.last_latency_ms = Some(latency_ms);
-        runtime.latency_total_ms = runtime.latency_total_ms.saturating_add(latency_ms);
-        runtime.long_failure = None;
+        self.record_provider_success(id, status, latency_ms, true);
     }
 
     pub async fn provider_succeeded_without_recovery(
@@ -1336,13 +1461,27 @@ impl RuntimeStore {
         status: u16,
         latency_ms: u64,
     ) {
+        self.record_provider_success(id, status, latency_ms, false);
+    }
+
+    fn record_provider_success(
+        &self,
+        id: &str,
+        status: u16,
+        latency_ms: u64,
+        clear_long_failure: bool,
+    ) {
         let mut inner = self.lock_inner();
-        let runtime = inner.providers.entry(id.to_owned()).or_default();
-        runtime.successes += 1;
-        runtime.last_status = Some(status);
-        runtime.last_error = None;
-        runtime.last_latency_ms = Some(latency_ms);
-        runtime.latency_total_ms = runtime.latency_total_ms.saturating_add(latency_ms);
+        if let Some(runtime) = Self::provider_entry_mut(&mut inner, id) {
+            runtime.successes += 1;
+            runtime.last_status = Some(status);
+            runtime.last_error = None;
+            runtime.last_latency_ms = Some(latency_ms);
+            runtime.latency_total_ms = runtime.latency_total_ms.saturating_add(latency_ms);
+            if clear_long_failure {
+                runtime.long_failure = None;
+            }
+        }
     }
 
     pub async fn provider_failed(
@@ -1353,21 +1492,20 @@ impl RuntimeStore {
         latency_ms: u64,
     ) {
         let mut inner = self.lock_inner();
-        let runtime = inner.providers.entry(id.to_owned()).or_default();
-        runtime.failures += 1;
-        runtime.last_status = status;
-        runtime.last_error = Some(error);
-        runtime.last_latency_ms = Some(latency_ms);
-        runtime.latency_total_ms = runtime.latency_total_ms.saturating_add(latency_ms);
+        if let Some(runtime) = Self::provider_entry_mut(&mut inner, id) {
+            runtime.failures += 1;
+            runtime.last_status = status;
+            runtime.last_error = Some(error);
+            runtime.last_latency_ms = Some(latency_ms);
+            runtime.latency_total_ms = runtime.latency_total_ms.saturating_add(latency_ms);
+        }
     }
 
     pub async fn provider_short_retry(&self, id: &str) {
         let mut inner = self.lock_inner();
-        inner
-            .providers
-            .entry(id.to_owned())
-            .or_default()
-            .short_retries += 1;
+        if let Some(runtime) = Self::provider_entry_mut(&mut inner, id) {
+            runtime.short_retries += 1;
+        }
     }
 
     pub async fn extractor_started(
@@ -1378,10 +1516,10 @@ impl RuntimeStore {
         let mut inner = self.lock_inner();
         let operation_id = inner.next_extractor_operation_id;
         inner.next_extractor_operation_id = inner.next_extractor_operation_id.saturating_add(1);
-        let runtime = inner.providers.entry(id.to_owned()).or_default();
-        runtime.extractor_operation_id = Some(operation_id);
-        let extractor = &mut runtime.extractor;
-        extractor.status = "loading";
+        if let Some(runtime) = Self::provider_entry_mut(&mut inner, id) {
+            runtime.extractor_operation_id = Some(operation_id);
+            runtime.extractor.status = "loading";
+        }
         ExtractorGuard {
             runtime: Arc::clone(self),
             provider_id: id.to_owned(),
@@ -1438,24 +1576,26 @@ impl RuntimeStore {
 
     pub async fn extractor_clear(&self, id: &str) {
         let mut inner = self.lock_inner();
-        let runtime = inner.providers.entry(id.to_owned()).or_default();
-        runtime.extractor_operation_id = None;
-        runtime.extractor = ExtractorSnapshot::default();
-        runtime.extractor_debug = None;
+        if let Some(runtime) = Self::provider_entry_mut(&mut inner, id) {
+            runtime.extractor_operation_id = None;
+            runtime.extractor = ExtractorSnapshot::default();
+            runtime.extractor_debug = None;
+        }
     }
 
     pub async fn extractor_suspend(&self, id: &str) {
         let mut inner = self.lock_inner();
-        let runtime = inner.providers.entry(id.to_owned()).or_default();
-        runtime.extractor_operation_id = None;
-        if runtime.extractor.status == "loading" {
-            runtime.extractor.status = if runtime.extractor.error.is_some() {
-                "error"
-            } else if runtime.extractor.updated_at.is_some() {
-                "success"
-            } else {
-                "idle"
-            };
+        if let Some(runtime) = Self::provider_entry_mut(&mut inner, id) {
+            runtime.extractor_operation_id = None;
+            if runtime.extractor.status == "loading" {
+                runtime.extractor.status = if runtime.extractor.error.is_some() {
+                    "error"
+                } else if runtime.extractor.updated_at.is_some() {
+                    "success"
+                } else {
+                    "idle"
+                };
+            }
         }
     }
 
@@ -1474,6 +1614,13 @@ impl RuntimeStore {
             .unwrap_or_default()
     }
 
+    pub async fn has_effective_priority(&self, id: &str) -> bool {
+        self.lock_inner()
+            .providers
+            .get(id)
+            .is_some_and(|runtime| runtime.effective_priority.is_some())
+    }
+
     pub async fn set_effective_priority(
         &self,
         id: &str,
@@ -1481,20 +1628,22 @@ impl RuntimeStore {
         priority_error: Option<String>,
     ) {
         let mut inner = self.lock_inner();
-        let runtime = inner.providers.entry(id.to_owned()).or_default();
-        runtime.effective_priority = effective_priority;
-        runtime.priority_error = priority_error;
+        if let Some(runtime) = Self::provider_entry_mut(&mut inner, id) {
+            runtime.effective_priority = Some(effective_priority);
+            runtime.priority_error = priority_error;
+        }
     }
 
     pub async fn mark_long_failure(&self, id: &str, seconds: u64, reason: String) {
         let mut inner = self.lock_inner();
-        let runtime = inner.providers.entry(id.to_owned()).or_default();
-        runtime.long_failures += 1;
-        runtime.long_failure = Some(LongFailure {
-            until: Instant::now() + Duration::from_secs(seconds),
-            until_unix: now_unix().saturating_add(seconds),
-            reason,
-        });
+        if let Some(runtime) = Self::provider_entry_mut(&mut inner, id) {
+            runtime.long_failures += 1;
+            runtime.long_failure = Some(LongFailure {
+                until: Instant::now() + Duration::from_secs(seconds),
+                until_unix: now_unix().saturating_add(seconds),
+                reason,
+            });
+        }
     }
 
     pub async fn clear_failure(&self, id: &str) -> bool {
@@ -1507,29 +1656,52 @@ impl RuntimeStore {
     }
 
     pub async fn sticky_provider(&self, keys: &[String], ttl_seconds: u64) -> Option<String> {
-        // TODO(session-affinity): 会话表目前没有容量上限，且只在查询时顺带清理过期项；
-        // 需要增加有界策略，但不能改变粘性业务语义。
         if keys.is_empty() {
             return None;
         }
         let now = Instant::now();
         let mut inner = self.lock_inner();
-        inner.sessions.retain(|_, entry| entry.expires_at > now);
+        if now >= inner.next_session_cleanup {
+            inner.sessions.retain(|_, entry| entry.expires_at > now);
+        inner.next_session_cleanup = now + SESSION_CLEANUP_INTERVAL;
+            inner.next_session_cleanup = now + SESSION_CLEANUP_INTERVAL;
+        }
         for key in keys {
             if let Some(entry) = inner.sessions.get_mut(key) {
-                entry.expires_at = now + Duration::from_secs(ttl_seconds);
-                return Some(entry.provider_id.clone());
+                if entry.expires_at > now {
+                    entry.expires_at = now + Duration::from_secs(ttl_seconds);
+                    return Some(entry.provider_id.clone());
+                }
+                inner.sessions.remove(key);
             }
         }
         None
     }
 
     pub async fn bind_sessions(&self, keys: &[String], provider_id: &str, ttl_seconds: u64) {
-        if keys.is_empty() {
+        self.bind_sessions_with_cap(keys, provider_id, ttl_seconds, MAX_SESSION_ENTRIES);
+    }
+
+    fn bind_sessions_with_cap(
+        &self,
+        keys: &[String],
+        provider_id: &str,
+        ttl_seconds: u64,
+        max_entries: usize,
+    ) {
+        if keys.is_empty() || max_entries == 0 {
             return;
         }
-        let expires_at = Instant::now() + Duration::from_secs(ttl_seconds);
+        let now = Instant::now();
+        let expires_at = now + Duration::from_secs(ttl_seconds);
         let mut inner = self.lock_inner();
+        if inner
+            .configured_providers
+            .as_ref()
+            .is_some_and(|configured| !configured.contains(provider_id))
+        {
+            return;
+        }
         for key in keys {
             inner.sessions.insert(
                 key.clone(),
@@ -1538,6 +1710,28 @@ impl RuntimeStore {
                     expires_at,
                 },
             );
+        }
+        if inner.sessions.len() > max_entries {
+            inner.sessions.retain(|_, entry| entry.expires_at > now);
+        inner.next_session_cleanup = now + SESSION_CLEANUP_INTERVAL;
+            inner.next_session_cleanup = now + SESSION_CLEANUP_INTERVAL;
+            if inner.sessions.len() > max_entries {
+                let target = (max_entries * 9 / 10).max(1).min(max_entries);
+                let evict_count = inner.sessions.len().saturating_sub(target);
+                let mut candidates: Vec<(Instant, String)> = inner
+                    .sessions
+                    .iter()
+                    .map(|(key, entry)| (entry.expires_at, key.clone()))
+                    .collect();
+                if evict_count < candidates.len() {
+                    candidates.select_nth_unstable_by_key(evict_count, |(expires_at, _)| {
+                        *expires_at
+                    });
+                }
+                for (_, key) in candidates.into_iter().take(evict_count) {
+                    inner.sessions.remove(&key);
+                }
+            }
         }
     }
 
@@ -1567,6 +1761,7 @@ impl RuntimeStore {
             }
         }
         inner.sessions.retain(|_, entry| entry.expires_at > now);
+        inner.next_session_cleanup = now + SESSION_CLEANUP_INTERVAL;
 
         let provider_recent = &inner.recent.providers;
         let providers = inner
@@ -1585,7 +1780,7 @@ impl RuntimeStore {
                 (
                     id.clone(),
                     ProviderSnapshot {
-                        effective_priority: runtime.effective_priority,
+                        effective_priority: runtime.effective_priority.unwrap_or(0.0),
                         priority_error: runtime.priority_error.clone(),
                         health,
                         blocked_until,
@@ -1692,6 +1887,18 @@ impl RuntimeStore {
             .cloned()
     }
 
+    pub fn set_history_limit(&self, limit: usize) {
+        self.history_limit.store(limit, Ordering::Relaxed);
+        let mut inner = self.lock_inner();
+        while inner.history.len() > limit {
+            if let Some(removed) = inner.history.pop_back() {
+                inner
+                    .debug_captures
+                    .retain(|capture| capture.request_id != removed.id);
+            }
+        }
+    }
+
     pub fn set_log_limit(&self, limit: usize) {
         self.log_limit.store(limit, Ordering::Relaxed);
         let mut logs = self.logs.lock().unwrap_or_else(|error| error.into_inner());
@@ -1749,4 +1956,179 @@ pub fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AppConfig, ProviderConfig, ProviderExtractorConfig, ProviderModels};
+
+    fn sample_provider(id: &str, priority: i32) -> ProviderConfig {
+        ProviderConfig {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            base_url: "https://example.com/v1".to_owned(),
+            api_key: "sk-test".to_owned(),
+            priority,
+            enabled: true,
+            websockets: true,
+            compaction_replay: false,
+            proxy_url: String::new(),
+            timeout_seconds: 10,
+            test_model: String::new(),
+            extractor: ProviderExtractorConfig::default(),
+            models: ProviderModels::default(),
+        }
+    }
+
+    fn test_state(config: AppConfig) -> AppState {
+        let runtime = Arc::new(RuntimeStore::new(config.history_limit, config.log_limit, false, 0));
+        AppState {
+            config_path: Arc::new(PathBuf::from("test-config.yml")),
+            snapshot: Arc::new(ArcSwap::from_pointee(ConfigSnapshot::new(
+                config,
+                HashMap::new(),
+            ))),
+            model_catalog: Arc::new(ModelCatalogStore::default()),
+            model_refresh_queue: Arc::new(RefreshQueue::default()),
+            extractor_refresh_queue: Arc::new(RefreshQueue::default()),
+            config_update_lock: Arc::new(Mutex::new(())),
+            management_auth: Arc::new(ManagementAuthLimiter::new()),
+            runtime,
+        }
+    }
+
+    #[tokio::test]
+    async fn sessions_respect_cap_and_expire_lazily() {
+        let runtime = Arc::new(RuntimeStore::new(100, 100, false, 0));
+        runtime.reconcile([("p1", 10.0)]).await;
+
+        runtime.bind_sessions_with_cap(&["expired".to_owned()], "p1", 0, 10);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(runtime.sticky_provider(&["expired".to_owned()], 60).await, None);
+        assert!(runtime.lock_inner().sessions.is_empty());
+
+        for i in 0..25 {
+            runtime.bind_sessions_with_cap(&[format!("k{i}")], "p1", 60 + i as u64, 10);
+        }
+        let len = runtime.lock_inner().sessions.len();
+        assert!(len <= 10, "expected bounded session map, got {len}");
+        assert_eq!(
+            runtime.sticky_provider(&["k24".to_owned()], 60).await.as_deref(),
+            Some("p1")
+        );
+    }
+
+    #[tokio::test]
+    async fn deleted_provider_is_not_resurrected_after_reconcile() {
+        let runtime = Arc::new(RuntimeStore::new(100, 100, false, 0));
+        runtime.reconcile([("p1", 10.0), ("p2", 20.0)]).await;
+
+        let (abort_handle, _reg) = AbortHandle::new_pair();
+        let mut req = runtime
+            .begin_request_with_context("http", "gpt-5", false, None, abort_handle)
+            .await;
+        req.set_provider(Some("p1"));
+
+        runtime.reconcile([("p2", 20.0)]).await;
+        runtime.provider_succeeded("p1", 200, 15).await;
+        req.mark_success(200);
+        drop(req);
+
+        let snap = runtime.snapshot().await;
+        assert!(!snap.providers.contains_key("p1"));
+        assert!(snap.providers.contains_key("p2"));
+    }
+
+    #[tokio::test]
+    async fn terminal_latch_blocks_subsequent_cancel() {
+        let runtime = Arc::new(RuntimeStore::new(100, 100, false, 0));
+        let (abort_handle, reg) = AbortHandle::new_pair();
+        let mut req = runtime
+            .begin_request_with_context("http", "gpt-5", true, None, abort_handle)
+            .await;
+        let id = req.request_id();
+        req.mark_success(200);
+
+        assert_eq!(runtime.cancel_request(id).await, None);
+        assert_eq!(futures_util::future::Abortable::new(async { 42 }, reg).await, Ok(42));
+        drop(req);
+
+        let snap = runtime.snapshot().await;
+        assert_eq!(snap.gateway.in_flight, 0);
+        assert_eq!(snap.gateway.successes, 1);
+    }
+
+    #[tokio::test]
+    async fn apply_config_update_precomputes_priority_and_updates_history_limit() {
+        let initial = AppConfig {
+            history_limit: 10,
+            providers: vec![sample_provider("p1", 10)],
+            ..AppConfig::default()
+        };
+        let state = test_state(initial.clone());
+        state.runtime.reconcile([("p1", 10.0)]).await;
+
+        let previous = state.snapshot();
+        let mut next = initial;
+        next.history_limit = 2;
+        next.providers.push(sample_provider("p2", 100));
+        let next_snapshot = Arc::new(ConfigSnapshot::new(next, HashMap::new()));
+        state
+            .apply_config_update(previous, next_snapshot, true, false, false)
+            .await;
+
+        let priorities = state
+            .runtime
+            .provider_routing_priorities([("p1", 10.0), ("p2", 100.0)])
+            .await;
+        assert_eq!(priorities, vec![Some(10.0), Some(100.0)]);
+
+        for _ in 0..4 {
+            let (abort_handle, _reg) = AbortHandle::new_pair();
+            let mut req = state
+                .runtime
+                .begin_request_with_context("http", "gpt-5", false, None, abort_handle)
+                .await;
+            req.mark_success(200);
+        }
+        assert_eq!(state.runtime.history().await.len(), 2);
+    }
+
+    #[test]
+    fn normalized_proxy_url_treats_direct_and_none_as_empty() {
+        assert_eq!(normalized_proxy_url(""), "");
+        assert_eq!(normalized_proxy_url("  direct "), "");
+        assert_eq!(normalized_proxy_url("NONE"), "");
+        assert_eq!(
+            normalized_proxy_url(" http://127.0.0.1:7890 "),
+            "http://127.0.0.1:7890"
+        );
+    }
+
+    #[test]
+    fn build_provider_clients_reusing_preserves_unchanged_providers() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let initial = AppConfig {
+            providers: vec![sample_provider("p1", 10), sample_provider("p2", 20)],
+            ..AppConfig::default()
+        };
+        let initial_clients = build_provider_clients(&initial).unwrap();
+        let snapshot = ConfigSnapshot::new(initial, initial_clients);
+
+        let mut p1_updated = sample_provider("p1", 100);
+        p1_updated.proxy_url = "direct".to_owned();
+        let mut p2_proxy_changed = sample_provider("p2", 20);
+        p2_proxy_changed.proxy_url = "http://127.0.0.1:8080".to_owned();
+        let next = AppConfig {
+            providers: vec![p1_updated, p2_proxy_changed, sample_provider("p3", 30)],
+            ..AppConfig::default()
+        };
+
+        let next_clients = build_provider_clients_reusing(&snapshot, &next).unwrap();
+        assert_eq!(next_clients.len(), 3);
+        assert!(next_clients.contains_key("p1"));
+        assert!(next_clients.contains_key("p2"));
+        assert!(next_clients.contains_key("p3"));
+    }
 }

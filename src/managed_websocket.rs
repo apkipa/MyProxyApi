@@ -1,17 +1,19 @@
 use crate::config::ProviderConfig;
-use crate::proxy::{content_codings, decode_body, decoded_reader, MAX_DECODED_ERROR_BYTES};
+use crate::proxy::{
+    compact_error, content_codings, decode_body, decoded_reader, elapsed_ms,
+    MAX_DECODED_ERROR_BYTES,
+};
 use crate::response_event::{ResponseErrorInfo as ErrorInfo, ResponseEventKind};
 use crate::routing::{extract_session_keys, ranked_candidates};
 use crate::rules::{
     failure_disposition, first_action, long_failure_duration, FailureDisposition, FailureFacts,
 };
-use crate::state::{build_provider_websocket_client, AppState, AttemptRecord, TrackedRequest};
+use crate::state::{AppState, AttemptRecord, TrackedRequest};
 use crate::usage::TokenUsage;
 use crate::websocket::{
-    acknowledge_received_close, upstream_websocket_protocols, websocket_options,
-    WEBSOCKET_MAX_MESSAGE_BYTES,
+    acknowledge_received_close, connect_upstream, WEBSOCKET_MAX_MESSAGE_BYTES,
 };
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, SEC_WEBSOCKET_PROTOCOL};
+use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use bytes::BytesMut;
 use futures_util::future::{AbortHandle, Abortable};
@@ -25,7 +27,7 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::StreamReader;
 use yawc::close::CloseCode;
-use yawc::{Frame, HttpWebSocket, OpCode, WebSocket, WebSocketError};
+use yawc::{Frame, HttpWebSocket, OpCode};
 
 type DownstreamSender = SplitSink<HttpWebSocket, Frame>;
 type DownstreamReceiver = SplitStream<HttpWebSocket>;
@@ -522,7 +524,6 @@ async fn process_turn(
     let mut record = state
         .runtime
         .begin_request_with_context(
-            config.history_limit,
             "websocket_managed",
             &model,
             true,
@@ -1576,68 +1577,6 @@ async fn execute_http_turn(
     )
 }
 
-async fn connect_upstream(
-    provider: &ProviderConfig,
-    query: Option<&str>,
-    incoming_headers: &HeaderMap,
-    protocols: &[String],
-) -> Result<HttpWebSocket, ConnectFailure> {
-    let mut url = provider.responses_url().map_err(|message| ConnectFailure {
-        kind: "connect",
-        status: None,
-        message,
-    })?;
-    let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
-    url.set_scheme(scheme).map_err(|_| ConnectFailure {
-        kind: "connect",
-        status: None,
-        message: "无法生成上游 WebSocket 地址".to_owned(),
-    })?;
-    if let Some(query) = query {
-        url.set_query(Some(query));
-    }
-    let mut headers = upstream_headers(incoming_headers);
-    let authorization =
-        HeaderValue::from_str(&format!("Bearer {}", provider.api_key)).map_err(|_| {
-            ConnectFailure {
-                kind: "connect",
-                status: None,
-                message: "提供商 API Key 无法写入请求头".to_owned(),
-            }
-        })?;
-    headers.insert(AUTHORIZATION, authorization);
-    let upstream_protocols = upstream_websocket_protocols(protocols, &provider.api_key);
-    if !upstream_protocols.is_empty() {
-        let value =
-            HeaderValue::from_str(&upstream_protocols.join(", ")).map_err(|_| ConnectFailure {
-                kind: "connect",
-                status: None,
-                message: "WebSocket 子协议无法写入请求头".to_owned(),
-            })?;
-        headers.insert(SEC_WEBSOCKET_PROTOCOL, value);
-    }
-    let client =
-        build_provider_websocket_client(provider, headers).map_err(|message| ConnectFailure {
-            kind: "connect",
-            status: None,
-            message,
-        })?;
-    match tokio::time::timeout(
-        Duration::from_secs(provider.timeout_seconds),
-        WebSocket::reqwest(url, client, websocket_options()),
-    )
-    .await
-    {
-        Ok(Ok(websocket)) => Ok(websocket),
-        Err(_) => Err(ConnectFailure {
-            kind: "timeout",
-            status: None,
-            message: "WebSocket 上游握手超时".to_owned(),
-        }),
-        Ok(Err(error)) => Err(websocket_failure(error)),
-    }
-}
-
 fn upstream_headers(source: &HeaderMap) -> HeaderMap {
     source
         .iter()
@@ -1661,19 +1600,6 @@ fn excluded_header(name: &HeaderName) -> bool {
             | "sec-websocket-extensions"
             | "transfer-encoding"
     )
-}
-
-fn websocket_failure(error: WebSocketError) -> ConnectFailure {
-    let status = match &error {
-        WebSocketError::InvalidStatusCode(status) => Some(*status),
-        WebSocketError::Reqwest(error) => error.status().map(|status| status.as_u16()),
-        _ => None,
-    };
-    ConnectFailure {
-        kind: if status.is_some() { "http" } else { "connect" },
-        status,
-        message: compact_error(&error.to_string()),
-    }
 }
 
 #[derive(Default)]
@@ -1840,12 +1766,6 @@ impl TurnFailure {
     }
 }
 
-struct ConnectFailure {
-    kind: &'static str,
-    status: Option<u16>,
-    message: String,
-}
-
 async fn await_with_downstream<F, T>(
     future: F,
     downstream: &mut DownstreamSender,
@@ -1983,18 +1903,4 @@ fn sse_data(block: &[u8]) -> Option<String> {
         .collect::<Vec<_>>()
         .join("\n");
     (!data.is_empty()).then_some(data)
-}
-
-fn elapsed_ms(started: Instant) -> u64 {
-    started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
-}
-
-fn compact_error(message: &str) -> String {
-    const MAX_CHARS: usize = 240;
-    let mut compact = message.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.chars().count() > MAX_CHARS {
-        compact = compact.chars().take(MAX_CHARS).collect();
-        compact.push('…');
-    }
-    compact
 }

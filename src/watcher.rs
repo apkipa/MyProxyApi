@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::state::{build_provider_clients, AppState, ConfigSnapshot};
+use crate::state::{build_provider_clients_reusing, AppState, ConfigSnapshot};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -72,35 +72,23 @@ async fn reload(state: &AppState) {
     if serde_yaml::to_string(previous).ok() == serde_yaml::to_string(&next).ok() {
         return;
     }
-    let clients = match build_provider_clients(&next) {
+    let clients = match build_provider_clients_reusing(&previous_snapshot, &next) {
         Ok(clients) => clients,
         Err(error) => {
             tracing::warn!(%error, "config hot reload client rebuild failed; keeping previous config");
             return;
         }
     };
-    state
-        .runtime
-        .reconcile(next.providers.iter().map(|provider| provider.id.as_str()))
-        .await;
-    state.runtime.set_log_limit(next.log_limit);
-    state
-        .runtime
-        .configure_debug_capture(next.debug.capture_messages, next.debug.message_limit)
-        .await;
     let next_snapshot = std::sync::Arc::new(ConfigSnapshot::new(next, clients));
-    state.snapshot.store(next_snapshot.clone());
-    crate::priority::recompute_after_config_change(state, previous).await;
-    crate::model_catalog::spawn_incremental_refresh(
-        state.clone(),
-        previous_snapshot.clone(),
-        next_snapshot.clone(),
-    );
-    crate::extractor::spawn_incremental_refresh(
-        state.clone(),
-        previous_snapshot.clone(),
-        next_snapshot.clone(),
-    );
+    state
+        .apply_config_update(
+            previous_snapshot.clone(),
+            next_snapshot.clone(),
+            true,
+            true,
+            true,
+        )
+        .await;
 
     if previous.server.listen != next_snapshot.config.server.listen
         || previous.server.web_dir != next_snapshot.config.server.web_dir

@@ -119,7 +119,7 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
             .into_response();
     }
 
-    let models = available_model_ids(&state, &config).await;
+    let models = available_model_ids(&state, config).await;
     Json(json!({
         "object": "list",
         "data": models.into_iter().map(|id| json!({
@@ -221,7 +221,7 @@ pub async fn refresh_provider(
         return Ok(ProviderModelRefresh {
             ok: true,
             source: "mappings",
-            models: configured_model_ids(&provider),
+            models: configured_model_ids(provider),
             message: String::new(),
         });
     }
@@ -231,9 +231,9 @@ pub async fn refresh_provider(
         .get(provider_id)
         .cloned()
         .ok_or_else(|| ModelFetchError::Upstream("提供商 HTTP Client 不存在".to_owned()))?;
-    let models = fetch_upstream_models(&provider, client).await?;
-    if current_provider_matches(state, &provider).await {
-        state.model_catalog.replace(&provider, models.clone()).await;
+    let models = fetch_upstream_models(provider, client).await?;
+    if current_provider_matches(state, provider).await {
+        state.model_catalog.replace(provider, models.clone()).await;
     } else {
         return Err(ModelFetchError::Upstream(
             "刷新期间提供商配置已变化，请重试".to_owned(),
@@ -427,11 +427,25 @@ pub async fn fetch_upstream_models(
 }
 
 async fn read_model_body(response: reqwest::Response) -> Result<Vec<u8>, ModelFetchError> {
+    const MAX_MODEL_BODY_BYTES: usize = 16 * 1024 * 1024;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_MODEL_BODY_BYTES as u64)
+    {
+        return Err(ModelFetchError::Upstream(format!(
+            "模型响应超过 {MAX_MODEL_BODY_BYTES} 字节限制"
+        )));
+    }
     let mut stream = response.bytes_stream();
     let mut body = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk
             .map_err(|error| ModelFetchError::Upstream(format!("读取模型响应失败: {error}")))?;
+        if body.len().saturating_add(chunk.len()) > MAX_MODEL_BODY_BYTES {
+            return Err(ModelFetchError::Upstream(format!(
+                "模型响应超过 {MAX_MODEL_BODY_BYTES} 字节限制"
+            )));
+        }
         body.extend_from_slice(&chunk);
     }
     Ok(body)
