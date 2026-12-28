@@ -21,14 +21,14 @@ mod websocket;
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use axum::http::{header, Extensions, HeaderMap, Method, StatusCode, Version};
+use axum::Router;
+use axum::http::{Extensions, HeaderMap, Method, StatusCode, Version, header};
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::serve::ListenerExt;
-use axum::Router;
 use config::load_or_create;
 use memory_log::MemoryLogLayer;
-use state::{build_provider_clients, AppState, ConfigSnapshot, RuntimeStore};
+use state::{AppState, ConfigSnapshot, RuntimeStore, build_provider_clients};
 use std::env;
 use std::error::Error;
 use std::path::PathBuf;
@@ -39,8 +39,8 @@ use tower_http::compression::{CompressionLayer, CompressionLevel};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::services::ServeDir;
-use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::prelude::*;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -248,10 +248,10 @@ fn compressible_status(
 fn config_path() -> PathBuf {
     let mut args = env::args().skip(1);
     while let Some(argument) = args.next() {
-        if argument == "--config" {
-            if let Some(path) = args.next() {
-                return PathBuf::from(path);
-            }
+        if argument == "--config"
+            && let Some(path) = args.next()
+        {
+            return PathBuf::from(path);
         }
     }
     env::var_os("MYPROXY_CONFIG")

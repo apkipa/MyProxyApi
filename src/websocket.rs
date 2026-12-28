@@ -4,19 +4,19 @@ use crate::proxy::{authorized, compact_error, elapsed_ms};
 use crate::response_event::{ResponseErrorInfo as ErrorInfo, ResponseEventKind};
 use crate::routing::{extract_session_keys, ranked_candidates};
 use crate::rules::{
-    failure_disposition, first_action, long_failure_duration, FailureDisposition, FailureFacts,
+    FailureDisposition, FailureFacts, failure_disposition, first_action, long_failure_duration,
 };
-use crate::state::{build_provider_websocket_client, AppState, AttemptRecord, TrackedRequest};
+use crate::state::{AppState, AttemptRecord, TrackedRequest, build_provider_websocket_client};
 use crate::usage::TokenUsage;
+use axum::Json;
 use axum::extract::{OriginalUri, State};
 use axum::http::header::{AUTHORIZATION, CONNECTION, SEC_WEBSOCKET_PROTOCOL, UPGRADE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use bytes::Bytes;
-use futures_util::future::{AbortHandle, Abortable};
 use futures_util::SinkExt;
-use serde_json::{json, Value};
+use futures_util::future::{AbortHandle, Abortable};
+use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::future::pending;
 use std::time::{Duration, Instant};
@@ -64,7 +64,7 @@ pub async fn responses(
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": { "message": error.to_string() } })),
             )
-                .into_response()
+                .into_response();
         }
     };
     let query = uri.query().map(str::to_owned);
@@ -108,7 +108,7 @@ async fn handle_passthrough_socket(
     let first_message = loop {
         match downstream.next_frame().await {
             Ok(message) if matches!(message.opcode(), OpCode::Text | OpCode::Binary) => {
-                break message
+                break message;
             }
             Ok(message) if message.opcode() == OpCode::Close => {
                 acknowledge_received_close(&mut downstream).await;
@@ -272,17 +272,17 @@ async fn handle_passthrough_socket(
                         .expect("websocket failure has an active request");
                     let failure_attempt = failure.attempt.unwrap_or(provider_attempt);
                     last_error = failure.message.clone();
-                    if failure.body.is_empty() {
-                        if let Some(capture) = record.debug_capture.as_mut() {
-                            capture.push_bytes(
-                                "upstream_to_proxy",
-                                "transport_error",
-                                Some(provider.display_name()),
-                                failure.status,
-                                Some("text/plain"),
-                                failure.message.as_bytes(),
-                            );
-                        }
+                    if failure.body.is_empty()
+                        && let Some(capture) = record.debug_capture.as_mut()
+                    {
+                        capture.push_bytes(
+                            "upstream_to_proxy",
+                            "transport_error",
+                            Some(provider.display_name()),
+                            failure.status,
+                            Some("text/plain"),
+                            failure.message.as_bytes(),
+                        );
                     }
                     let error_info = ErrorInfo::from_json_str(&failure.body);
                     let facts = FailureFacts {
@@ -324,17 +324,17 @@ async fn handle_passthrough_socket(
                                 failure.latency_ms,
                             )
                             .await;
-                        if config.responses.stream_error_marks_long_failure {
-                            if let Some(duration_seconds) = long_failure_duration(&action) {
-                                state
-                                    .runtime
-                                    .mark_long_failure(
-                                        &provider.id,
-                                        duration_seconds,
-                                        failure.message.clone(),
-                                    )
-                                    .await;
-                            }
+                        if config.responses.stream_error_marks_long_failure
+                            && let Some(duration_seconds) = long_failure_duration(&action)
+                        {
+                            state
+                                .runtime
+                                .mark_long_failure(
+                                    &provider.id,
+                                    duration_seconds,
+                                    failure.message.clone(),
+                                )
+                                .await;
                         }
                         send_attempt_failure(&mut downstream, &mut failure).await;
                         return;
@@ -892,8 +892,8 @@ async fn relay(
                         }
                         match message.opcode() {
                             OpCode::Text | OpCode::Binary => {
-                                if let Some(value) = websocket_json(&message) {
-                                    if ResponseEventKind::from_value(&value).is_failure() {
+                                if let Some(value) = websocket_json(&message)
+                                    && ResponseEventKind::from_value(&value).is_failure() {
                                         if active_record.is_none() {
                                             let _ =
                                                 send_websocket_until(downstream, message, None).await;
@@ -951,7 +951,6 @@ async fn relay(
                                             },
                                         };
                                     }
-                                }
                                 let completed_record = active_capture
                                     .terminal
                                     .then(|| {
@@ -1228,17 +1227,15 @@ async fn finish_pending_passthrough_turns(
 ) {
     while let Some(mut turn) = pending_turns.pop_front() {
         let latency_ms = elapsed_ms(turn.started);
-        if !client_closed {
-            if let Some(capture) = turn.record.debug_capture.as_mut() {
-                capture.push_bytes(
-                    "upstream_to_proxy",
-                    "transport_error",
-                    Some(provider.display_name()),
-                    Some(status),
-                    Some("text/plain"),
-                    message.as_bytes(),
-                );
-            }
+        if !client_closed && let Some(capture) = turn.record.debug_capture.as_mut() {
+            capture.push_bytes(
+                "upstream_to_proxy",
+                "transport_error",
+                Some(provider.display_name()),
+                Some(status),
+                Some("text/plain"),
+                message.as_bytes(),
+            );
         }
         turn.record.set_provider(Some(&provider.id));
         turn.record.push_attempt(AttemptRecord::new(

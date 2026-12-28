@@ -218,7 +218,12 @@ mod tests {
     }
 
     fn test_state(config: AppConfig) -> AppState {
-        let runtime = Arc::new(RuntimeStore::new(config.history_limit, config.log_limit, false, 0));
+        let runtime = Arc::new(RuntimeStore::new(
+            config.history_limit,
+            config.log_limit,
+            false,
+            0,
+        ));
         AppState {
             config_path: Arc::new(PathBuf::from("test-config.yml")),
             snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ConfigSnapshot::new(
@@ -251,7 +256,14 @@ mod tests {
         .unwrap();
         assert!((score - 10.5).abs() < 1e-9);
 
-        assert!(evaluate_formula("(() => { globalThis.x = 1; return 1; })()", &provider, &extractor).is_err());
+        assert!(
+            evaluate_formula(
+                "(() => { globalThis.x = 1; return 1; })()",
+                &provider,
+                &extractor
+            )
+            .is_err()
+        );
         let started = Instant::now();
         assert!(evaluate_formula("(() => { while (true) {} })()", &provider, &extractor).is_err());
         assert!(started.elapsed() < Duration::from_secs(1));

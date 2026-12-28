@@ -1,7 +1,7 @@
 use crate::javascript::{CachedFunctionRuntime, DEEP_FREEZE_JS};
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map as JsonMap, Value as JsonValue};
+use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use serde_yaml::Value;
 use std::cell::RefCell;
 use std::time::Duration;
@@ -649,8 +649,13 @@ mod tests {
             evaluate_javascript("ctx.http.status === 500", &facts),
             Ok(false)
         );
-        assert!(evaluate_javascript("(() => { ctx.http.status = 200; return true; })()", &facts).is_err());
-        assert!(evaluate_javascript("(() => { globalThis.pwn = 1; return true; })()", &facts).is_err());
+        assert!(
+            evaluate_javascript("(() => { ctx.http.status = 200; return true; })()", &facts)
+                .is_err()
+        );
+        assert!(
+            evaluate_javascript("(() => { globalThis.pwn = 1; return true; })()", &facts).is_err()
+        );
 
         let started = Instant::now();
         assert!(evaluate_javascript("(() => { while (true) {} })()", &facts).is_err());

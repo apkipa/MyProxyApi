@@ -76,17 +76,19 @@ impl ManagementAuthLimiter {
             state.next_cleanup = now + CLEANUP_INTERVAL;
         }
 
-        if let Some(attempt) = state.attempts.get_mut(&client_ip) {
-            if let Some(until) = attempt.blocked_until {
-                if until > now {
-                    return AuthResult::Blocked(until.duration_since(now));
-                }
-                attempt.blocked_until = None;
-                attempt.failures = 0;
+        if let Some(attempt) = state.attempts.get_mut(&client_ip)
+            && let Some(until) = attempt.blocked_until
+        {
+            if until > now {
+                return AuthResult::Blocked(until.duration_since(now));
             }
+            attempt.blocked_until = None;
+            attempt.failures = 0;
         }
 
-        if provided.is_some_and(|candidate| constant_time_eq(candidate.as_bytes(), expected.as_bytes())) {
+        if provided
+            .is_some_and(|candidate| constant_time_eq(candidate.as_bytes(), expected.as_bytes()))
+        {
             state.attempts.remove(&client_ip);
             return AuthResult::Allowed;
         }
@@ -120,7 +122,11 @@ fn prune_stale_attempts(attempts: &mut HashMap<IpAddr, Attempt>, now: Instant) {
     });
 }
 
-fn evict_oldest_attempts(attempts: &mut HashMap<IpAddr, Attempt>, max_entries: usize, now: Instant) {
+fn evict_oldest_attempts(
+    attempts: &mut HashMap<IpAddr, Attempt>,
+    max_entries: usize,
+    now: Instant,
+) {
     let target = (max_entries * 9 / 10).max(1).min(max_entries);
     let evict_count = attempts.len().saturating_sub(target);
     if evict_count == 0 {
@@ -217,8 +223,10 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99))
         );
 
-        let mapped_loopback =
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, 1)), 1234);
+        let mapped_loopback = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, 1)),
+            1234,
+        );
         assert_eq!(
             client_ip(mapped_loopback, &headers),
             IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))

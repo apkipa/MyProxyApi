@@ -158,16 +158,21 @@ pub fn build_provider_clients_reusing(
         .config
         .providers
         .iter()
-        .map(|provider| (provider.id.as_str(), normalized_proxy_url(&provider.proxy_url)))
+        .map(|provider| {
+            (
+                provider.id.as_str(),
+                normalized_proxy_url(&provider.proxy_url),
+            )
+        })
         .collect();
     let mut clients = HashMap::with_capacity(next.providers.len());
     for provider in &next.providers {
         let next_proxy = normalized_proxy_url(&provider.proxy_url);
-        if previous_proxy.get(provider.id.as_str()).copied() == Some(next_proxy) {
-            if let Some(existing) = previous.clients.get(&provider.id) {
-                clients.insert(provider.id.clone(), existing.clone());
-                continue;
-            }
+        if previous_proxy.get(provider.id.as_str()).copied() == Some(next_proxy)
+            && let Some(existing) = previous.clients.get(&provider.id)
+        {
+            clients.insert(provider.id.clone(), existing.clone());
+            continue;
         }
         clients.insert(provider.id.clone(), build_provider_client(provider)?);
     }
@@ -1121,10 +1126,10 @@ impl RuntimeStore {
         inner: &'a mut RuntimeData,
         id: &str,
     ) -> Option<&'a mut ProviderRuntime> {
-        if let Some(configured) = inner.configured_providers.as_ref() {
-            if !configured.contains(id) {
-                return None;
-            }
+        if let Some(configured) = inner.configured_providers.as_ref()
+            && !configured.contains(id)
+        {
+            return None;
         }
         Some(inner.providers.entry(id.to_owned()).or_default())
     }
@@ -1324,31 +1329,31 @@ impl RuntimeStore {
             .gateway
             .total_tokens
             .saturating_add(record.total_tokens);
-        if let Some(provider_id) = record.provider_id.as_deref() {
-            if let Some(runtime) = Self::provider_entry_mut(&mut inner, provider_id) {
-                if record.usage_expected {
-                    if record.usage_reported {
-                        runtime.usage_reported_requests =
-                            runtime.usage_reported_requests.saturating_add(1);
-                    } else if record.success {
-                        runtime.usage_missing_requests =
-                            runtime.usage_missing_requests.saturating_add(1);
-                    }
+        if let Some(provider_id) = record.provider_id.as_deref()
+            && let Some(runtime) = Self::provider_entry_mut(&mut inner, provider_id)
+        {
+            if record.usage_expected {
+                if record.usage_reported {
+                    runtime.usage_reported_requests =
+                        runtime.usage_reported_requests.saturating_add(1);
+                } else if record.success {
+                    runtime.usage_missing_requests =
+                        runtime.usage_missing_requests.saturating_add(1);
                 }
-                runtime.input_tokens = runtime.input_tokens.saturating_add(record.input_tokens);
-                runtime.output_tokens = runtime.output_tokens.saturating_add(record.output_tokens);
-                runtime.reasoning_tokens = runtime
-                    .reasoning_tokens
-                    .saturating_add(record.reasoning_tokens);
-                runtime.cached_tokens = runtime.cached_tokens.saturating_add(record.cached_tokens);
-                runtime.cache_read_tokens = runtime
-                    .cache_read_tokens
-                    .saturating_add(record.cache_read_tokens);
-                runtime.cache_creation_tokens = runtime
-                    .cache_creation_tokens
-                    .saturating_add(record.cache_creation_tokens);
-                runtime.total_tokens = runtime.total_tokens.saturating_add(record.total_tokens);
             }
+            runtime.input_tokens = runtime.input_tokens.saturating_add(record.input_tokens);
+            runtime.output_tokens = runtime.output_tokens.saturating_add(record.output_tokens);
+            runtime.reasoning_tokens = runtime
+                .reasoning_tokens
+                .saturating_add(record.reasoning_tokens);
+            runtime.cached_tokens = runtime.cached_tokens.saturating_add(record.cached_tokens);
+            runtime.cache_read_tokens = runtime
+                .cache_read_tokens
+                .saturating_add(record.cache_read_tokens);
+            runtime.cache_creation_tokens = runtime
+                .cache_creation_tokens
+                .saturating_add(record.cache_creation_tokens);
+            runtime.total_tokens = runtime.total_tokens.saturating_add(record.total_tokens);
         }
         let finished_at = record.finished_at;
         inner.recent.gateway.record(finished_at, recent_outcome);
@@ -1855,9 +1860,8 @@ impl RuntimeStore {
                     .map(|(key, entry)| (entry.expires_at, key.clone()))
                     .collect();
                 if evict_count < candidates.len() {
-                    candidates.select_nth_unstable_by_key(evict_count, |(expires_at, _)| {
-                        *expires_at
-                    });
+                    candidates
+                        .select_nth_unstable_by_key(evict_count, |(expires_at, _)| *expires_at);
                 }
                 for (_, key) in candidates.into_iter().take(evict_count) {
                     inner.sessions.remove(&key);
@@ -1998,14 +2002,13 @@ impl RuntimeStore {
             return;
         }
         while inner.debug_captures.len() > limit {
-            if let Some(removed) = inner.debug_captures.pop_back() {
-                if let Some(record) = inner
+            if let Some(removed) = inner.debug_captures.pop_back()
+                && let Some(record) = inner
                     .history
                     .iter_mut()
                     .find(|record| record.id == removed.request_id)
-                {
-                    record.debug_capture_available = false;
-                }
+            {
+                record.debug_capture_available = false;
             }
         }
     }
@@ -2113,7 +2116,12 @@ mod tests {
     }
 
     fn test_state(config: AppConfig) -> AppState {
-        let runtime = Arc::new(RuntimeStore::new(config.history_limit, config.log_limit, false, 0));
+        let runtime = Arc::new(RuntimeStore::new(
+            config.history_limit,
+            config.log_limit,
+            false,
+            0,
+        ));
         AppState {
             config_path: Arc::new(PathBuf::from("test-config.yml")),
             snapshot: Arc::new(ArcSwap::from_pointee(ConfigSnapshot::new(
@@ -2136,7 +2144,10 @@ mod tests {
 
         runtime.bind_sessions_with_cap(&["expired".to_owned()], "p1", 0, 10);
         tokio::time::sleep(Duration::from_millis(5)).await;
-        assert_eq!(runtime.sticky_provider(&["expired".to_owned()], 60).await, None);
+        assert_eq!(
+            runtime.sticky_provider(&["expired".to_owned()], 60).await,
+            None
+        );
         assert!(runtime.lock_inner().sessions.is_empty());
 
         for i in 0..25 {
@@ -2145,7 +2156,10 @@ mod tests {
         let len = runtime.lock_inner().sessions.len();
         assert!(len <= 10, "expected bounded session map, got {len}");
         assert_eq!(
-            runtime.sticky_provider(&["k24".to_owned()], 60).await.as_deref(),
+            runtime
+                .sticky_provider(&["k24".to_owned()], 60)
+                .await
+                .as_deref(),
             Some("p1")
         );
     }
@@ -2182,7 +2196,10 @@ mod tests {
         req.mark_success(200);
 
         assert_eq!(runtime.cancel_request(id).await, None);
-        assert_eq!(futures_util::future::Abortable::new(async { 42 }, reg).await, Ok(42));
+        assert_eq!(
+            futures_util::future::Abortable::new(async { 42 }, reg).await,
+            Ok(42)
+        );
         drop(req);
 
         let snap = runtime.snapshot().await;

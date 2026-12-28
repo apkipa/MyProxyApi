@@ -1,17 +1,18 @@
 use crate::model::resolve_upstream_model;
 use crate::response_event::{ResponseErrorInfo as ErrorInfo, ResponseEventKind};
 use crate::routing::{
-    extract_session_keys, extract_session_keys_from_hints, ranked_candidates_with_sticky, Candidate,
-    SessionKeyHints,
+    Candidate, SessionKeyHints, extract_session_keys, extract_session_keys_from_hints,
+    ranked_candidates_with_sticky,
 };
 use crate::rules::{
-    failure_disposition, first_action, long_failure_duration, FailureDisposition, FailureFacts,
-    RuleAction, DEFAULT_LONG_FAILURE_SECONDS,
+    DEFAULT_LONG_FAILURE_SECONDS, FailureDisposition, FailureFacts, RuleAction,
+    failure_disposition, first_action, long_failure_duration,
 };
 use crate::state::{AppState, AttemptRecord, ConfigSnapshot, DownstreamDropMarker, TrackedRequest};
 use crate::usage::TokenUsage;
 use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZlibDecoder, ZstdDecoder};
-use axum::body::{to_bytes, Body};
+use axum::Json;
+use axum::body::{Body, to_bytes};
 use axum::extract::{OriginalUri, State};
 use axum::http::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
@@ -19,12 +20,11 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use bytes::{Bytes, BytesMut};
 use futures_util::future::{AbortHandle, Abortable};
-use futures_util::{stream, Stream, StreamExt};
+use futures_util::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
@@ -91,13 +91,7 @@ async fn proxy_http_endpoint(
     let (abort_handle, abort_registration) = AbortHandle::new_pair();
     let record = state
         .runtime
-        .begin_request_with_context(
-            transport,
-            "",
-            false,
-            debug_capture_max_bytes,
-            abort_handle,
-        )
+        .begin_request_with_context(transport, "", false, debug_capture_max_bytes, abort_handle)
         .await;
     match Abortable::new(
         proxy_http_task(endpoint, state, uri, headers, body, snapshot, record),
@@ -147,48 +141,45 @@ async fn proxy_http_task_with_body_timeout(
     let request_id = record.request_id();
     record.set_phase("reading_body");
     let body_started = Instant::now();
-    let body = match read_client_request_body(
-        body,
-        config.server.max_request_body_bytes,
-        body_timeout,
-    )
-    .await
-    {
-        Ok(body) => body,
-        Err((status, error_kind, message)) => {
-            let latency_ms = elapsed_ms(body_started);
-            tracing::warn!(
-                request_id,
-                path = %uri.path(),
-                status = status.as_u16(),
-                max_request_body_bytes = config.server.max_request_body_bytes,
-                error_kind,
-                %message,
-                "client request body rejected"
-            );
-            if let Some(capture) = record.debug_capture.as_mut() {
-                capture.push_bytes(
-                    "client_to_proxy",
-                    "request_body_error",
-                    None,
-                    Some(status.as_u16()),
-                    Some("text/plain"),
-                    message.as_bytes(),
+    let body =
+        match read_client_request_body(body, config.server.max_request_body_bytes, body_timeout)
+            .await
+        {
+            Ok(body) => body,
+            Err((status, error_kind, message)) => {
+                let latency_ms = elapsed_ms(body_started);
+                tracing::warn!(
+                    request_id,
+                    path = %uri.path(),
+                    status = status.as_u16(),
+                    max_request_body_bytes = config.server.max_request_body_bytes,
+                    error_kind,
+                    %message,
+                    "client request body rejected"
                 );
+                if let Some(capture) = record.debug_capture.as_mut() {
+                    capture.push_bytes(
+                        "client_to_proxy",
+                        "request_body_error",
+                        None,
+                        Some(status.as_u16()),
+                        Some("text/plain"),
+                        message.as_bytes(),
+                    );
+                }
+                record.usage_expected = false;
+                record.push_attempt(AttemptRecord::new(
+                    "",
+                    0,
+                    "body_rejected",
+                    Some(status.as_u16()),
+                    Some(error_kind),
+                    latency_ms,
+                ));
+                let response = gateway_error(status, &message, None, 0);
+                return finish_buffered(record, response);
             }
-            record.usage_expected = false;
-            record.push_attempt(AttemptRecord::new(
-                "",
-                0,
-                "body_rejected",
-                Some(status.as_u16()),
-                Some(error_kind),
-                latency_ms,
-            ));
-            let response = gateway_error(status, &message, None, 0);
-            return finish_buffered(record, response);
-        }
-    };
+        };
     if let Some(capture) = record.debug_capture.as_mut() {
         let content_type = header_content_type(&headers);
         capture.push_bytes(
@@ -471,17 +462,15 @@ fn find_top_level_value_range(body: &[u8], target_key: &[u8]) -> Option<Range<us
 }
 
 fn rewrite_request_model(original_body: &Bytes, new_model: &str) -> Bytes {
-    if let Some(range) = find_top_level_value_range(original_body, b"model") {
-        if original_body.get(range.start) == Some(&b'"') {
-            let encoded =
-                serde_json::to_string(new_model).expect("model name is JSON serializable");
-            let mut out =
-                BytesMut::with_capacity(original_body.len() - range.len() + encoded.len());
-            out.extend_from_slice(&original_body[..range.start]);
-            out.extend_from_slice(encoded.as_bytes());
-            out.extend_from_slice(&original_body[range.end..]);
-            return out.freeze();
-        }
+    if let Some(range) = find_top_level_value_range(original_body, b"model")
+        && original_body.get(range.start) == Some(&b'"')
+    {
+        let encoded = serde_json::to_string(new_model).expect("model name is JSON serializable");
+        let mut out = BytesMut::with_capacity(original_body.len() - range.len() + encoded.len());
+        out.extend_from_slice(&original_body[..range.start]);
+        out.extend_from_slice(encoded.as_bytes());
+        out.extend_from_slice(&original_body[range.end..]);
+        return out.freeze();
     }
     if let Ok(mut rewritten) = serde_json::from_slice::<Value>(original_body) {
         rewritten["model"] = Value::String(new_model.to_owned());
@@ -972,7 +961,10 @@ async fn proxy_inner(
                                     break;
                                 }
                                 FailureControl::Return(buffered) => {
-                                    return finish_failed_buffered(record, buffered.into_response());
+                                    return finish_failed_buffered(
+                                        record,
+                                        buffered.into_response(),
+                                    );
                                 }
                             }
                         }
@@ -1437,19 +1429,20 @@ async fn preflight_response(
                         observed,
                         "timeout",
                         "等待上游首次实际输出超时".to_owned(),
-                    )
+                    );
                 }
             };
             match item {
                 Ok(Some(chunk)) => {
-                    let decision = inspect_preflight_chunk(&mut scanner, &mut observed, &chunk, LIMIT);
+                    let decision =
+                        inspect_preflight_chunk(&mut scanner, &mut observed, &chunk, LIMIT);
                     chunks.push(chunk);
                     match decision {
                         Some(Ok(output_started)) => {
                             return StreamPreflight::Ready {
                                 chunks,
                                 output_started,
-                            }
+                            };
                         }
                         Some(Err(error)) => {
                             return StreamPreflight::Failed {
@@ -1457,14 +1450,18 @@ async fn preflight_response(
                                 observed: observed.freeze(),
                                 kind: "response",
                                 error,
-                            }
+                            };
                         }
                         None => {}
                     }
                 }
                 Ok(None) => return finalize_preflight_eof(&mut scanner, chunks, observed),
                 Err(error) => {
-                    let kind = if error.is_timeout() { "timeout" } else { "network" };
+                    let kind = if error.is_timeout() {
+                        "timeout"
+                    } else {
+                        "network"
+                    };
                     return preflight_failed(
                         chunks,
                         observed,
@@ -1570,13 +1567,12 @@ async fn preflight_response(
             }
             Next::Upstream(Err(error)) => {
                 decode_task.abort();
-                let kind = if error.is_timeout() { "timeout" } else { "network" };
-                return preflight_failed(
-                    chunks,
-                    observed,
-                    kind,
-                    compact_error(&error.to_string()),
-                );
+                let kind = if error.is_timeout() {
+                    "timeout"
+                } else {
+                    "network"
+                };
+                return preflight_failed(chunks, observed, kind, compact_error(&error.to_string()));
             }
             Next::Decoded(Some(Ok(chunk))) => {
                 if let Some(decision) =
@@ -1638,10 +1634,10 @@ impl BootstrapSseScanner {
     }
 
     fn finish(&mut self) -> Option<Result<(), ErrorInfo>> {
-        if !self.line.is_empty() {
-            if let Some(result) = self.finish_line() {
-                return Some(result);
-            }
+        if !self.line.is_empty()
+            && let Some(result) = self.finish_line()
+        {
+            return Some(result);
         }
         self.finish_event()
     }
@@ -1731,54 +1727,53 @@ impl ResponseSseScanner {
                 && !self.event_has_data
                 && self.line_state == SseLineState::Prefix
                 && self.line_prefix_index == 0
+                && let Some(nl_rel) = memchr::memchr2(b'\n', b'\r', &bytes[i..])
             {
-                if let Some(nl_rel) = memchr::memchr2(b'\n', b'\r', &bytes[i..]) {
-                    let line = &bytes[i..i + nl_rel];
-                    let delim = bytes[i + nl_rel];
-                    let mut next = i + nl_rel + 1;
-                    if delim == b'\r' {
-                        if next < bytes.len() {
-                            if bytes[next] == b'\n' {
-                                next += 1;
-                            }
-                        } else {
-                            self.previous_was_cr = true;
+                let line = &bytes[i..i + nl_rel];
+                let delim = bytes[i + nl_rel];
+                let mut next = i + nl_rel + 1;
+                if delim == b'\r' {
+                    if next < bytes.len() {
+                        if bytes[next] == b'\n' {
+                            next += 1;
                         }
+                    } else {
+                        self.previous_was_cr = true;
                     }
+                }
 
-                    if line.is_empty() {
-                        i = next;
-                        continue;
-                    }
-
-                    let trimmed = trim_leading_sse_ws(line);
-                    if let Some(after_prefix) = trimmed.strip_prefix(DATA_PREFIX) {
-                        self.saw_sse_data = true;
-                        let payload = after_prefix.strip_prefix(b" ").unwrap_or(after_prefix);
-                        if !self.previous_was_cr && next < bytes.len() {
-                            let next_byte = bytes[next];
-                            if next_byte == b'\n' || next_byte == b'\r' {
-                                let mut after_blank = next + 1;
-                                if next_byte == b'\r' {
-                                    if after_blank < bytes.len() {
-                                        if bytes[after_blank] == b'\n' {
-                                            after_blank += 1;
-                                        }
-                                    } else {
-                                        self.previous_was_cr = true;
-                                    }
-                                }
-                                self.process_single_line_event(payload, at_ms);
-                                i = after_blank;
-                                continue;
-                            }
-                        }
-                        self.event_has_data = true;
-                        self.push_data_slice(payload);
-                    }
+                if line.is_empty() {
                     i = next;
                     continue;
                 }
+
+                let trimmed = trim_leading_sse_ws(line);
+                if let Some(after_prefix) = trimmed.strip_prefix(DATA_PREFIX) {
+                    self.saw_sse_data = true;
+                    let payload = after_prefix.strip_prefix(b" ").unwrap_or(after_prefix);
+                    if !self.previous_was_cr && next < bytes.len() {
+                        let next_byte = bytes[next];
+                        if next_byte == b'\n' || next_byte == b'\r' {
+                            let mut after_blank = next + 1;
+                            if next_byte == b'\r' {
+                                if after_blank < bytes.len() {
+                                    if bytes[after_blank] == b'\n' {
+                                        after_blank += 1;
+                                    }
+                                } else {
+                                    self.previous_was_cr = true;
+                                }
+                            }
+                            self.process_single_line_event(payload, at_ms);
+                            i = after_blank;
+                            continue;
+                        }
+                    }
+                    self.event_has_data = true;
+                    self.push_data_slice(payload);
+                }
+                i = next;
+                continue;
             }
 
             // General slice-based path for partial lines across chunk boundaries,
@@ -2093,24 +2088,22 @@ where
         tokio::select! {
             biased;
             item = stream.next() => {
-                if let Some(Ok(chunk)) = item.as_ref() {
-                    if !chunk.is_empty() {
+                if let Some(Ok(chunk)) = item.as_ref()
+                    && !chunk.is_empty() {
                         *last_activity = tokio::time::Instant::now();
                     }
-                }
                 return Ok(item);
             }
             () = &mut sleep => {
                 let now = tokio::time::Instant::now();
-                if !output_started {
-                    if let Some(deadline) = first_output_deadline {
+                if !output_started
+                    && let Some(deadline) = first_output_deadline {
                         if now >= deadline {
                             return Err("等待上游首次实际输出超时");
                         }
                         sleep.as_mut().reset(deadline);
                         continue;
                     }
-                }
                 let target = *last_activity + idle_timeout;
                 if now >= target {
                     return Err("上游响应流静默超时");
@@ -2338,11 +2331,10 @@ fn stream_response(
                                 break Ok(None);
                             }
                             item = stream.next() => {
-                                if let Some(Ok(chunk)) = item.as_ref() {
-                                    if !chunk.is_empty() {
+                                if let Some(Ok(chunk)) = item.as_ref()
+                                    && !chunk.is_empty() {
                                         last_activity = tokio::time::Instant::now();
                                     }
-                                }
                                 break Ok(item);
                             }
                             () = &mut idle_sleep => {
@@ -2529,8 +2521,8 @@ fn stream_response(
                 // Ensure upstream timeout/network/decode failures always signal an error frame to
                 // the downstream body even when passthrough bypasses the decoder or try_send dropped
                 // into a full channel.
-                if let Some((_, message)) = failure.as_ref() {
-                    if !client_closed && !captured.completed && !downstream_error_sent {
+                if let Some((_, message)) = failure.as_ref()
+                    && !client_closed && !captured.completed && !downstream_error_sent {
                         let _ = send_body_with_timeout(
                             &sender,
                             Err(IoError::new(ErrorKind::InvalidData, message.clone())),
@@ -2538,7 +2530,6 @@ fn stream_response(
                         )
                         .await;
                     }
-                }
                 captured
             };
 
@@ -2634,11 +2625,10 @@ fn stream_response(
                         headers: Some(&rule_headers),
                     };
                     let action = first_action(&config.rules, &facts);
-                    if !is_sse
+                    if (!is_sse
                         || !downstream_output_started
-                        || config.responses.stream_error_marks_long_failure
-                    {
-                        if let Some(duration_seconds) = long_failure_duration(&action) {
+                        || config.responses.stream_error_marks_long_failure)
+                        && let Some(duration_seconds) = long_failure_duration(&action) {
                             state
                                 .runtime
                                 .mark_long_failure(
@@ -2648,7 +2638,6 @@ fn stream_response(
                                 )
                                 .await;
                         }
-                    }
                 }
                 record.push_attempt(AttemptRecord::new(
                     &provider_id,
@@ -2753,20 +2742,15 @@ impl StreamSuccessCommitter<'_> {
         }
         record.set_provider(Some(self.provider_id));
         if self.committed {
-            if self.manage_response_routing {
-                if let Some(response_id) = captured.response_id.as_deref() {
-                    if self.bound_response_id.as_deref() != Some(response_id) {
-                        self.state
-                            .runtime
-                            .bind_response(
-                                response_id,
-                                self.provider_id,
-                                self.session_ttl_seconds,
-                            )
-                            .await;
-                        self.bound_response_id = Some(response_id.to_owned());
-                    }
-                }
+            if self.manage_response_routing
+                && let Some(response_id) = captured.response_id.as_deref()
+                && self.bound_response_id.as_deref() != Some(response_id)
+            {
+                self.state
+                    .runtime
+                    .bind_response(response_id, self.provider_id, self.session_ttl_seconds)
+                    .await;
+                self.bound_response_id = Some(response_id.to_owned());
             }
             return;
         }
@@ -2897,16 +2881,16 @@ async fn decode_response_stream(
             }
             Err(error) => {
                 let message = compact_error(&error.to_string());
-                if !capture.completed() {
-                    if let Some(sender) = output.as_mut() {
-                        let _ = send_body_with_timeout(
-                            sender,
-                            Err(IoError::new(ErrorKind::InvalidData, message.clone())),
-                            downstream_timeout,
-                        )
-                        .await;
-                        downstream_error_sent = true;
-                    }
+                if !capture.completed()
+                    && let Some(sender) = output.as_mut()
+                {
+                    let _ = send_body_with_timeout(
+                        sender,
+                        Err(IoError::new(ErrorKind::InvalidData, message.clone())),
+                        downstream_timeout,
+                    )
+                    .await;
+                    downstream_error_sent = true;
                 }
                 failure = Some(("body", message));
                 break;
@@ -4058,14 +4042,12 @@ impl UsageCapture {
                     self.sse_json_fallback_eligible = false;
                     self.bytes.clear();
                 } else {
-                    if self.bytes.is_empty() {
-                        if let Some(&first_non_ws) =
+                    if self.bytes.is_empty()
+                        && let Some(&first_non_ws) =
                             chunk.iter().find(|byte| !byte.is_ascii_whitespace())
-                        {
-                            if first_non_ws != b'{' {
-                                self.sse_json_fallback_eligible = false;
-                            }
-                        }
+                        && first_non_ws != b'{'
+                    {
+                        self.sse_json_fallback_eligible = false;
                     }
                     if self.sse_json_fallback_eligible {
                         if self.bytes.len().saturating_add(chunk.len()) <= SSE_JSON_FALLBACK_LIMIT {
@@ -4109,10 +4091,10 @@ impl UsageCapture {
             captured.usage = scanner.usage;
             captured.response_id = scanner.response_id;
         }
-        if !self.bytes.is_empty() {
-            if let Ok(value) = serde_json::from_slice::<Value>(&self.bytes) {
-                merge_capture(&mut captured, &value);
-            }
+        if !self.bytes.is_empty()
+            && let Ok(value) = serde_json::from_slice::<Value>(&self.bytes)
+        {
+            merge_capture(&mut captured, &value);
         }
         if captured.completed && captured.completed_at_ms.is_none() {
             captured.completed_at_ms = Some(at_ms);
@@ -4181,9 +4163,9 @@ mod tests {
     use super::*;
     use crate::config::{AppConfig, ProviderConfig, ProviderExtractorConfig, ProviderModels};
     use crate::rules::{Condition, Operator, Predicate, Rule, RuleAction};
-    use crate::state::{build_provider_clients, RefreshQueue, RuntimeStore};
-    use axum::routing::post;
+    use crate::state::{RefreshQueue, RuntimeStore, build_provider_clients};
     use axum::Router;
+    use axum::routing::post;
     use http_body_util::BodyExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -4191,7 +4173,12 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::sync::{Mutex, Notify};
 
-    fn test_provider(id: &str, base_url: String, priority: i32, timeout_seconds: u64) -> ProviderConfig {
+    fn test_provider(
+        id: &str,
+        base_url: String,
+        priority: i32,
+        timeout_seconds: u64,
+    ) -> ProviderConfig {
         ProviderConfig {
             id: id.to_owned(),
             name: id.to_owned(),
@@ -4269,19 +4256,40 @@ mod tests {
     #[tokio::test]
     async fn content_encoding_negotiation_and_bounded_decode() {
         let mut headers = HeaderMap::new();
-        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("zstd, gzip;q=0.5, br;q=0"));
-        assert!(client_accepts_content_codings(&headers, &[ContentCoding::Zstd]));
-        assert!(client_accepts_content_codings(&headers, &[ContentCoding::Gzip]));
-        assert!(!client_accepts_content_codings(&headers, &[ContentCoding::Brotli]));
+        headers.insert(
+            ACCEPT_ENCODING,
+            HeaderValue::from_static("zstd, gzip;q=0.5, br;q=0"),
+        );
+        assert!(client_accepts_content_codings(
+            &headers,
+            &[ContentCoding::Zstd]
+        ));
+        assert!(client_accepts_content_codings(
+            &headers,
+            &[ContentCoding::Gzip]
+        ));
+        assert!(!client_accepts_content_codings(
+            &headers,
+            &[ContentCoding::Brotli]
+        ));
         assert!(!client_accepts_content_codings(
             &headers,
             &[ContentCoding::Gzip, ContentCoding::Brotli]
         ));
 
         let mut wildcard = HeaderMap::new();
-        wildcard.insert(ACCEPT_ENCODING, HeaderValue::from_static("*;q=0.8, gzip;q=0"));
-        assert!(client_accepts_content_codings(&wildcard, &[ContentCoding::Zstd]));
-        assert!(!client_accepts_content_codings(&wildcard, &[ContentCoding::Gzip]));
+        wildcard.insert(
+            ACCEPT_ENCODING,
+            HeaderValue::from_static("*;q=0.8, gzip;q=0"),
+        );
+        assert!(client_accepts_content_codings(
+            &wildcard,
+            &[ContentCoding::Zstd]
+        ));
+        assert!(!client_accepts_content_codings(
+            &wildcard,
+            &[ContentCoding::Gzip]
+        ));
 
         let payload = b"hello myproxyapi compression test".repeat(32);
         let compressed = Bytes::from(zstd::stream::encode_all(Cursor::new(&payload), 1).unwrap());
@@ -4551,7 +4559,9 @@ mod tests {
                 let mut buf = [0u8; 2048];
                 let _ = stream.read(&mut buf).await;
                 let _ = stream
-                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\n\r\npart")
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\n\r\npart",
+                    )
                     .await;
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
@@ -4582,7 +4592,10 @@ mod tests {
         wait_for_in_flight_zero(&state.runtime).await;
         let history = state.runtime.history().await;
         assert_eq!(history.len(), 1);
-        assert_eq!(history[0].attempts[0].error_kind.as_deref(), Some("timeout"));
+        assert_eq!(
+            history[0].attempts[0].error_kind.as_deref(),
+            Some("timeout")
+        );
     }
 
     #[tokio::test]
@@ -4591,7 +4604,8 @@ mod tests {
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
             "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_zstd\",\"usage\":{\"input_tokens\":5,\"output_tokens\":6,\"total_tokens\":11}}}\n\n",
         );
-        let compressed = Bytes::from(zstd::stream::encode_all(Cursor::new(raw_sse.as_bytes()), 1).unwrap());
+        let compressed =
+            Bytes::from(zstd::stream::encode_all(Cursor::new(raw_sse.as_bytes()), 1).unwrap());
         let compressed_for_router = compressed.clone();
         let upstream_router = Router::new().route(
             "/v1/responses",
@@ -4660,7 +4674,10 @@ mod tests {
             b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"total_tokens\":9}}}\n\n",
             10,
         );
-        assert!(sse.bytes.is_empty(), "normal SSE should not copy into fallback buffer");
+        assert!(
+            sse.bytes.is_empty(),
+            "normal SSE should not copy into fallback buffer"
+        );
         let captured = sse.finish(10);
         assert!(captured.completed);
         assert_eq!(captured.usage.total_tokens, 9);
@@ -4750,7 +4767,12 @@ mod tests {
     async fn slow_client_request_body_times_out_with_408_and_releases_in_flight() {
         let config = AppConfig {
             api_keys: vec!["sk-client".to_owned()],
-            providers: vec![test_provider("p1", "http://127.0.0.1:1/v1".to_owned(), 100, 10)],
+            providers: vec![test_provider(
+                "p1",
+                "http://127.0.0.1:1/v1".to_owned(),
+                100,
+                10,
+            )],
             ..AppConfig::default()
         };
         let state = build_test_state(config).await;
@@ -4785,14 +4807,16 @@ mod tests {
         wait_for_in_flight_zero(&state.runtime).await;
         let history = state.runtime.history().await;
         assert_eq!(history.len(), 1);
-        assert_eq!(history[0].attempts[0].error_kind.as_deref(), Some("body_timeout"));
+        assert_eq!(
+            history[0].attempts[0].error_kind.as_deref(),
+            Some("body_timeout")
+        );
     }
 
     #[tokio::test]
     async fn zstd_passthrough_upstream_truncation_propagates_stream_error() {
         let partial_sse = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n";
-        let compressed =
-            zstd::stream::encode_all(Cursor::new(partial_sse.as_bytes()), 1).unwrap();
+        let compressed = zstd::stream::encode_all(Cursor::new(partial_sse.as_bytes()), 1).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let _server = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -4842,7 +4866,10 @@ mod tests {
                 break;
             }
         }
-        assert!(saw_error, "truncated zstd passthrough stream must signal error to downstream");
+        assert!(
+            saw_error,
+            "truncated zstd passthrough stream must signal error to downstream"
+        );
         wait_for_in_flight_zero(&state.runtime).await;
         let snap = state.runtime.snapshot().await;
         assert_eq!(snap.providers["p1"].failures, 1);
@@ -4859,7 +4886,10 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&rewritten).unwrap();
         assert_eq!(parsed["model"], "openai/gpt-5-turbo");
         assert_eq!(parsed["input"][0]["model"], "nested-keep");
-        assert_eq!(parsed["input"][0]["data"].as_str().unwrap().len(), 256 * 1024);
+        assert_eq!(
+            parsed["input"][0]["data"].as_str().unwrap().len(),
+            256 * 1024
+        );
 
         // 2. Escaped quotes/unicode inside the original model value & special chars in new model.
         let escaped_val = Bytes::from("{\"model\":\"gpt-\\u0035\\\"x\",\"input\":\"hi\"}");
@@ -4883,7 +4913,9 @@ mod tests {
     #[test]
     fn sse_scanner_fast_path_skips_plain_deltas_but_captures_usage_escapes_and_terminal() {
         let mut scanner = JsonTypeScanner::default();
-        for &b in br#"{"type":"response.output_text.delta","item_id":"msg_1","delta":"hello \"world\""}"# {
+        for &b in
+            br#"{"type":"response.output_text.delta","item_id":"msg_1","delta":"hello \"world\""}"#
+        {
             let _ = scanner.push(b);
         }
         assert!(scanner.can_skip_full_parse(true));
@@ -4891,7 +4923,9 @@ mod tests {
 
         // Delta carrying an inline usage object must NOT skip full JSON parsing.
         let mut with_usage = JsonTypeScanner::default();
-        for &b in br#"{"type":"response.output_text.delta","delta":"hi","usage":{"total_tokens":42}}"# {
+        for &b in
+            br#"{"type":"response.output_text.delta","delta":"hi","usage":{"total_tokens":42}}"#
+        {
             let _ = with_usage.push(b);
         }
         assert!(!with_usage.can_skip_full_parse(true));
@@ -5060,22 +5094,43 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(5)).await;
         });
 
-        let c1 = next_plain_stream_item(&mut s2, sleep2.as_mut(), &mut last2, false, Some(first_dl2), idle)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let c1 = next_plain_stream_item(
+            &mut s2,
+            sleep2.as_mut(),
+            &mut last2,
+            false,
+            Some(first_dl2),
+            idle,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
         assert_eq!(c1, Bytes::from_static(b"chunk1"));
-        let c2 = next_plain_stream_item(&mut s2, sleep2.as_mut(), &mut last2, true, Some(first_dl2), idle)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let c2 = next_plain_stream_item(
+            &mut s2,
+            sleep2.as_mut(),
+            &mut last2,
+            true,
+            Some(first_dl2),
+            idle,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
         assert_eq!(c2, Bytes::from_static(b"chunk2"));
         let stalled_at = Instant::now();
-        let err2 = next_plain_stream_item(&mut s2, sleep2.as_mut(), &mut last2, true, Some(first_dl2), idle)
-            .await
-            .unwrap_err();
+        let err2 = next_plain_stream_item(
+            &mut s2,
+            sleep2.as_mut(),
+            &mut last2,
+            true,
+            Some(first_dl2),
+            idle,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err2, "上游响应流静默超时");
         let waited = stalled_at.elapsed();
         assert!(

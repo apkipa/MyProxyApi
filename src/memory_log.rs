@@ -1,11 +1,11 @@
-use crate::state::{now_unix, LogEntry, RuntimeStore};
+use crate::state::{LogEntry, RuntimeStore, now_unix};
 use std::fmt;
 use std::sync::Arc;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
+use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
-use tracing_subscriber::Layer;
 
 pub struct MemoryLogLayer {
     runtime: Arc<RuntimeStore>,

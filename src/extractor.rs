@@ -1,13 +1,13 @@
 use crate::config::{ExtractorTemplate, ProviderConfig, ProviderExtractorConfig};
 use crate::debug_capture::{DebugCapture, DebugCaptureBuilder};
 use crate::proxy::{content_codings, decode_body};
-use crate::state::{now_unix, AppState, ConfigSnapshot};
+use crate::state::{AppState, ConfigSnapshot, now_unix};
 use bytes::{Bytes, BytesMut};
-use futures_util::{future::join_all, StreamExt};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE};
+use futures_util::{StreamExt, future::join_all};
+use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use rquickjs::{CatchResultExt, Context, Function, Object, Value};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map as JsonMap, Value as JsonValue};
+use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -820,8 +820,10 @@ fn evaluate_extractor(
             serde_json::from_value::<Vec<ExtractedInfo>>(value)
                 .map_err(|error| format!("提取结果数组格式无效: {error}"))?
         } else {
-            vec![serde_json::from_value::<ExtractedInfo>(value)
-                .map_err(|error| format!("提取结果格式无效: {error}"))?]
+            vec![
+                serde_json::from_value::<ExtractedInfo>(value)
+                    .map_err(|error| format!("提取结果格式无效: {error}"))?,
+            ]
         };
         if data.is_empty() {
             return Err("提取结果数组不能为空".to_owned());

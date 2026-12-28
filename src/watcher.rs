@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::state::{build_provider_clients_reusing, AppState, ConfigSnapshot};
+use crate::state::{AppState, ConfigSnapshot, build_provider_clients_reusing};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;

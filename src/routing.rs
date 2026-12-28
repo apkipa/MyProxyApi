@@ -138,12 +138,12 @@ pub fn extract_session_keys(headers: &HeaderMap, body: &Value) -> Vec<String> {
         id: body.get("id").and_then(Value::as_str),
     };
     let mut keys = collect_explicit_session_keys(headers, &hints);
-    if keys.is_empty() {
-        if let Some(input) = body.get("input") {
-            let serialized = serde_json::to_string(input).unwrap_or_default();
-            if !serialized.is_empty() {
-                push_input_hash(&mut keys, &serialized);
-            }
+    if keys.is_empty()
+        && let Some(input) = body.get("input")
+    {
+        let serialized = serde_json::to_string(input).unwrap_or_default();
+        if !serialized.is_empty() {
+            push_input_hash(&mut keys, &serialized);
         }
     }
     dedup_keys(&mut keys);
@@ -156,23 +156,19 @@ pub fn extract_session_keys_from_hints<'a>(
     fallback_raw_input: impl FnOnce() -> Option<&'a [u8]>,
 ) -> Vec<String> {
     let mut keys = collect_explicit_session_keys(headers, hints);
-    if keys.is_empty() {
-        if let Some(raw_input) = fallback_raw_input() {
-            if !raw_input.is_empty() {
-                let sample = &raw_input[..raw_input.len().min(8192)];
-                let text = String::from_utf8_lossy(sample);
-                push_input_hash(&mut keys, &text);
-            }
-        }
+    if keys.is_empty()
+        && let Some(raw_input) = fallback_raw_input()
+        && !raw_input.is_empty()
+    {
+        let sample = &raw_input[..raw_input.len().min(8192)];
+        let text = String::from_utf8_lossy(sample);
+        push_input_hash(&mut keys, &text);
     }
     dedup_keys(&mut keys);
     keys
 }
 
-fn collect_explicit_session_keys(
-    headers: &HeaderMap,
-    hints: &SessionKeyHints<'_>,
-) -> Vec<String> {
+fn collect_explicit_session_keys(headers: &HeaderMap, hints: &SessionKeyHints<'_>) -> Vec<String> {
     let mut keys = Vec::new();
 
     push_header(&mut keys, headers, "x-session-id", "header");

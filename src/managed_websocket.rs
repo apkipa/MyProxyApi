@@ -1,25 +1,23 @@
 use crate::config::ProviderConfig;
 use crate::proxy::{
-    compact_error, content_codings, decode_body, decoded_reader, elapsed_ms,
-    MAX_DECODED_ERROR_BYTES,
+    MAX_DECODED_ERROR_BYTES, compact_error, content_codings, decode_body, decoded_reader,
+    elapsed_ms,
 };
 use crate::response_event::{ResponseErrorInfo as ErrorInfo, ResponseEventKind};
 use crate::routing::{extract_session_keys, ranked_candidates};
 use crate::rules::{
-    failure_disposition, first_action, long_failure_duration, FailureDisposition, FailureFacts,
+    FailureDisposition, FailureFacts, failure_disposition, first_action, long_failure_duration,
 };
 use crate::state::{AppState, AttemptRecord, TrackedRequest};
 use crate::usage::TokenUsage;
-use crate::websocket::{
-    acknowledge_received_close, connect_upstream, WEBSOCKET_MAX_MESSAGE_BYTES,
-};
+use crate::websocket::{WEBSOCKET_MAX_MESSAGE_BYTES, acknowledge_received_close, connect_upstream};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use bytes::BytesMut;
 use futures_util::future::{AbortHandle, Abortable};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io::Error as IoError;
@@ -322,10 +320,10 @@ fn inherit_request_fields(mut current: Value, previous: &Value) -> Value {
     };
     current_object.remove("type");
     for field in ["model", "instructions"] {
-        if !current_object.contains_key(field) {
-            if let Some(value) = previous.get(field) {
-                current_object.insert(field.to_owned(), value.clone());
-            }
+        if !current_object.contains_key(field)
+            && let Some(value) = previous.get(field)
+        {
+            current_object.insert(field.to_owned(), value.clone());
         }
     }
     current
@@ -433,10 +431,9 @@ fn codex_local_compaction_message_text(message: &Value) -> String {
             .get("type")
             .and_then(Value::as_str)
             .is_some_and(|value| value.trim() == "input_text")
+            && let Some(value) = part.get("text").and_then(Value::as_str)
         {
-            if let Some(value) = part.get("text").and_then(Value::as_str) {
-                text.push_str(value);
-            }
+            text.push_str(value);
         }
     }
     text
@@ -770,17 +767,17 @@ async fn process_turn(
                             return false;
                         }
                         last_error = failure.message.clone();
-                        if failure.body.is_empty() {
-                            if let Some(capture) = record.debug_capture.as_mut() {
-                                capture.push_bytes(
-                                    "upstream_to_proxy",
-                                    "transport_error",
-                                    Some(provider.display_name()),
-                                    failure.status,
-                                    Some("text/plain"),
-                                    failure.message.as_bytes(),
-                                );
-                            }
+                        if failure.body.is_empty()
+                            && let Some(capture) = record.debug_capture.as_mut()
+                        {
+                            capture.push_bytes(
+                                "upstream_to_proxy",
+                                "transport_error",
+                                Some(provider.display_name()),
+                                failure.status,
+                                Some("text/plain"),
+                                failure.message.as_bytes(),
+                            );
                         }
                         let error_info = ErrorInfo::from_json_str(&failure.body);
                         let facts = FailureFacts {
@@ -823,17 +820,17 @@ async fn process_turn(
                                     failure.latency_ms,
                                 )
                                 .await;
-                            if config.responses.stream_error_marks_long_failure {
-                                if let Some(duration_seconds) = long_failure_duration(&action) {
-                                    state
-                                        .runtime
-                                        .mark_long_failure(
-                                            &provider.id,
-                                            duration_seconds,
-                                            failure.message.clone(),
-                                        )
-                                        .await;
-                                }
+                            if config.responses.stream_error_marks_long_failure
+                                && let Some(duration_seconds) = long_failure_duration(&action)
+                            {
+                                state
+                                    .runtime
+                                    .mark_long_failure(
+                                        &provider.id,
+                                        duration_seconds,
+                                        failure.message.clone(),
+                                    )
+                                    .await;
                             }
                             let alive = send_error_event(downstream, &failure.message).await;
                             return alive;
@@ -1054,7 +1051,7 @@ async fn execute_websocket_turn(
                     *emitted,
                     elapsed_ms(started),
                 )
-                .with_capture(capture))
+                .with_capture(capture));
             }
         };
         match message.opcode() {
@@ -1248,7 +1245,7 @@ async fn execute_http_turn(
                 emitted: false,
                 downstream_closed: false,
                 latency_ms: elapsed_ms(started),
-            })
+            });
         }
     };
     if !status.is_success() {
@@ -1430,7 +1427,7 @@ async fn execute_http_turn(
                     *emitted,
                     elapsed_ms(started),
                 )
-                .with_capture(capture))
+                .with_capture(capture));
             }
             Err(failure) => return Err(failure.with_capture(capture)),
         };
@@ -1631,13 +1628,13 @@ impl TurnCapture {
             .filter(|output| !output.is_empty())
         {
             self.output = output.clone();
-        } else if event_type == "response.output_item.done" {
-            if let Some(item) = value.get("item") {
-                if let Some(index) = value.get("output_index").and_then(Value::as_i64) {
-                    self.output_by_index.insert(index, item.clone());
-                } else {
-                    self.output_fallback.push(item.clone());
-                }
+        } else if event_type == "response.output_item.done"
+            && let Some(item) = value.get("item")
+        {
+            if let Some(index) = value.get("output_index").and_then(Value::as_i64) {
+                self.output_by_index.insert(index, item.clone());
+            } else {
+                self.output_fallback.push(item.clone());
             }
         }
         if ResponseEventKind::from_type(Some(event_type)).is_terminal() {

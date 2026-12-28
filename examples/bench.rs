@@ -1,3 +1,4 @@
+use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE};
@@ -5,16 +6,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::post;
 use axum::serve::{Listener, ListenerExt};
-use axum::Router;
 use bytes::Bytes;
-use futures_util::{stream, StreamExt};
+use futures_util::{StreamExt, stream};
 use serde_json::Value;
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 
@@ -52,15 +52,15 @@ struct ProcMetrics {
 
 fn read_proc_metrics(pid: u32) -> ProcMetrics {
     let mut out = ProcMetrics::default();
-    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        if let Some((_, rest)) = stat.rsplit_once(')') {
-            let fields: Vec<&str> = rest.split_whitespace().collect();
-            // After ") ", field index 11 = utime, 12 = stime (1-indexed 14, 15).
-            if fields.len() > 13 {
-                let utime: u64 = fields[11].parse().unwrap_or(0);
-                let stime: u64 = fields[12].parse().unwrap_or(0);
-                out.cpu_ticks = utime.saturating_add(stime);
-            }
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        && let Some((_, rest)) = stat.rsplit_once(')')
+    {
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        // After ") ", field index 11 = utime, 12 = stime (1-indexed 14, 15).
+        if fields.len() > 13 {
+            let utime: u64 = fields[11].parse().unwrap_or(0);
+            let stime: u64 = fields[12].parse().unwrap_or(0);
+            out.cpu_ticks = utime.saturating_add(stime);
         }
     }
     if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
@@ -349,10 +349,10 @@ providers:
     let health_url = format!("http://127.0.0.1:{proxy_port}/api/health");
     let client = reqwest::Client::new();
     for _ in 0..100 {
-        if let Ok(resp) = client.get(&health_url).send().await {
-            if resp.status().is_success() {
-                return guard;
-            }
+        if let Ok(resp) = client.get(&health_url).send().await
+            && resp.status().is_success()
+        {
+            return guard;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -407,20 +407,17 @@ async fn run_one_request(
                 if let Some(port_part) = url
                     .strip_prefix("http://127.0.0.1:")
                     .and_then(|s| s.split('/').next())
-                {
-                    if let Ok(resp_if) = reqwest::Client::new()
+                    && let Ok(resp_if) = reqwest::Client::new()
                         .get(format!("http://127.0.0.1:{port_part}/api/in-flight"))
                         .header("x-management-key", MGMT_KEY)
                         .send()
                         .await
-                    {
-                        if let Ok(b) = resp_if.bytes().await {
-                            eprintln!(
-                                "PROXY /api/in-flight AT TIMEOUT: {}",
-                                String::from_utf8_lossy(&b)
-                            );
-                        }
-                    }
+                    && let Ok(b) = resp_if.bytes().await
+                {
+                    eprintln!(
+                        "PROXY /api/in-flight AT TIMEOUT: {}",
+                        String::from_utf8_lossy(&b)
+                    );
                 }
                 panic!("read chunk failed on {url} after {chunks} chunks / {bytes} bytes: {err:?}");
             }
