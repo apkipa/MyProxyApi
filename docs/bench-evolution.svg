@@ -1,0 +1,178 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 456" width="960" height="456" role="img" aria-label="MyProxyApi Optimization Evolution and Scenario Benchmarks">
+  <defs>
+    <style>
+      .bg { fill: #ffffff; stroke: #d8dee4; stroke-width: 1; }
+      .divider { stroke: #e5e7eb; stroke-width: 1; }
+      .subdiv { stroke: #e2e8f0; stroke-width: 1; stroke-dasharray: 3,3; }
+      .grid { stroke: #f1f5f9; stroke-width: 1; }
+      .title { font: 700 15px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .subtitle { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; fill: #64748b; }
+      .panel-title { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; fill: #1e293b; }
+      .sec-label { font: 600 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f766e; }
+      .label { font: 500 11.2px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; fill: #334155; }
+      .sublabel { font: 400 9.8px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; fill: #64748b; }
+      .val { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #0f172a; }
+      .val-sm { font: 700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #0f172a; }
+      .val-muted { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #475569; }
+      .gain { font: 600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #0f766e; }
+      .gain-p { font: 600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #6d28d9; }
+      .axis { font: 400 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #94a3b8; }
+      .foot { font: 400 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; fill: #64748b; }
+      .pill-bg { fill: #eff6ff; stroke: #bfdbfe; stroke-width: 1; }
+      .pill-text { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #1d4ed8; }
+    </style>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="959" height="455" rx="10" class="bg"/>
+
+  <!-- Header -->
+  <text x="24" y="31" class="title">MyProxyApi Optimization Evolution &amp; Scenario Benchmarks</text>
+  <text x="24" y="49" class="subtitle">Black-box localhost loopback (--release) · Mock Axum/Hyper upstream · auth + routing + sticky + SSE scan + cancellation guard</text>
+
+  <rect x="652" y="17" width="136" height="24" rx="12" class="pill-bg"/>
+  <text x="720" y="33" text-anchor="middle" class="pill-text">ΔTTFT ~0.12 ms</text>
+  <rect x="798" y="17" width="138" height="24" rx="12" class="pill-bg"/>
+  <text x="867" y="33" text-anchor="middle" class="pill-text">300c Drop: 0 leak</text>
+
+  <line x1="24" y1="62" x2="936" y2="62" class="divider"/>
+
+  <!-- ==================== LEFT PANEL: OPTIMIZATION PROGRESSION (0..130k) ==================== -->
+  <text x="24" y="84" class="panel-title">Optimization Progression (Rounds 0–4: Plain SSE 64c · Round 5: Zstd)</text>
+
+  <!-- Gridlines: L0=166, step 30k = 45px -->
+  <line x1="166" y1="96" x2="166" y2="394" class="divider"/>
+  <line x1="211" y1="96" x2="211" y2="394" class="grid"/>
+  <line x1="256" y1="96" x2="256" y2="394" class="grid"/>
+  <line x1="301" y1="96" x2="301" y2="394" class="grid"/>
+  <line x1="346" y1="96" x2="346" y2="394" class="grid"/>
+
+  <text x="166" y="408" text-anchor="middle" class="axis">0</text>
+  <text x="211" y="408" text-anchor="middle" class="axis">30k</text>
+  <text x="256" y="408" text-anchor="middle" class="axis">60k</text>
+  <text x="301" y="408" text-anchor="middle" class="axis">90k</text>
+  <text x="346" y="408" text-anchor="middle" class="axis">120k req/s</text>
+
+  <!-- Row 0: Baseline 1.4k -->
+  <text x="158" y="114" text-anchor="end" class="label">0. Baseline</text>
+  <text x="158" y="126" text-anchor="end" class="sublabel">no TCP_NODELAY</text>
+  <rect x="166" y="104" width="4" height="19" rx="3" fill="#94a3b8"/>
+  <text x="176" y="118" class="val-muted">1.4k  (ΔTTFT +42.6ms)</text>
+
+  <!-- Row 1: + TCP_NODELAY 26.7k -->
+  <text x="158" y="151" text-anchor="end" class="label">1. + TCP_NODELAY</text>
+  <text x="158" y="163" text-anchor="end" class="sublabel">in/outbound sockets</text>
+  <rect x="166" y="141" width="40.0" height="19" rx="3" fill="#93c5fd"/>
+  <text x="213.0" y="155" class="val-muted">26.7k</text>
+
+  <!-- Row 2: + Lock & Byte-Range 60.5k -->
+  <text x="158" y="188" text-anchor="end" class="label">2. + Lock &amp; Byte-Range</text>
+  <text x="158" y="200" text-anchor="end" class="sublabel">10→5 locks · hyper 1.13</text>
+  <rect x="166" y="178" width="90.8" height="19" rx="3" fill="#60a5fa"/>
+  <text x="263.8" y="192" class="val-muted">60.5k</text>
+
+  <!-- Row 3: + Lazy Sleep 80.0k -->
+  <text x="158" y="225" text-anchor="end" class="label">3. + Lazy Sleep</text>
+  <text x="158" y="237" text-anchor="end" class="sublabel">single Sleep + try_send</text>
+  <rect x="166" y="215" width="120.0" height="19" rx="3" fill="#3b82f6"/>
+  <text x="293.0" y="229" class="val-muted">80.0k</text>
+
+  <!-- Row 4: + SIMD SSE Scan 101.7k -->
+  <text x="158" y="262" text-anchor="end" class="label">4. + SIMD SSE Scan</text>
+  <text x="158" y="274" text-anchor="end" class="sublabel">memchr2 zero-copy</text>
+  <rect x="166" y="252" width="152.6" height="19" rx="3" fill="#1d4ed8"/>
+  <text x="325.6" y="266" class="val">101.7k</text>
+  <text x="370.6" y="266" class="sublabel">118µs</text>
+
+  <!-- Subgroup separator for Round 5 -->
+  <line x1="24" y1="289" x2="462" y2="289" class="subdiv"/>
+  <text x="24" y="305" class="sec-label">5. + ChunkQueue &amp; Preflight Handoff (light = before, dark = gain)</text>
+
+  <!-- Round 5a: Zstd SSE 22c (32c): 47.8k -> 56.6k -->
+  <text x="158" y="328" text-anchor="end" class="label">Zstd SSE (22c, 32c)</text>
+  <text x="158" y="340" text-anchor="end" class="sublabel">47.8k → 56.6k req/s</text>
+  <rect x="166" y="318" width="84.9" height="19" rx="3" fill="#0d9488"/>
+  <rect x="166" y="318" width="71.7" height="19" rx="3" fill="#99f6e4"/>
+  <line x1="237.7" y1="318" x2="237.7" y2="337" stroke="#ffffff" stroke-width="1.4"/>
+  <text x="257.9" y="332" class="val">56.6k</text>
+  <text x="296.9" y="332" class="gain">+18% · -17% CPU</text>
+
+  <!-- Round 5b: Zstd JSON (128c): 96.5k -> 128.2k -->
+  <text x="158" y="368" text-anchor="end" class="label">Zstd JSON (1c, 128c)</text>
+  <text x="158" y="380" text-anchor="end" class="sublabel">96.5k → 128.2k req/s</text>
+  <rect x="166" y="358" width="192.3" height="19" rx="3" fill="#7c3aed"/>
+  <rect x="166" y="358" width="144.8" height="19" rx="3" fill="#ddd6fe"/>
+  <line x1="310.8" y1="358" x2="310.8" y2="377" stroke="#ffffff" stroke-width="1.4"/>
+  <text x="365.3" y="372" class="val">128k</text>
+  <text x="398.3" y="372" class="gain-p">+33% RPS</text>
+
+  <!-- Center Divider -->
+  <line x1="482" y1="74" x2="482" y2="410" class="divider"/>
+
+  <!-- ==================== RIGHT PANEL: SCENARIO BENCHMARKS (PAIRED & ANNOTATED) ==================== -->
+  <text x="502" y="84" class="panel-title">Scenario Throughput (paired A/B &amp; byte/chunk rates)</text>
+
+  <!-- Gridlines: R0=664, step 30k = 45px -->
+  <line x1="664" y1="96" x2="664" y2="394" class="divider"/>
+  <line x1="709" y1="96" x2="709" y2="394" class="grid"/>
+  <line x1="754" y1="96" x2="754" y2="394" class="grid"/>
+  <line x1="799" y1="96" x2="799" y2="394" class="grid"/>
+  <line x1="844" y1="96" x2="844" y2="394" class="grid"/>
+
+  <text x="664" y="408" text-anchor="middle" class="axis">0</text>
+  <text x="709" y="408" text-anchor="middle" class="axis">30k</text>
+  <text x="754" y="408" text-anchor="middle" class="axis">60k</text>
+  <text x="799" y="408" text-anchor="middle" class="axis">90k</text>
+  <text x="844" y="408" text-anchor="middle" class="axis">120k req/s</text>
+
+  <!-- Row 1: Zstd JSON Passthrough 128.2k -->
+  <text x="656" y="114" text-anchor="end" class="label">Zstd JSON Passthrough</text>
+  <text x="656" y="126" text-anchor="end" class="sublabel">30.7 KiB raw · 128c</text>
+  <rect x="664" y="104" width="192.3" height="19" rx="3" fill="#7c3aed"/>
+  <text x="862.3" y="118" class="val">128k</text>
+  <text x="895.3" y="118" class="sublabel">3.8 GiB/s</text>
+
+  <!-- Row 2: Plain SSE 101.7k -->
+  <text x="656" y="156" text-anchor="end" class="label">Plain SSE (22 chunks)</text>
+  <text x="656" y="168" text-anchor="end" class="sublabel">2 KiB · 64c · 73 MiB RSS</text>
+  <rect x="664" y="146" width="152.6" height="19" rx="3" fill="#2563eb"/>
+  <text x="822.6" y="160" class="val">102k</text>
+  <text x="855.6" y="160" class="sublabel">2.2M ch/s</text>
+
+  <!-- Row 3: PAIRED A/B — Zstd JSON @ 32c: Passthrough 99.4k vs Gzip Re-encode 57.2k -->
+  <text x="656" y="201" text-anchor="end" class="label">Zstd JSON (30.7 KiB, 32c)</text>
+  <text x="656" y="214" text-anchor="end" class="sublabel">Passthrough vs Gzip</text>
+  <rect x="664" y="188" width="149.1" height="13" rx="2.5" fill="#0d9488"/>
+  <text x="819.1" y="198" class="val-sm">99k</text>
+  <text x="844.1" y="198" class="sublabel">Passthrough (1.74×)</text>
+  <rect x="664" y="204" width="85.8" height="13" rx="2.5" fill="#f59e0b"/>
+  <text x="755.8" y="214" class="val-sm">57k</text>
+  <text x="780.8" y="214" class="sublabel">Gzip (+105% CPU)</text>
+
+  <!-- Row 4: Zstd SSE 22c flush 65.3k -->
+  <text x="656" y="250" text-anchor="end" class="label">Zstd SSE (22c flush)</text>
+  <text x="656" y="262" text-anchor="end" class="sublabel">31.8 KiB / 220Δ · 128c</text>
+  <rect x="664" y="240" width="97.9" height="19" rx="3" fill="#0f766e"/>
+  <text x="767.9" y="254" class="val">65k</text>
+  <text x="794.9" y="254" class="sublabel">2.0 GiB/s live scan</text>
+
+  <!-- Row 5: PAIRED A/B — 256 KiB Context @ 32c: Same 35.4k vs Byte-Range Rewrite 32.9k -->
+  <text x="656" y="299" text-anchor="end" class="label">256 KiB Body (32c)</text>
+  <text x="656" y="312" text-anchor="end" class="sublabel">Same vs Byte-Range</text>
+  <rect x="664" y="286" width="53.1" height="13" rx="2.5" fill="#94a3b8"/>
+  <text x="723.1" y="296" class="val-sm">35k</text>
+  <text x="748.1" y="296" class="sublabel">Passthrough (8.8 GiB/s)</text>
+  <rect x="664" y="302" width="49.3" height="13" rx="2.5" fill="#6366f1"/>
+  <text x="719.3" y="312" class="val-sm">33k</text>
+  <text x="744.3" y="312" class="sublabel">Model rewrite (8.2 GiB/s)</text>
+
+  <!-- Row 6: Zstd SSE 222c flush 20.8k peak -->
+  <text x="656" y="352" text-anchor="end" class="label">Zstd SSE (222c flush)</text>
+  <text x="656" y="364" text-anchor="end" class="sublabel">31.8 KiB · ~42B/ch · 16c</text>
+  <rect x="664" y="342" width="31.2" height="19" rx="3" fill="#ea580c"/>
+  <text x="701.2" y="356" class="val">21k</text>
+  <text x="728.2" y="356" class="sublabel">4.6M ch/s (10× chunks)</text>
+
+  <!-- Footer -->
+  <line x1="24" y1="422" x2="936" y2="422" class="divider"/>
+  <text x="24" y="442" class="foot">Env: Intel Core Ultra 9 275HX (24 cores, Linux WSL2) · Note: lower req/s on right reflects 16×–128× larger payloads or 10× finer chunks (see GiB/s &amp; ch/s)</text>
+</svg>

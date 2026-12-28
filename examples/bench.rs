@@ -9,7 +9,7 @@ use axum::serve::{Listener, ListenerExt};
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use serde_json::Value;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -24,7 +24,8 @@ const TOKENS_PER_REQ: u64 = 100;
 
 struct MockState {
     plain_sse_chunks: Vec<Bytes>,
-    large_sse_zstd: Bytes,
+    zstd_sse_chunks_22: Vec<Bytes>,
+    zstd_sse_chunks_222: Vec<Bytes>,
     large_json_zstd: Bytes,
     slow_stream_chunks_sent: AtomicU64,
     slow_stream_completed: AtomicU64,
@@ -140,6 +141,37 @@ fn build_realistic_sse_payload(num_deltas: usize) -> Vec<Bytes> {
     chunks
 }
 
+fn build_flushed_zstd_chunks(events: &[Bytes], batch_size: usize) -> Vec<Bytes> {
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < events.len() {
+        let end = if i == 0 || i + 1 == events.len() {
+            // Keep first (`response.created`) and last (`response.completed`) as distinct flushed chunks.
+            i + 1
+        } else {
+            (i + batch_size).min(events.len() - 1)
+        };
+        for ev in &events[i..end] {
+            encoder.write_all(ev).unwrap();
+        }
+        if end == events.len() {
+            let tail = encoder.finish().unwrap();
+            if !tail.is_empty() {
+                out.push(Bytes::from(tail));
+            }
+            break;
+        }
+        encoder.flush().unwrap();
+        let buf = encoder.get_mut();
+        if !buf.is_empty() {
+            out.push(Bytes::from(std::mem::take(buf)));
+        }
+        i = end;
+    }
+    out
+}
+
 fn build_large_json(segments: usize) -> Bytes {
     let mut text = String::with_capacity(segments * 96);
     for i in 0..segments {
@@ -157,7 +189,9 @@ async fn mock_responses(State(state): State<Arc<MockState>>, body: Bytes) -> Res
     // Peek only the prefix so the mock upstream itself does not burn CPU parsing 256 KiB bodies.
     let head = &body[..body.len().min(128)];
     let head_str = std::str::from_utf8(head).unwrap_or_default();
-    let model = if head_str.contains("\"zstd-sse\"") {
+    let model = if head_str.contains("\"zstd-sse-222\"") {
+        "zstd-sse-222"
+    } else if head_str.contains("\"zstd-sse\"") {
         "zstd-sse"
     } else if head_str.contains("\"zstd-json\"") {
         "zstd-json"
@@ -172,12 +206,26 @@ async fn mock_responses(State(state): State<Arc<MockState>>, body: Bytes) -> Res
     };
 
     match model {
-        "zstd-sse" => Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "text/event-stream")
-            .header(CONTENT_ENCODING, "zstd")
-            .body(Body::from(state.large_sse_zstd.clone()))
-            .unwrap(),
+        "zstd-sse" => {
+            let chunks = state.zstd_sse_chunks_22.clone();
+            let stream = stream::iter(chunks.into_iter().map(Ok::<Bytes, std::io::Error>));
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "text/event-stream")
+                .header(CONTENT_ENCODING, "zstd")
+                .body(Body::from_stream(stream))
+                .unwrap()
+        }
+        "zstd-sse-222" => {
+            let chunks = state.zstd_sse_chunks_222.clone();
+            let stream = stream::iter(chunks.into_iter().map(Ok::<Bytes, std::io::Error>));
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "text/event-stream")
+                .header(CONTENT_ENCODING, "zstd")
+                .body(Body::from_stream(stream))
+                .unwrap()
+        }
         "zstd-json" => Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/json")
@@ -328,6 +376,8 @@ providers:
           to: plain-sse
         - from: zstd-sse
           to: zstd-sse
+        - from: zstd-sse-222
+          to: zstd-sse-222
         - from: zstd-json
           to: zstd-json
         - from: slow-sse
@@ -607,8 +657,25 @@ async fn main() {
         large_sse_plain.extend_from_slice(c);
     }
     let large_sse_plain_len = large_sse_plain.len();
-    let large_sse_zstd =
-        Bytes::from(zstd::stream::encode_all(Cursor::new(&large_sse_plain), 3).unwrap());
+    // 22 flushed zstd chunks (created + 20 batches of 11 deltas + completed)
+    let zstd_sse_chunks_22 = build_flushed_zstd_chunks(&large_sse_chunks, 11);
+    // 222 flushed zstd chunks (1 zstd flush per SSE event — true per-delta streaming)
+    let zstd_sse_chunks_222 = build_flushed_zstd_chunks(&large_sse_chunks, 1);
+
+    // Sanity-verify both flushed streams decompress byte-for-byte back to `large_sse_plain`.
+    for (label, chunks) in [
+        ("zstd-sse-22", &zstd_sse_chunks_22),
+        ("zstd-sse-222", &zstd_sse_chunks_222),
+    ] {
+        let mut concat = Vec::new();
+        for c in chunks {
+            concat.extend_from_slice(c);
+        }
+        let decoded = zstd::stream::decode_all(Cursor::new(&concat)).expect(label);
+        assert_eq!(decoded, large_sse_plain, "{label} roundtrip mismatch");
+    }
+    let large_sse_zstd_len: usize = zstd_sse_chunks_22.iter().map(Bytes::len).sum();
+    let large_sse_zstd_222_len: usize = zstd_sse_chunks_222.iter().map(Bytes::len).sum();
 
     let large_json_plain = build_large_json(350);
     let large_json_plain_len = large_json_plain.len();
@@ -617,7 +684,8 @@ async fn main() {
 
     let mock_state = Arc::new(MockState {
         plain_sse_chunks,
-        large_sse_zstd: large_sse_zstd.clone(),
+        zstd_sse_chunks_22,
+        zstd_sse_chunks_222,
         large_json_zstd: large_json_zstd.clone(),
         slow_stream_chunks_sent: AtomicU64::new(0),
         slow_stream_completed: AtomicU64::new(0),
@@ -647,6 +715,14 @@ async fn main() {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(64);
+        let reqs: usize = std::env::var("BENCH_REQS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20_000);
+        let rounds: usize = std::env::var("BENCH_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
         let (body, ae, target, auth) = match mode.as_str() {
             "direct" => (
                 Bytes::from("{\"model\":\"plain-sse\",\"stream\":true,\"input\":\"bench\"}"),
@@ -666,6 +742,18 @@ async fn main() {
                 &proxy_url,
                 Some(auth_value.as_str()),
             ),
+            "zstd-sse-222" => (
+                Bytes::from("{\"model\":\"zstd-sse-222\",\"stream\":true,\"input\":\"bench\"}"),
+                Some("zstd"),
+                &proxy_url,
+                Some(auth_value.as_str()),
+            ),
+            "zstd-sse-222-direct" => (
+                Bytes::from("{\"model\":\"zstd-sse-222\",\"stream\":true,\"input\":\"bench\"}"),
+                Some("zstd"),
+                &direct_url,
+                None,
+            ),
             _ => (
                 Bytes::from("{\"model\":\"plain-sse\",\"stream\":true,\"input\":\"bench\"}"),
                 None,
@@ -673,12 +761,17 @@ async fn main() {
                 Some(auth_value.as_str()),
             ),
         };
-        for round in 1..=5 {
+        for round in 1..=rounds {
             let res =
-                bench_concurrent(&client, target, &body, ae, auth, conc, 20_000, proxy_pid).await;
+                bench_concurrent(&client, target, &body, ae, auth, conc, reqs, proxy_pid).await;
             println!(
-                "repro mode={mode} conc={conc} round={round} RPS={:.0} proxy_cpu={:.0}ms",
-                res.rps, res.proxy_cpu_ms
+                "repro mode={mode} conc={conc} round={round} RPS={:.0} ttft_p50={:.3}ms ttft_p99={:.3}ms total_p50={:.3}ms total_p99={:.3}ms proxy_cpu={:.0}ms",
+                res.rps,
+                percentile(&res.ttfts_ms, 0.50),
+                percentile(&res.ttfts_ms, 0.99),
+                percentile(&res.totals_ms, 0.50),
+                percentile(&res.totals_ms, 0.99),
+                res.proxy_cpu_ms
             );
         }
         return;
@@ -687,10 +780,11 @@ async fn main() {
     println!("================================================================");
     println!("MyProxyApi Release Benchmark (pid={proxy_pid})");
     println!(
-        "Payloads: plain-sse={} B (22 chunks), zstd-sse={} B raw -> {} B zstd, zstd-json={} B raw -> {} B zstd",
+        "Payloads: plain-sse={} B (22 chunks), zstd-sse={} B raw -> {} B (22 flushed chunks) / {} B (222 per-event flushed chunks), zstd-json={} B raw -> {} B zstd",
         plain_sse_bytes,
         large_sse_plain_len,
-        large_sse_zstd.len(),
+        large_sse_zstd_len,
+        large_sse_zstd_222_len,
         large_json_plain_len,
         large_json_zstd.len()
     );
@@ -795,9 +889,9 @@ async fn main() {
     )
     .await;
     println!(
-        "[3A] Zstd SSE (~{:.1} KiB raw / {} B zstd, 32 concurrency, 2,000 reqs)",
+        "[3A] Zstd SSE (~{:.1} KiB raw / {} B in 22 flushed chunks, 32 concurrency, 2,000 reqs)",
         large_sse_plain_len as f64 / 1024.0,
-        large_sse_zstd.len()
+        large_sse_zstd_len
     );
     println!(
         "    Passthrough (CE={:?}): RPS={:6.0} | wire={:5.2} MiB | TTFT p50={:.2} ms p99={:.2} ms | Proxy CPU={:5.0} ms",

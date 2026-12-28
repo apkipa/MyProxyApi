@@ -20,24 +20,24 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use futures_util::future::{AbortHandle, Abortable};
 use futures_util::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::error::Error as StdError;
+use std::future::Future;
 use std::io::{Cursor, Error as IoError, ErrorKind};
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, BufReader, ReadBuf};
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
-use tokio_util::io::StreamReader;
+use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::task::AbortOnDropHandle;
 
 pub(crate) const MAX_DECODED_ERROR_BYTES: usize = 16 * 1024 * 1024;
@@ -851,7 +851,8 @@ async fn proxy_inner(
                 let output_timeout =
                     Duration::from_secs(provider.timeout_seconds).saturating_sub(started.elapsed());
                 let idle_timeout = Duration::from_secs(provider.timeout_seconds);
-                let (initial_chunks, first_output_timeout) = if endpoint == ProxyEndpoint::Responses
+                let (initial_chunks, first_output_timeout, preflight_decoder) = if endpoint
+                    == ProxyEndpoint::Responses
                     && stream_requested
                     && config.responses.retry_before_output
                 {
@@ -860,12 +861,14 @@ async fn proxy_inner(
                         StreamPreflight::Ready {
                             chunks,
                             output_started,
+                            decoder,
                         } => (
                             chunks,
                             (!output_started).then(|| {
                                 Duration::from_secs(provider.timeout_seconds)
                                     .saturating_sub(started.elapsed())
                             }),
+                            decoder,
                         ),
                         StreamPreflight::Failed {
                             chunks,
@@ -901,6 +904,7 @@ async fn proxy_inner(
                                 return stream_response(
                                     upstream,
                                     chunks,
+                                    None,
                                     state.clone(),
                                     candidate.provider_index,
                                     provider_attempt,
@@ -970,13 +974,14 @@ async fn proxy_inner(
                         }
                     }
                 } else if endpoint == ProxyEndpoint::Responses {
-                    (Vec::new(), Some(output_timeout))
+                    (Vec::new(), Some(output_timeout), None)
                 } else {
-                    (Vec::new(), None)
+                    (Vec::new(), None, None)
                 };
                 return stream_response(
                     upstream,
                     initial_chunks,
+                    preflight_decoder,
                     state.clone(),
                     candidate.provider_index,
                     provider_attempt,
@@ -1335,10 +1340,19 @@ async fn apply_attempt_failure(
     }
 }
 
+struct PreflightDecoderState {
+    encoded_writer: ChunkQueueWriter,
+    reader: BoxAsyncRead,
+    buffer: BytesMut,
+    decoded_chunks: Vec<Bytes>,
+    upstream_ended: bool,
+}
+
 enum StreamPreflight {
     Ready {
         chunks: Vec<Bytes>,
         output_started: bool,
+        decoder: Option<PreflightDecoderState>,
     },
     Failed {
         chunks: Vec<Bytes>,
@@ -1384,6 +1398,7 @@ fn finalize_preflight_eof(
     scanner: &mut BootstrapSseScanner,
     chunks: Vec<Bytes>,
     observed: BytesMut,
+    decoder: Option<PreflightDecoderState>,
 ) -> StreamPreflight {
     match scanner
         .finish()
@@ -1392,6 +1407,7 @@ fn finalize_preflight_eof(
         Some(Ok(())) => StreamPreflight::Ready {
             chunks,
             output_started: true,
+            decoder,
         },
         Some(Err(error)) => StreamPreflight::Failed {
             chunks,
@@ -1405,6 +1421,22 @@ fn finalize_preflight_eof(
             "premature_eof",
             "上游 SSE 在首次实际输出前结束".to_owned(),
         ),
+    }
+}
+
+fn poll_one_decoded(
+    reader: &mut BoxAsyncRead,
+    buffer: &mut BytesMut,
+) -> Result<Option<Bytes>, String> {
+    if buffer.capacity() == 0 {
+        buffer.reserve(16 * 1024);
+    }
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let fut = std::pin::pin!(reader.read_buf(buffer));
+    match fut.poll(&mut cx) {
+        Poll::Ready(Ok(0)) | Poll::Pending => Ok(None),
+        Poll::Ready(Ok(_)) => Ok(Some(buffer.split().freeze())),
+        Poll::Ready(Err(error)) => Err(compact_error(&error.to_string())),
     }
 }
 
@@ -1442,6 +1474,7 @@ async fn preflight_response(
                             return StreamPreflight::Ready {
                                 chunks,
                                 output_started,
+                                decoder: None,
                             };
                         }
                         Some(Err(error)) => {
@@ -1455,7 +1488,7 @@ async fn preflight_response(
                         None => {}
                     }
                 }
-                Ok(None) => return finalize_preflight_eof(&mut scanner, chunks, observed),
+                Ok(None) => return finalize_preflight_eof(&mut scanner, chunks, observed, None),
                 Err(error) => {
                     let kind = if error.is_timeout() {
                         "timeout"
@@ -1473,62 +1506,18 @@ async fn preflight_response(
         }
     }
 
-    let (encoded_sender, encoded_receiver) = mpsc::unbounded_channel::<Result<Bytes, IoError>>();
-    let (decoded_sender, mut decoded_receiver) = mpsc::channel::<Result<Bytes, String>>(8);
-    let codings = content_codings.to_vec();
-    let decode_task = AbortOnDropHandle::new(tokio::spawn(async move {
-        let stream = UnboundedReceiverStream::new(encoded_receiver);
-        let reader = StreamReader::new(stream);
-        let mut reader = decoded_reader(reader, &codings);
-        let mut buffer = BytesMut::with_capacity(16 * 1024);
-        loop {
-            if buffer.capacity() == 0 {
-                buffer.reserve(16 * 1024);
-            }
-            match reader.read_buf(&mut buffer).await {
-                Ok(0) => break,
-                Ok(_) => {
-                    if decoded_sender
-                        .send(Ok(buffer.split().freeze()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Err(error) => {
-                    let _ = decoded_sender
-                        .send(Err(compact_error(&error.to_string())))
-                        .await;
-                    break;
-                }
-            }
-        }
-    }));
-    let mut encoded_sender = Some(encoded_sender);
-    let mut upstream_ended = false;
+    // Drive incremental decoding inline without spawning a throwaway task; hand off the
+    // initialized decoder and already-decoded prefix straight to `stream_response` on Ready.
+    let (encoded_writer, encoded_reader) = chunk_queue(usize::MAX);
+    let mut reader = decoded_buf_reader(encoded_reader, content_codings);
+    let mut buffer = BytesMut::with_capacity(16 * 1024);
+    let mut decoded_chunks = Vec::new();
     let mut encoded_bytes = 0usize;
 
     loop {
-        enum Next {
-            Upstream(Result<Option<Bytes>, reqwest::Error>),
-            Decoded(Option<Result<Bytes, String>>),
-        }
-        let next = match tokio::time::timeout_at(deadline, async {
-            if upstream_ended {
-                Next::Decoded(decoded_receiver.recv().await)
-            } else {
-                tokio::select! {
-                    item = upstream.chunk() => Next::Upstream(item),
-                    item = decoded_receiver.recv() => Next::Decoded(item),
-                }
-            }
-        })
-        .await
-        {
-            Ok(next) => next,
+        let item = match tokio::time::timeout_at(deadline, upstream.chunk()).await {
+            Ok(item) => item,
             Err(_) => {
-                decode_task.abort();
                 return preflight_failed(
                     chunks,
                     observed,
@@ -1537,36 +1526,125 @@ async fn preflight_response(
                 );
             }
         };
-        match next {
-            Next::Upstream(Ok(Some(chunk))) => {
+        match item {
+            Ok(Some(chunk)) => {
                 encoded_bytes = encoded_bytes.saturating_add(chunk.len());
                 chunks.push(chunk.clone());
+                if !chunk.is_empty() {
+                    let _ = encoded_writer.try_push(Ok(chunk));
+                }
+                loop {
+                    match poll_one_decoded(&mut reader, &mut buffer) {
+                        Ok(Some(decoded)) => {
+                            let decision = inspect_preflight_chunk(
+                                &mut scanner,
+                                &mut observed,
+                                &decoded,
+                                LIMIT,
+                            );
+                            decoded_chunks.push(decoded);
+                            match decision {
+                                Some(Ok(output_started)) => {
+                                    encoded_writer.set_capacity(8);
+                                    return StreamPreflight::Ready {
+                                        chunks,
+                                        output_started,
+                                        decoder: Some(PreflightDecoderState {
+                                            encoded_writer,
+                                            reader,
+                                            buffer,
+                                            decoded_chunks,
+                                            upstream_ended: false,
+                                        }),
+                                    };
+                                }
+                                Some(Err(error)) => {
+                                    return StreamPreflight::Failed {
+                                        chunks,
+                                        observed: observed.freeze(),
+                                        kind: "response",
+                                        error,
+                                    };
+                                }
+                                None => {}
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(message) => return preflight_failed(chunks, observed, "body", message),
+                    }
+                }
                 if encoded_bytes > LIMIT {
-                    decode_task.abort();
+                    encoded_writer.set_capacity(8);
                     return StreamPreflight::Ready {
                         chunks,
                         output_started: false,
+                        decoder: Some(PreflightDecoderState {
+                            encoded_writer,
+                            reader,
+                            buffer,
+                            decoded_chunks,
+                            upstream_ended: false,
+                        }),
                     };
                 }
-                if encoded_sender
-                    .as_ref()
-                    .is_none_or(|sender| sender.send(Ok(chunk)).is_err())
-                {
-                    decode_task.abort();
-                    return preflight_failed(
-                        chunks,
-                        observed,
-                        "body",
-                        "上游响应解码任务提前结束".to_owned(),
-                    );
+            }
+            Ok(None) => {
+                encoded_writer.close();
+                loop {
+                    match poll_one_decoded(&mut reader, &mut buffer) {
+                        Ok(Some(decoded)) => {
+                            let decision = inspect_preflight_chunk(
+                                &mut scanner,
+                                &mut observed,
+                                &decoded,
+                                LIMIT,
+                            );
+                            decoded_chunks.push(decoded);
+                            match decision {
+                                Some(Ok(output_started)) => {
+                                    encoded_writer.set_capacity(8);
+                                    return StreamPreflight::Ready {
+                                        chunks,
+                                        output_started,
+                                        decoder: Some(PreflightDecoderState {
+                                            encoded_writer,
+                                            reader,
+                                            buffer,
+                                            decoded_chunks,
+                                            upstream_ended: true,
+                                        }),
+                                    };
+                                }
+                                Some(Err(error)) => {
+                                    return StreamPreflight::Failed {
+                                        chunks,
+                                        observed: observed.freeze(),
+                                        kind: "response",
+                                        error,
+                                    };
+                                }
+                                None => {}
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(message) => return preflight_failed(chunks, observed, "body", message),
+                    }
                 }
+                encoded_writer.set_capacity(8);
+                return finalize_preflight_eof(
+                    &mut scanner,
+                    chunks,
+                    observed,
+                    Some(PreflightDecoderState {
+                        encoded_writer,
+                        reader,
+                        buffer,
+                        decoded_chunks,
+                        upstream_ended: true,
+                    }),
+                );
             }
-            Next::Upstream(Ok(None)) => {
-                upstream_ended = true;
-                encoded_sender.take();
-            }
-            Next::Upstream(Err(error)) => {
-                decode_task.abort();
+            Err(error) => {
                 let kind = if error.is_timeout() {
                     "timeout"
                 } else {
@@ -1574,30 +1652,6 @@ async fn preflight_response(
                 };
                 return preflight_failed(chunks, observed, kind, compact_error(&error.to_string()));
             }
-            Next::Decoded(Some(Ok(chunk))) => {
-                if let Some(decision) =
-                    inspect_preflight_chunk(&mut scanner, &mut observed, &chunk, LIMIT)
-                {
-                    decode_task.abort();
-                    return match decision {
-                        Ok(output_started) => StreamPreflight::Ready {
-                            chunks,
-                            output_started,
-                        },
-                        Err(error) => StreamPreflight::Failed {
-                            chunks,
-                            observed: observed.freeze(),
-                            kind: "response",
-                            error,
-                        },
-                    };
-                }
-            }
-            Next::Decoded(Some(Err(message))) => {
-                decode_task.abort();
-                return preflight_failed(chunks, observed, "body", message);
-            }
-            Next::Decoded(None) => return finalize_preflight_eof(&mut scanner, chunks, observed),
         }
     }
 }
@@ -2118,6 +2172,7 @@ where
 fn stream_response(
     upstream: reqwest::Response,
     initial_chunks: Vec<Bytes>,
+    preflight_decoder: Option<PreflightDecoderState>,
     state: AppState,
     provider_index: usize,
     provider_attempt: u32,
@@ -2144,8 +2199,27 @@ fn stream_response(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.contains("text/event-stream"));
     let response_content_type = header_content_type(upstream.headers());
-    let mut stream = stream::iter(initial_chunks.into_iter().map(Ok::<Bytes, reqwest::Error>))
-        .chain(upstream.bytes_stream());
+    let (stream_initial_chunks, passthrough_initial_chunks) = if preflight_decoder.is_some() {
+        (Vec::new(), initial_chunks)
+    } else {
+        (initial_chunks, Vec::new())
+    };
+    let mut stream = stream::iter(
+        stream_initial_chunks
+            .into_iter()
+            .map(Ok::<Bytes, reqwest::Error>),
+    )
+    .chain(upstream.bytes_stream());
+    // Intentional 3-task streaming boundary:
+    //   upstream hyper H1 client (`body::chan`) -> `stream_response` -> downstream hyper H1 server (`mpsc(8)`).
+    // Keeping `stream_response` as a spawned async task preserves clear timeout, error attribution,
+    // and RAII cancellation semantics without hand-rolling a `Pin + Poll` `http_body::Body` state
+    // machine, and avoids artificial batching delay on live SSE tokens.
+    // Measured trade-off (see `docs/BENCHMARK.md`): under synthetic zero-gap tiny-chunk loopback
+    // bursts (e.g. 222 x ~42B flushed zstd chunks once concurrency exceeds core count), task handoffs
+    // make downstream `poll_frame` return `Poll::Pending` after single chunks, preventing hyper's
+    // opportunistic `WriteBuf` coalescing (`MAX_BUF_LIST_BUFFERS = 16`) and driving `writev` toward
+    // ~1 syscall/chunk. In production LLM streams, tokens arrive tens of ms apart and flush 1-by-1 anyway.
     let (sender, receiver) = mpsc::channel::<Result<Bytes, IoError>>(8);
     let response_provider_id = snapshot.config.providers[provider_index].id.clone();
     let first_output_deadline =
@@ -2298,14 +2372,33 @@ fn stream_response(
                 }
                 capture.finish(elapsed_ms(started))
             } else {
-                let (encoded_sender, encoded_receiver) = mpsc::channel::<Result<Bytes, IoError>>(8);
+                let (encoded_writer, decode_reader, decode_buffer, preflight_decoded, preflight_eof) =
+                    if let Some(preflight) = preflight_decoder {
+                        (
+                            preflight.encoded_writer,
+                            preflight.reader,
+                            preflight.buffer,
+                            preflight.decoded_chunks,
+                            preflight.upstream_ended,
+                        )
+                    } else {
+                        let (writer, reader) = chunk_queue(8);
+                        (
+                            writer,
+                            decoded_buf_reader(reader, &content_codings),
+                            BytesMut::with_capacity(16 * 1024),
+                            Vec::new(),
+                            false,
+                        )
+                    };
                 let decoded_output = (!preserve_content_encoding).then(|| sender.clone());
                 let decoded_trace = stream_trace
                     .as_ref()
                     .map(|_| StreamChunkCollector::new(is_sse));
                 let mut decode_future = Box::pin(decode_response_stream(
-                    encoded_receiver,
-                    content_codings,
+                    decode_reader,
+                    decode_buffer,
+                    preflight_decoded,
                     decoded_output,
                     is_sse,
                     &mut record,
@@ -2322,6 +2415,42 @@ fn stream_response(
                 let idle_sleep = tokio::time::sleep_until(last_activity + idle_timeout);
                 tokio::pin!(idle_sleep);
 
+                if preserve_content_encoding && !passthrough_initial_chunks.is_empty() {
+                    let preflight_at_ms = elapsed_ms(started);
+                    for chunk in passthrough_initial_chunks {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        let chunk_bytes = chunk.len();
+                        let sent = send_body_with_timeout(&sender, Ok(chunk), idle_timeout).await;
+                        if sent {
+                            downstream_output_started = true;
+                            if let Some(trace) = stream_trace.as_mut() {
+                                trace.chunks.record(
+                                    "upstream_encoded",
+                                    preflight_at_ms,
+                                    chunk_bytes,
+                                    &[],
+                                    "sent",
+                                );
+                            }
+                        } else {
+                            if let Some(trace) = stream_trace.as_mut() {
+                                trace.chunks.record(
+                                    "upstream_encoded",
+                                    preflight_at_ms,
+                                    chunk_bytes,
+                                    &[],
+                                    "closed",
+                                );
+                            }
+                            client_closed = true;
+                            break;
+                        }
+                    }
+                }
+
+                if !client_closed && !preflight_eof {
                 loop {
                     let item = loop {
                         tokio::select! {
@@ -2352,7 +2481,7 @@ fn stream_response(
                         Err(()) => {
                             let message = "上游响应流静默超时".to_owned();
                             failure = Some(("timeout", message.clone()));
-                            let _ = encoded_sender.try_send(Err(IoError::other(message)));
+                            let _ = encoded_writer.try_push(Err(IoError::other(message)));
                             break;
                         }
                     };
@@ -2380,9 +2509,9 @@ fn stream_response(
                                 .as_millis()
                                 .min(u128::from(u64::MAX))
                                 as u64;
-                            match encoded_sender.try_send(Ok(chunk.clone())) {
+                            match encoded_writer.try_push(Ok(chunk.clone())) {
                                 Ok(()) => {}
-                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                Err(ChunkPushError::Closed) => {
                                     if let Some(trace) = stream_trace.as_mut() {
                                         trace.chunks.record(
                                             "upstream_encoded",
@@ -2395,22 +2524,34 @@ fn stream_response(
                                     decoder_stopped = true;
                                     break;
                                 }
-                                Err(mpsc::error::TrySendError::Full(item)) => {
-                                    let send = encoded_sender.send(item);
-                                    tokio::pin!(send);
-                                    let sent = tokio::time::timeout(idle_timeout, async {
-                                        tokio::select! {
-                                            outcome = &mut decode_future => {
-                                                early_decode_outcome = Some(outcome);
-                                                None
+                                Err(ChunkPushError::Full(item)) => {
+                                    let mut pending_item = Some(item);
+                                    let sent = tokio::time::timeout(
+                                        idle_timeout,
+                                        std::future::poll_fn(|cx| {
+                                            if let Poll::Ready(outcome) =
+                                                decode_future.as_mut().poll(cx)
+                                            {
+                                                return Poll::Ready(Ok(Some(outcome)));
                                             }
-                                            result = &mut send => Some(result),
-                                        }
-                                    })
+                                            if let Some(item) = pending_item.take() {
+                                                match encoded_writer.try_push(item) {
+                                                    Ok(()) => return Poll::Ready(Ok(None)),
+                                                    Err(ChunkPushError::Closed) => {
+                                                        return Poll::Ready(Err(()));
+                                                    }
+                                                    Err(ChunkPushError::Full(returned)) => {
+                                                        pending_item = Some(returned);
+                                                    }
+                                                }
+                                            }
+                                            Poll::Pending
+                                        }),
+                                    )
                                     .await;
                                     match sent {
-                                        Ok(Some(Ok(()))) => {}
-                                        Ok(Some(Err(_))) => {
+                                        Ok(Ok(None)) => {}
+                                        Ok(Err(())) => {
                                             if let Some(trace) = stream_trace.as_mut() {
                                                 trace.chunks.record(
                                                     "upstream_encoded",
@@ -2423,7 +2564,10 @@ fn stream_response(
                                             decoder_stopped = true;
                                             break;
                                         }
-                                        Ok(None) => break,
+                                        Ok(Ok(Some(outcome))) => {
+                                            early_decode_outcome = Some(outcome);
+                                            break;
+                                        }
                                         Err(_) => {
                                             if let Some(trace) = stream_trace.as_mut() {
                                                 trace.chunks.record(
@@ -2481,13 +2625,13 @@ fn stream_response(
                             };
                             let message = compact_error(&error.to_string());
                             failure = Some((kind, message.clone()));
-                            let _ = encoded_sender
-                                .try_send(Err(IoError::other(message.clone())));
+                            let _ = encoded_writer.try_push(Err(IoError::other(message.clone())));
                             break;
                         }
                     }
                 }
-                drop(encoded_sender);
+                }
+                drop(encoded_writer);
 
                 let decode_outcome = match early_decode_outcome {
                     Some(outcome) => outcome,
@@ -2787,8 +2931,9 @@ impl StreamSuccessCommitter<'_> {
 
 #[allow(clippy::too_many_arguments)]
 async fn decode_response_stream(
-    receiver: mpsc::Receiver<Result<Bytes, IoError>>,
-    content_codings: Vec<ContentCoding>,
+    mut reader: BoxAsyncRead,
+    mut buffer: BytesMut,
+    initial_decoded: Vec<Bytes>,
     mut output: Option<mpsc::Sender<Result<Bytes, IoError>>>,
     is_sse: bool,
     record: &mut TrackedRequest,
@@ -2799,17 +2944,53 @@ async fn decode_response_stream(
     first_output_deadline: Option<tokio::time::Instant>,
     downstream_timeout: Duration,
 ) -> DecodedStreamOutcome {
-    let stream = ReceiverStream::new(receiver);
-    let reader = StreamReader::new(stream);
-    let mut reader = decoded_reader(reader, &content_codings);
     let mut capture = UsageCapture::new(is_sse);
-    let mut buffer = BytesMut::with_capacity(16 * 1024);
     let mut client_closed = false;
     let mut downstream_output_started = false;
     let mut downstream_error_sent = false;
     let mut failure = None;
 
-    loop {
+    for chunk in initial_decoded {
+        if chunk.is_empty() {
+            continue;
+        }
+        let chunk_at_ms = elapsed_ms(started);
+        capture.push(&chunk, chunk_at_ms);
+        if let Some(terminal) = capture.terminal_snapshot() {
+            success_committer
+                .commit_if_needed(record, &terminal, started)
+                .await;
+        }
+        if let (Some(debug), Some(index)) = (record.debug_capture.as_mut(), debug_response_index) {
+            debug.append_bytes(index, &chunk);
+        }
+        if let Some(sender) = output.as_mut() {
+            let sent = forward_chunk_to_downstream(
+                sender,
+                chunk,
+                downstream_timeout,
+                stream_trace.as_mut(),
+                "decoded_to_downstream",
+                chunk_at_ms,
+                &mut downstream_output_started,
+            )
+            .await;
+            if !sent {
+                client_closed = true;
+                break;
+            }
+        } else if let Some(trace) = stream_trace.as_mut() {
+            trace.record(
+                "decoded_observation",
+                chunk_at_ms,
+                chunk.len(),
+                &chunk,
+                "encoded_passthrough",
+            );
+        }
+    }
+
+    while !client_closed {
         if buffer.capacity() == 0 {
             buffer.reserve(16 * 1024);
         }
@@ -3199,6 +3380,171 @@ fn strip_content_encoding_headers(headers: &mut HeaderMap) {
 
 pub(crate) type BoxAsyncRead = Box<dyn AsyncRead + Send + Unpin>;
 
+struct ChunkQueueState {
+    queue: VecDeque<Result<Bytes, IoError>>,
+    capacity: usize,
+    writer_closed: bool,
+    reader_closed: bool,
+}
+
+enum ChunkPushError {
+    Full(Result<Bytes, IoError>),
+    Closed,
+}
+
+struct ChunkQueueWriter {
+    shared: Arc<StdMutex<ChunkQueueState>>,
+}
+
+struct ChunkQueueReader {
+    shared: Arc<StdMutex<ChunkQueueState>>,
+    current: Bytes,
+}
+
+fn chunk_queue(capacity: usize) -> (ChunkQueueWriter, ChunkQueueReader) {
+    let shared = Arc::new(StdMutex::new(ChunkQueueState {
+        queue: VecDeque::with_capacity(capacity.min(16)),
+        capacity,
+        writer_closed: false,
+        reader_closed: false,
+    }));
+    (
+        ChunkQueueWriter {
+            shared: Arc::clone(&shared),
+        },
+        ChunkQueueReader {
+            shared,
+            current: Bytes::new(),
+        },
+    )
+}
+
+impl ChunkQueueWriter {
+    fn try_push(&self, item: Result<Bytes, IoError>) -> Result<(), ChunkPushError> {
+        let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if state.reader_closed {
+            return Err(ChunkPushError::Closed);
+        }
+        if state.queue.len() >= state.capacity {
+            return Err(ChunkPushError::Full(item));
+        }
+        state.queue.push_back(item);
+        Ok(())
+    }
+
+    fn set_capacity(&self, capacity: usize) {
+        let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        state.capacity = capacity;
+    }
+
+    fn close(&self) {
+        let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        state.writer_closed = true;
+    }
+}
+
+impl Drop for ChunkQueueWriter {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        state.writer_closed = true;
+    }
+}
+
+impl Drop for ChunkQueueReader {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        state.reader_closed = true;
+        state.queue.clear();
+    }
+}
+
+impl AsyncBufRead for ChunkQueueReader {
+    fn poll_fill_buf(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<&[u8], IoError>> {
+        let this = self.get_mut();
+        if !this.current.is_empty() {
+            return Poll::Ready(Ok(&this.current));
+        }
+        let mut state = this.shared.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(item) = state.queue.pop_front() {
+            match item {
+                Ok(chunk) if chunk.is_empty() => continue,
+                Ok(chunk) => {
+                    this.current = chunk;
+                    return Poll::Ready(Ok(&this.current));
+                }
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+        }
+        if state.writer_closed {
+            Poll::Ready(Ok(&[]))
+        } else {
+            Poll::Pending
+        }
+    }
+
+    fn consume(self: Pin<&mut Self>, amt: usize) {
+        self.get_mut().current.advance(amt);
+    }
+}
+
+impl AsyncRead for ChunkQueueReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<Result<(), IoError>> {
+        let available = match self.as_mut().poll_fill_buf(cx) {
+            Poll::Ready(Ok(slice)) => slice,
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Pending => return Poll::Pending,
+        };
+        let to_copy = available.len().min(buf.remaining());
+        buf.put_slice(&available[..to_copy]);
+        self.consume(to_copy);
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn wrap_single_decoder<R>(reader: R, coding: ContentCoding) -> BoxAsyncRead
+where
+    R: AsyncBufRead + Send + Unpin + 'static,
+{
+    match coding {
+        ContentCoding::Gzip => {
+            let mut decoder = GzipDecoder::new(reader);
+            decoder.multiple_members(true);
+            Box::new(decoder)
+        }
+        ContentCoding::Deflate => {
+            let mut decoder = ZlibDecoder::new(reader);
+            decoder.multiple_members(true);
+            Box::new(decoder)
+        }
+        ContentCoding::Brotli => Box::new(BrotliDecoder::new(reader)),
+        ContentCoding::Zstd => {
+            let mut decoder = ZstdDecoder::new(reader);
+            decoder.multiple_members(true);
+            Box::new(decoder)
+        }
+    }
+}
+
+fn decoded_buf_reader<R>(reader: R, codings: &[ContentCoding]) -> BoxAsyncRead
+where
+    R: AsyncBufRead + Send + Unpin + 'static,
+{
+    let mut iter = codings.iter().rev();
+    let Some(first) = iter.next() else {
+        return Box::new(reader);
+    };
+    let mut out = wrap_single_decoder(reader, *first);
+    for coding in iter {
+        let buffered = BufReader::with_capacity(32 * 1024, out);
+        out = wrap_single_decoder(buffered, *coding);
+    }
+    out
+}
+
 pub(crate) fn decoded_reader<R>(reader: R, codings: &[ContentCoding]) -> BoxAsyncRead
 where
     R: AsyncRead + Send + Unpin + 'static,
@@ -3206,24 +3552,7 @@ where
     let mut reader: BoxAsyncRead = Box::new(reader);
     for coding in codings.iter().rev() {
         let buffered = BufReader::with_capacity(32 * 1024, reader);
-        reader = match coding {
-            ContentCoding::Gzip => {
-                let mut decoder = GzipDecoder::new(buffered);
-                decoder.multiple_members(true);
-                Box::new(decoder)
-            }
-            ContentCoding::Deflate => {
-                let mut decoder = ZlibDecoder::new(buffered);
-                decoder.multiple_members(true);
-                Box::new(decoder)
-            }
-            ContentCoding::Brotli => Box::new(BrotliDecoder::new(buffered)),
-            ContentCoding::Zstd => {
-                let mut decoder = ZstdDecoder::new(buffered);
-                decoder.multiple_members(true);
-                Box::new(decoder)
-            }
-        };
+        reader = wrap_single_decoder(buffered, *coding);
     }
     reader
 }
@@ -5138,5 +5467,148 @@ mod tests {
             "idle timeout fired at unexpected delay: {waited:?}"
         );
         producer.abort();
+    }
+
+    #[tokio::test]
+    async fn flushed_zstd_sse_preflight_handoff_preserves_usage_and_propagates_truncation() {
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let events: [&[u8]; 5] = [
+            b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_handoff\"}}\n\n",
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"chunk-1\"}\n\n",
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"chunk-2\"}\n\n",
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"chunk-3\"}\n\n",
+            b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_handoff\",\"usage\":{\"input_tokens\":11,\"output_tokens\":22,\"total_tokens\":33}}}\n\n",
+        ];
+        let mut expected_plain = Vec::new();
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        let mut zstd_chunks = Vec::new();
+        for (idx, ev) in events.iter().enumerate() {
+            expected_plain.extend_from_slice(ev);
+            encoder.write_all(ev).unwrap();
+            if idx + 1 == events.len() {
+                let tail = encoder.finish().unwrap();
+                zstd_chunks.push(tail);
+                break;
+            }
+            encoder.flush().unwrap();
+            zstd_chunks.push(std::mem::take(encoder.get_mut()));
+        }
+
+        // Spawn a chunked HTTP/1.1 mock serving 3 sequential requests:
+        // req 1: complete 5-chunk flushed zstd SSE (passthrough)
+        // req 2: complete 5-chunk flushed zstd SSE (decoded)
+        // req 3: truncated after chunk 2 (no `0\r\n\r\n` terminator -> mid-stream EOF)
+        let chunks_for_server = zstd_chunks.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+            for req_idx in 0..3usize {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: zstd\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(header.as_bytes()).await;
+                let send_count = if req_idx == 2 {
+                    2
+                } else {
+                    chunks_for_server.len()
+                };
+                for chunk in &chunks_for_server[..send_count] {
+                    let frame = format!("{:x}\r\n", chunk.len());
+                    let _ = stream.write_all(frame.as_bytes()).await;
+                    let _ = stream.write_all(chunk).await;
+                    let _ = stream.write_all(b"\r\n").await;
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if req_idx != 2 {
+                    let _ = stream.write_all(b"0\r\n\r\n").await;
+                    let _ = stream.flush().await;
+                }
+            }
+        }));
+
+        let config = AppConfig {
+            api_keys: vec!["sk-client".to_owned()],
+            providers: vec![test_provider("p1", format!("http://{addr}/v1"), 100, 2)],
+            responses: crate::config::ResponsesConfig {
+                retry_before_output: true,
+                ..Default::default()
+            },
+            ..AppConfig::default()
+        };
+        let state = build_test_state(config).await;
+
+        // 1. Passthrough mode (`Accept-Encoding: zstd`) with preflight decoder handoff.
+        let mut h1 = HeaderMap::new();
+        h1.insert(AUTHORIZATION, HeaderValue::from_static("Bearer sk-client"));
+        h1.insert(ACCEPT_ENCODING, HeaderValue::from_static("zstd"));
+        let resp1 = responses(
+            State(state.clone()),
+            OriginalUri("/v1/responses".parse().unwrap()),
+            h1,
+            Body::from("{\"model\":\"gpt-5\",\"stream\":true,\"input\":\"handoff-1\"}"),
+        )
+        .await;
+        assert_eq!(resp1.status(), StatusCode::OK);
+        assert_eq!(resp1.headers().get(CONTENT_ENCODING).unwrap(), "zstd");
+        let raw_zstd = to_bytes(resp1.into_body(), 1024 * 1024).await.unwrap();
+        let decoded1 = zstd::stream::decode_all(Cursor::new(&raw_zstd)).unwrap();
+        assert_eq!(decoded1, expected_plain);
+        wait_for_in_flight_zero(&state.runtime).await;
+
+        // 2. Decoded mode (`Accept-Encoding: identity`) with preflight decoder handoff.
+        let mut h2 = HeaderMap::new();
+        h2.insert(AUTHORIZATION, HeaderValue::from_static("Bearer sk-client"));
+        h2.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        let resp2 = responses(
+            State(state.clone()),
+            OriginalUri("/v1/responses".parse().unwrap()),
+            h2,
+            Body::from("{\"model\":\"gpt-5\",\"stream\":true,\"input\":\"handoff-2\"}"),
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert!(resp2.headers().get(CONTENT_ENCODING).is_none());
+        let plain2 = to_bytes(resp2.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(plain2.as_ref(), expected_plain.as_slice());
+        wait_for_in_flight_zero(&state.runtime).await;
+
+        let snap = state.runtime.snapshot().await;
+        assert_eq!(snap.providers["p1"].successes, 2);
+        assert_eq!(snap.gateway.total_tokens, 66);
+
+        // 3. Truncated mid-stream after preflight succeeded -> downstream must observe error frame.
+        let mut h3 = HeaderMap::new();
+        h3.insert(AUTHORIZATION, HeaderValue::from_static("Bearer sk-client"));
+        h3.insert(ACCEPT_ENCODING, HeaderValue::from_static("zstd"));
+        let resp3 = responses(
+            State(state.clone()),
+            OriginalUri("/v1/responses".parse().unwrap()),
+            h3,
+            Body::from("{\"model\":\"gpt-5\",\"stream\":true,\"input\":\"handoff-3\"}"),
+        )
+        .await;
+        assert_eq!(resp3.status(), StatusCode::OK);
+        let mut body3 = resp3.into_body();
+        let mut saw_error = false;
+        while let Some(frame) = body3.frame().await {
+            if frame.is_err() {
+                saw_error = true;
+                break;
+            }
+        }
+        assert!(
+            saw_error,
+            "mid-stream truncation after preflight handoff must signal downstream error"
+        );
+        wait_for_in_flight_zero(&state.runtime).await;
+        let snap_after = state.runtime.snapshot().await;
+        assert_eq!(snap_after.providers["p1"].failures, 1);
     }
 }
