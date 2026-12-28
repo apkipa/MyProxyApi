@@ -693,11 +693,10 @@ pub fn save_raw_atomic(path: &Path, content: &str) -> ConfigResult<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());
-    // TODO(durability): 相对路径（如默认的 config.yml）这里没有父目录，当前跳过目录
-    // fsync；后续可将其规范化为当前目录，以完整覆盖断电后的 rename 持久性。
     if let Some(parent) = parent {
         fs::create_dir_all(parent)?;
     }
+    let sync_dir = parent.unwrap_or_else(|| Path::new("."));
     let temp_path = config_temp_path(path);
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -717,7 +716,7 @@ pub fn save_raw_atomic(path: &Path, content: &str) -> ConfigResult<()> {
     drop(file);
     fs::rename(&temp_path, path)?;
     temp_guard.disarm();
-    if let Err(error) = sync_parent_directory(parent) {
+    if let Err(error) = sync_parent_directory(sync_dir) {
         // The rename has already committed, so returning an error here would make callers keep
         // stale in-memory settings while the on-disk config is new.  The replacement file itself
         // was synced before rename; this warning is about surviving an immediate power loss.
@@ -730,11 +729,11 @@ pub fn save_raw_atomic(path: &Path, content: &str) -> ConfigResult<()> {
     Ok(())
 }
 
-fn sync_parent_directory(parent: Option<&Path>) -> ConfigResult<()> {
+fn sync_parent_directory(parent: &Path) -> ConfigResult<()> {
     #[cfg(unix)]
-    if let Some(parent) = parent {
-        fs::File::open(parent)?.sync_all()?;
-    }
+    fs::File::open(parent)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = parent;
     Ok(())
 }
 

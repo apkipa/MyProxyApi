@@ -59,11 +59,13 @@ pub fn validate_expression(
         return Err(format!("{label}不能超过 {max_bytes} 字节"));
     }
     let runtime = new_sandbox_runtime(memory_limit, stack_limit, label)?;
+    let context =
+        Context::full(&runtime).map_err(|error| format!("创建{label}上下文失败: {error}"))?;
+    // Start the execution budget after QuickJS builtins initialize so host scheduling jitter
+    // during Context::full cannot falsely reject valid expressions on validation.
     let started = Instant::now();
     let _interrupt_guard =
         install_interrupt_handler(&runtime, move || started.elapsed() >= time_limit);
-    let context =
-        Context::full(&runtime).map_err(|error| format!("创建{label}上下文失败: {error}"))?;
     context.with(|context| {
         context
             .eval::<Function<'_>, _>(format!(

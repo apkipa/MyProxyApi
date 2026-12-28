@@ -24,6 +24,7 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use axum::http::{header, Extensions, HeaderMap, Method, StatusCode, Version};
 use axum::middleware;
 use axum::routing::{get, post};
+use axum::serve::ListenerExt;
 use axum::Router;
 use config::load_or_create;
 use memory_log::MemoryLogLayer;
@@ -43,6 +44,7 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| std::io::Error::other("无法安装 rustls ring crypto provider"))?;
@@ -179,7 +181,13 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         http2 = true,
         "myproxyapi started"
     );
-    let listener = tokio::net::TcpListener::bind(&listen).await?;
+    let listener = tokio::net::TcpListener::bind(&listen)
+        .await?
+        .tap_io(|stream| {
+            if let Err(error) = stream.set_nodelay(true) {
+                tracing::debug!(%error, "failed to enable TCP_NODELAY on incoming socket");
+            }
+        });
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),

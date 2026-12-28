@@ -213,7 +213,10 @@ fn normalized_proxy_url(raw: &str) -> &str {
 }
 
 fn provider_client_builder(provider: &ProviderConfig) -> Result<ClientBuilder, String> {
-    let mut builder = Client::builder().redirect(Policy::none()).no_proxy();
+    let mut builder = Client::builder()
+        .redirect(Policy::none())
+        .no_proxy()
+        .tcp_nodelay(true);
     let proxy_url = normalized_proxy_url(&provider.proxy_url);
     if !proxy_url.is_empty() {
         let proxy = reqwest::Proxy::all(proxy_url)
@@ -221,6 +224,7 @@ fn provider_client_builder(provider: &ProviderConfig) -> Result<ClientBuilder, S
         builder = Client::builder()
             .redirect(Policy::none())
             .no_proxy()
+            .tcp_nodelay(true)
             .proxy(proxy);
     }
     Ok(builder)
@@ -230,6 +234,7 @@ fn provider_client_builder(provider: &ProviderConfig) -> Result<ClientBuilder, S
 pub struct RuntimeStore {
     inner: StdMutex<RuntimeData>,
     logs: StdMutex<VecDeque<LogEntry>>,
+    next_request_id: AtomicU64,
     next_log_id: AtomicU64,
     history_limit: AtomicUsize,
     log_limit: AtomicUsize,
@@ -248,7 +253,6 @@ struct RuntimeData {
     active_requests: HashMap<u64, Arc<LiveRequestEntry>>,
     history: VecDeque<RequestRecord>,
     debug_captures: VecDeque<Arc<DebugCapture>>,
-    next_request_id: u64,
     next_history_sequence: u64,
     next_extractor_operation_id: u64,
 }
@@ -1096,11 +1100,11 @@ impl RuntimeStore {
                 active_requests: HashMap::new(),
                 history: VecDeque::new(),
                 debug_captures: VecDeque::new(),
-                next_request_id: 1,
                 next_history_sequence: 1,
                 next_extractor_operation_id: 1,
             }),
             logs: StdMutex::new(VecDeque::new()),
+            next_request_id: AtomicU64::new(1),
             next_log_id: AtomicU64::new(1),
             history_limit: AtomicUsize::new(history_limit),
             log_limit: AtomicUsize::new(log_limit),
@@ -1158,8 +1162,8 @@ impl RuntimeStore {
         debug_capture_max_bytes: Option<usize>,
         abort_handle: AbortHandle,
     ) -> TrackedRequest {
-        let mut inner = self.lock_inner();
-        let id = inner.next_request_id;
+        // Allocate request metadata and LiveRequestEntry outside the global mutex.
+        let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let started_at = now_unix();
         let entry = Arc::new(LiveRequestEntry {
             state: StdMutex::new(LiveRequest {
@@ -1182,12 +1186,14 @@ impl RuntimeStore {
                 active: true,
             }),
         });
-        inner.next_request_id = inner.next_request_id.saturating_add(1);
-        inner.gateway.requests += 1;
-        inner.gateway.in_flight += 1;
-        inner.active_requests.insert(id, Arc::clone(&entry));
         let debug_capture = debug_capture_max_bytes
             .map(|max_bytes| DebugCaptureBuilder::new(id, transport, max_bytes));
+        {
+            let mut inner = self.lock_inner();
+            inner.gateway.requests += 1;
+            inner.gateway.in_flight += 1;
+            inner.active_requests.insert(id, Arc::clone(&entry));
+        }
         TrackedRequest {
             runtime: Arc::clone(self),
             entry,
@@ -1370,6 +1376,9 @@ impl RuntimeStore {
                     },
                 );
         }
+        // Move evicted history/debug objects out of the critical section before dropping them.
+        let mut evicted_captures = Vec::new();
+        let mut evicted_history = Vec::new();
         if let Some(debug_capture) = debug_capture {
             let limit = self.debug_capture_limit.load(Ordering::Relaxed);
             inner
@@ -1385,6 +1394,7 @@ impl RuntimeStore {
                     {
                         record.debug_capture_available = false;
                     }
+                    evicted_captures.push(removed);
                 }
             }
         }
@@ -1394,12 +1404,18 @@ impl RuntimeStore {
             inner.history.push_front(record);
             while inner.history.len() > history_limit {
                 if let Some(removed) = inner.history.pop_back() {
-                    inner
-                        .debug_captures
-                        .retain(|capture| capture.request_id != removed.id);
+                    if !inner.debug_captures.is_empty() {
+                        inner
+                            .debug_captures
+                            .retain(|capture| capture.request_id != removed.id);
+                    }
+                    evicted_history.push(removed);
                 }
             }
         }
+        drop(inner);
+        drop(evicted_history);
+        drop(evicted_captures);
     }
 
     pub async fn provider_available(&self, id: &str) -> bool {
@@ -1424,6 +1440,27 @@ impl RuntimeStore {
     ) -> Vec<Option<f64>> {
         let mut inner = self.lock_inner();
         let now = Instant::now();
+        Self::provider_routing_priorities_locked(&mut inner, providers, now)
+    }
+
+    pub async fn resolve_routing<'a>(
+        &self,
+        session_keys: &[String],
+        ttl_seconds: u64,
+        providers: impl IntoIterator<Item = (&'a str, f64)>,
+    ) -> (Option<String>, Vec<Option<f64>>) {
+        let now = Instant::now();
+        let mut inner = self.lock_inner();
+        let sticky = Self::lookup_sticky_locked(&mut inner, session_keys, ttl_seconds, now);
+        let priorities = Self::provider_routing_priorities_locked(&mut inner, providers, now);
+        (sticky, priorities)
+    }
+
+    fn provider_routing_priorities_locked<'a>(
+        inner: &mut RuntimeData,
+        providers: impl IntoIterator<Item = (&'a str, f64)>,
+        now: Instant,
+    ) -> Vec<Option<f64>> {
         providers
             .into_iter()
             .map(|(id, fallback)| {
@@ -1451,28 +1488,90 @@ impl RuntimeStore {
         }
     }
 
-    pub async fn provider_succeeded(&self, id: &str, status: u16, latency_ms: u64) {
-        self.record_provider_success(id, status, latency_ms, true);
+    pub async fn begin_provider_attempt(
+        &self,
+        id: &str,
+        session_keys: &[String],
+        ttl_seconds: u64,
+    ) {
+        let now = Instant::now();
+        let now_ts = now_unix();
+        let mut inner = self.lock_inner();
+        if let Some(runtime) = Self::provider_entry_mut(&mut inner, id) {
+            runtime.attempts += 1;
+            runtime.last_used_at = Some(now_ts);
+        }
+        Self::bind_sessions_locked(
+            &mut inner,
+            session_keys,
+            id,
+            ttl_seconds,
+            MAX_SESSION_ENTRIES,
+            now,
+        );
     }
 
-    pub async fn provider_succeeded_without_recovery(
+    pub async fn provider_succeeded(&self, id: &str, status: u16, latency_ms: u64) {
+        let mut inner = self.lock_inner();
+        Self::record_provider_success_locked(&mut inner, id, status, latency_ms, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_provider_success(
         &self,
         id: &str,
         status: u16,
         latency_ms: u64,
+        manage_response_routing: bool,
+        session_keys: &[String],
+        response_id: Option<&str>,
+        ttl_seconds: u64,
     ) {
-        self.record_provider_success(id, status, latency_ms, false);
+        let now = Instant::now();
+        let response_key = manage_response_routing
+            .then_some(response_id)
+            .flatten()
+            .map(str::trim)
+            .filter(|rid| !rid.is_empty())
+            .map(|rid| format!("response:{rid}"));
+        let mut inner = self.lock_inner();
+        Self::record_provider_success_locked(
+            &mut inner,
+            id,
+            status,
+            latency_ms,
+            manage_response_routing,
+        );
+        if manage_response_routing {
+            Self::bind_sessions_locked(
+                &mut inner,
+                session_keys,
+                id,
+                ttl_seconds,
+                MAX_SESSION_ENTRIES,
+                now,
+            );
+            if let Some(key) = response_key {
+                Self::bind_sessions_locked(
+                    &mut inner,
+                    &[key],
+                    id,
+                    ttl_seconds,
+                    MAX_SESSION_ENTRIES,
+                    now,
+                );
+            }
+        }
     }
 
-    fn record_provider_success(
-        &self,
+    fn record_provider_success_locked(
+        inner: &mut RuntimeData,
         id: &str,
         status: u16,
         latency_ms: u64,
         clear_long_failure: bool,
     ) {
-        let mut inner = self.lock_inner();
-        if let Some(runtime) = Self::provider_entry_mut(&mut inner, id) {
+        if let Some(runtime) = Self::provider_entry_mut(inner, id) {
             runtime.successes += 1;
             runtime.last_status = Some(status);
             runtime.last_error = None;
@@ -1661,9 +1760,20 @@ impl RuntimeStore {
         }
         let now = Instant::now();
         let mut inner = self.lock_inner();
+        Self::lookup_sticky_locked(&mut inner, keys, ttl_seconds, now)
+    }
+
+    fn lookup_sticky_locked(
+        inner: &mut RuntimeData,
+        keys: &[String],
+        ttl_seconds: u64,
+        now: Instant,
+    ) -> Option<String> {
+        if keys.is_empty() {
+            return None;
+        }
         if now >= inner.next_session_cleanup {
             inner.sessions.retain(|_, entry| entry.expires_at > now);
-        inner.next_session_cleanup = now + SESSION_CLEANUP_INTERVAL;
             inner.next_session_cleanup = now + SESSION_CLEANUP_INTERVAL;
         }
         for key in keys {
@@ -1693,8 +1803,22 @@ impl RuntimeStore {
             return;
         }
         let now = Instant::now();
-        let expires_at = now + Duration::from_secs(ttl_seconds);
         let mut inner = self.lock_inner();
+        Self::bind_sessions_locked(&mut inner, keys, provider_id, ttl_seconds, max_entries, now);
+    }
+
+    fn bind_sessions_locked(
+        inner: &mut RuntimeData,
+        keys: &[String],
+        provider_id: &str,
+        ttl_seconds: u64,
+        max_entries: usize,
+        now: Instant,
+    ) {
+        if keys.is_empty() || max_entries == 0 {
+            return;
+        }
+        let expires_at = now + Duration::from_secs(ttl_seconds);
         if inner
             .configured_providers
             .as_ref()
@@ -1703,17 +1827,24 @@ impl RuntimeStore {
             return;
         }
         for key in keys {
-            inner.sessions.insert(
-                key.clone(),
-                SessionEntry {
-                    provider_id: provider_id.to_owned(),
-                    expires_at,
-                },
-            );
+            if let Some(existing) = inner.sessions.get_mut(key) {
+                if existing.provider_id != provider_id {
+                    existing.provider_id.clear();
+                    existing.provider_id.push_str(provider_id);
+                }
+                existing.expires_at = expires_at;
+            } else {
+                inner.sessions.insert(
+                    key.clone(),
+                    SessionEntry {
+                        provider_id: provider_id.to_owned(),
+                        expires_at,
+                    },
+                );
+            }
         }
         if inner.sessions.len() > max_entries {
             inner.sessions.retain(|_, entry| entry.expires_at > now);
-        inner.next_session_cleanup = now + SESSION_CLEANUP_INTERVAL;
             inner.next_session_cleanup = now + SESSION_CLEANUP_INTERVAL;
             if inner.sessions.len() > max_entries {
                 let target = (max_entries * 9 / 10).max(1).min(max_entries);
@@ -2108,6 +2239,7 @@ mod tests {
 
     #[test]
     fn build_provider_clients_reusing_preserves_unchanged_providers() {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let initial = AppConfig {
             providers: vec![sample_provider("p1", 10), sample_provider("p2", 20)],
