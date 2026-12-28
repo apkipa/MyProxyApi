@@ -91,7 +91,7 @@
   <div class="recent-blocks">
     {#each normalized as bucket, index}
       {@const rate = bucketRate(bucket)}
-      {@const count = bucket.success + bucket.failed}
+      {@const count = bucket.success + bucket.failed + bucket.aborted}
       <button type="button" class:edge-left={index < 3} class:edge-right={index >= BLOCK_COUNT - 3} class="recent-block-wrap" aria-label={bucketLabel(bucket, rate)}>
         <span class:idle={rate === null} class="recent-block" style:background-color={rateColor(rate)}></span>
         <div class="recent-tooltip">

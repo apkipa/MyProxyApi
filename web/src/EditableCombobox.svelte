@@ -80,6 +80,7 @@
       else closeMenu()
     } else if (event.key === 'Escape' && open) {
       event.preventDefault()
+      event.stopPropagation()
       closeMenu()
     }
   }

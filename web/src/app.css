@@ -180,6 +180,7 @@ tr:last-child td { border: 0; }
 .attempt-outcome.failure { color: #a83a3a; }
 .attempt-item code, .attempt-item .muted { font-size: 11px; text-align: right; }
 
+.log-tools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
 .log-list { max-height: 650px; overflow: auto; }
 .log-row { display: grid; grid-template-columns: 160px 58px 1fr; gap: 14px; padding: 11px 16px; border-bottom: 1px solid #ededeb; font-size: 12px; align-items: start; }
 .log-row time { color: #888; }
@@ -268,7 +269,6 @@ tr:last-child td { border: 0; }
 @media (max-width: 850px) {
   .topbar { grid-template-columns: 1fr auto; padding: 0 14px; }
   .topbar nav { position: fixed; left: 12px; right: 12px; bottom: 12px; z-index: 12; justify-content: space-around; box-shadow: 0 8px 30px rgba(0,0,0,.15); }
-  .topbar > .quiet { display: none; }
   .page { width: min(100% - 24px, 1180px); margin-top: 20px; padding-bottom: 60px; }
   .metrics { grid-template-columns: 1fr 1fr; }
   .metrics > div, .metrics > button { border-bottom: 1px solid #ecece8; }

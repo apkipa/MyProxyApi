@@ -1,5 +1,6 @@
 <script>
   import { CircleQuestionMark, Plus, X } from '@lucide/svelte'
+  import ConditionEditor from './ConditionEditor.svelte'
 
   export let condition
   export let onChange = () => {}
@@ -119,7 +120,15 @@
     condition.javascript = value
     changed()
   }
+  function handleWindowKeydown(event) {
+    if (event.key === 'Escape' && javascriptHelpOpen) {
+      event.preventDefault()
+      javascriptHelpOpen = false
+    }
+  }
 </script>
+
+<svelte:window on:keydown|capture={handleWindowKeydown} />
 
 <div class="condition-node" class:group={isGroup}>
   <div class="condition-line" class:javascript={kind === 'javascript'}>
@@ -164,7 +173,7 @@
   {#if isGroup}
     <div class="children">
       {#each children as child, index}
-        <svelte:self condition={child} onChange={(next) => childChanged(index, next)} onRemove={() => removeChild(index)} />
+        <ConditionEditor condition={child} onChange={(next) => childChanged(index, next)} onRemove={() => removeChild(index)} />
       {:else}
         <div class="empty-group">至少添加一个条件</div>
       {/each}

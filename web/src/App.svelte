@@ -1,4 +1,7 @@
 <script>
+  // TODO(web-upgrade):
+  // - Migrate Svelte 4 compatibility syntax (`export let` / `$:` / `on:*`) to Svelte 5 runes (`$state` / `$derived` / `$props`).
+  // - Split `App.svelte` by tab (`Providers`, `Rules`, `Requests`, `Logs`, `Settings`) and extract shared API/format helpers if the UI grows further.
   import { onMount } from 'svelte'
   import { Activity, ArrowDown, ArrowRight, ArrowUp, Bug, Check, ChevronDown, CircleQuestionMark, Copy, Download, FileDown, LoaderCircle, Pencil, Plus, RefreshCw, RotateCcw, Upload, X } from '@lucide/svelte'
   import { Toaster, toast } from 'svelte-sonner'
@@ -10,6 +13,55 @@
   import SecretInput from './SecretInput.svelte'
 
   const RUNTIME_REFRESH_INTERVAL_MS = 15_000
+  const IN_FLIGHT_REFRESH_INTERVAL_MS = 2_500
+  const HISTORY_PAGE_SIZE = 100
+  const LOG_PAGE_SIZE = 200
+  const DEFAULT_PRIORITY_FORMULA = 'provider.priority + 1 / (extractor.result?.keyMultiplier || Infinity)'
+
+  const emptyConfig = () => ({ extractors: { refresh_interval_seconds: 300, templates: [] }, rules: [], providers: [] })
+  const emptyStats = () => ({ gateway: {}, providers: [] })
+  const defaultSettings = () => ({
+    config_path: '',
+    server: { listen: '127.0.0.1:19258', web_dir: 'web/dist', max_request_body_bytes: 16777216 },
+    management_enabled: true,
+    management_key_set: true,
+    management_key: '',
+    api_keys: [],
+    websocket: { managed: true },
+    responses: { retry_before_output: true, stream_error_marks_long_failure: true },
+    session_affinity: { ttl_seconds: 86400 },
+    history_limit: 1000,
+    log_limit: 2000,
+    debug: { capture_messages: false, message_limit: 20, max_bytes_per_request: 33554432 },
+    advanced_priority: { enabled: false, formula: DEFAULT_PRIORITY_FORMULA },
+    extractors: { refresh_interval_seconds: 300, templates: [] },
+    extractor_builtins: []
+  })
+
+  function normalizeSettings(next) {
+    return {
+      ...defaultSettings(),
+      ...next,
+      websocket: { managed: next.websocket?.managed ?? true },
+      responses: {
+        retry_before_output: next.responses?.retry_before_output ?? true,
+        stream_error_marks_long_failure: next.responses?.stream_error_marks_long_failure ?? true
+      },
+      debug: {
+        capture_messages: next.debug?.capture_messages ?? false,
+        message_limit: next.debug?.message_limit ?? 20,
+        max_bytes_per_request: next.debug?.max_bytes_per_request ?? 33554432
+      },
+      advanced_priority: {
+        enabled: next.advanced_priority?.enabled ?? false,
+        formula: next.advanced_priority?.formula || DEFAULT_PRIORITY_FORMULA
+      },
+      extractors: next.extractors || { refresh_interval_seconds: 300, templates: [] },
+      extractor_builtins: next.extractor_builtins || [],
+      management_key: '',
+      api_keys: (next.api_keys || []).map((entry) => ({ value: entry.value || '' }))
+    }
+  }
 
   const emptyProvider = () => ({
     id: '',
@@ -32,29 +84,15 @@
   let authenticated = false
   let loading = false
   let activeTab = 'providers'
-  let config = { extractors: { refresh_interval_seconds: 300, templates: [] }, rules: [], providers: [] }
-  let stats = { gateway: {}, providers: [] }
+  let config = emptyConfig()
+  let stats = emptyStats()
   let history = []
   let historyPage = 1
-  const HISTORY_PAGE_SIZE = 100
+  let historyLoaded = false
   let logs = []
-  let settings = {
-    config_path: '',
-    server: { listen: '127.0.0.1:19258', web_dir: 'web/dist', max_request_body_bytes: 16777216 },
-    management_enabled: true,
-    management_key_set: true,
-    management_key: '',
-    api_keys: [],
-    websocket: { managed: true },
-    responses: { retry_before_output: true, stream_error_marks_long_failure: true },
-    session_affinity: { ttl_seconds: 86400 },
-    history_limit: 1000,
-    log_limit: 2000,
-    debug: { capture_messages: false, message_limit: 20, max_bytes_per_request: 33554432 },
-    advanced_priority: { enabled: false, formula: 'provider.priority + 1 / (extractor.result?.keyMultiplier || Infinity)' },
-    extractors: { refresh_interval_seconds: 300, templates: [] },
-    extractor_builtins: []
-  }
+  let logPage = 1
+  let logsLoaded = false
+  let settings = defaultSettings()
   let settingsMode = 'structured'
   let rawConfig = ''
   let rawConfigLoaded = false
@@ -87,11 +125,14 @@
   let extractorTemplateModalOpen = false
   let extractorTemplateSource = '__blank__'
   let logSearch = ''
+  let prevLogSearch = ''
   let pollTimer
+  let inFlightPollTimer
   let lastRuntimeRefreshAt = 0
   let historyCursor = 0
   let logCursor = 0
   let refreshRuntimePromise = null
+  let activeRefreshScope = { history: false, logs: false }
   let expandedRequestId = null
   let loadingDebugRequestId = null
   let debugCaptureModalOpen = false
@@ -99,6 +140,7 @@
   let inFlightModalOpen = false
   let inFlightRequests = []
   let loadingInFlight = false
+  let refreshingInFlight = false
   let cancellingRequestId = null
   let ruleTemplate = 'transient'
   let debugMessageIndex = 0
@@ -113,10 +155,14 @@
     ...pulledModels,
     ...(draft.models?.mappings || []).map((mapping) => mapping.to?.trim()).filter(Boolean)
   ])].sort()
-  $: filteredLogs = logs.filter((entry) => {
-    const needle = logSearch.trim().toLowerCase()
-    return !needle || `${entry.level} ${entry.target} ${entry.message} ${entry.fields}`.toLowerCase().includes(needle)
-  })
+  $: logSearchNeedle = logSearch.trim().toLowerCase()
+  $: if (logSearch !== prevLogSearch) { prevLogSearch = logSearch; logPage = 1 }
+  $: filteredLogs = logSearchNeedle
+    ? logs.filter((entry) => `${entry.level} ${entry.target} ${entry.message} ${entry.fields}`.toLowerCase().includes(logSearchNeedle))
+    : logs
+  $: logPageCount = Math.max(1, Math.ceil(filteredLogs.length / LOG_PAGE_SIZE))
+  $: if (logPage > logPageCount) logPage = logPageCount
+  $: visibleLogs = filteredLogs.slice((logPage - 1) * LOG_PAGE_SIZE, logPage * LOG_PAGE_SIZE)
   $: selectedDebugMessage = debugCapture?.messages?.[debugMessageIndex] || null
   $: historyPageCount = Math.max(1, Math.ceil(history.length / HISTORY_PAGE_SIZE))
   $: if (historyPage > historyPageCount) historyPage = historyPageCount
@@ -130,11 +176,24 @@
     if (managementKey) login()
     return () => {
       clearTimeout(pollTimer)
+      clearTimeout(inFlightPollTimer)
       document.removeEventListener('visibilitychange', handleVisibilityChange)
       window.removeEventListener('pageshow', handlePageActivation)
       window.removeEventListener('focus', handlePageActivation)
     }
   })
+
+  function handleWindowKeydown(event) {
+    if (event.key !== 'Escape' || event.defaultPrevented) return
+    if (debugCaptureModalOpen) debugCaptureModalOpen = false
+    else if (advancedPriorityHelpOpen) advancedPriorityHelpOpen = false
+    else if (extractorTemplateModalOpen) extractorTemplateModalOpen = false
+    else if (providerJsonModalOpen) providerJsonModalOpen = false
+    else if (inFlightModalOpen) closeInFlightModal()
+    else if (drawerOpen) drawerOpen = false
+    else return
+    event.preventDefault()
+  }
 
   async function api(path, options = {}) {
     const response = await fetch(path, {
@@ -149,7 +208,9 @@
     let data = null
     try { data = text ? JSON.parse(text) : null } catch { data = text }
     if (!response.ok) {
-      throw new Error(data?.error?.message || data?.error || `HTTP ${response.status}`)
+      const error = new Error(data?.error?.message || data?.error || `HTTP ${response.status}`)
+      error.status = response.status
+      throw error
     }
     return data
   }
@@ -172,77 +233,120 @@
   function logout() {
     sessionStorage.removeItem('myproxy_management_key')
     clearTimeout(pollTimer)
+    clearTimeout(inFlightPollTimer)
     pollTimer = undefined
+    inFlightPollTimer = undefined
     lastRuntimeRefreshAt = 0
     authenticated = false
     managementKey = ''
+    activeTab = 'providers'
+    config = emptyConfig()
+    settings = defaultSettings()
+    stats = emptyStats()
+    history = []
+    historyPage = 1
+    historyCursor = 0
+    historyLoaded = false
+    logs = []
+    logPage = 1
+    logCursor = 0
+    logsLoaded = false
+    logSearch = ''
+    prevLogSearch = ''
+    rawConfig = ''
+    rawConfigLoaded = false
+    draft = emptyProvider()
+    excludedText = ''
+    pulledModels = []
+    modelsLoaded = false
+    drawerOpen = false
+    providerJsonModalOpen = false
+    inFlightModalOpen = false
+    inFlightRequests = []
+    debugCaptureModalOpen = false
+    debugCapture = null
+    extractorTestDebug = null
+    advancedPriorityHelpOpen = false
+    extractorTemplateModalOpen = false
+    expandedRequestId = null
   }
 
-  function openSettings() {
-    activeTab = 'settings'
+  function selectTab(tab) {
+    activeTab = tab
+    if (tab === 'requests') refreshRuntime({ includeHistory: true })
+    else if (tab === 'logs') refreshRuntime({ includeLogs: true })
   }
 
   async function loadAll() {
-    const [nextConfig, nextSettings, nextStats, nextHistory, nextLogs] = await Promise.all([
+    const [nextConfig, nextSettings, nextStats] = await Promise.all([
       api('/api/config'),
       api('/api/settings'),
-      api('/api/stats'),
-      api('/api/history'),
-      api('/api/logs')
+      api('/api/stats')
     ])
     config = {
       ...nextConfig,
       extractors: nextConfig.extractors || { refresh_interval_seconds: 300, templates: [] },
       providers: nextConfig.providers.map(normalizeProviderView)
     }
-    settings = {
-      ...nextSettings,
-      websocket: {
-        managed: nextSettings.websocket?.managed ?? true
-      },
-      responses: {
-        retry_before_output: nextSettings.responses?.retry_before_output ?? true,
-        stream_error_marks_long_failure: nextSettings.responses?.stream_error_marks_long_failure ?? true
-      },
-      debug: {
-        capture_messages: nextSettings.debug?.capture_messages ?? false,
-        message_limit: nextSettings.debug?.message_limit ?? 20,
-        max_bytes_per_request: nextSettings.debug?.max_bytes_per_request ?? 33554432
-      },
-      advanced_priority: {
-        enabled: nextSettings.advanced_priority?.enabled ?? false,
-        formula: nextSettings.advanced_priority?.formula || 'provider.priority + 1 / (extractor.result?.keyMultiplier || Infinity)'
-      },
-      extractors: nextSettings.extractors || { refresh_interval_seconds: 300, templates: [] },
-      extractor_builtins: nextSettings.extractor_builtins || [],
-      management_key: '',
-      api_keys: nextSettings.api_keys.map((entry) => ({ value: entry.value || '' }))
-    }
+    settings = normalizeSettings(nextSettings)
     stats = nextStats
-    history = nextHistory
-    logs = nextLogs
-    historyCursor = nextHistory[0]?.cursor || 0
-    logCursor = nextLogs[0]?.cursor || 0
+    history = []
+    logs = []
+    historyCursor = 0
+    logCursor = 0
+    historyLoaded = false
+    logsLoaded = false
     lastRuntimeRefreshAt = Date.now()
-    scheduleRuntimeRefresh()
+    if (activeTab === 'requests' || activeTab === 'logs') {
+      await refreshRuntime({ includeHistory: activeTab === 'requests', includeLogs: activeTab === 'logs' })
+    } else {
+      scheduleRuntimeRefresh()
+    }
   }
 
   function scheduleRuntimeRefresh(delay = RUNTIME_REFRESH_INTERVAL_MS) {
     clearTimeout(pollTimer)
     if (!authenticated || document.visibilityState === 'hidden') return
-    pollTimer = setTimeout(refreshRuntime, Math.max(0, delay))
+    pollTimer = setTimeout(() => refreshRuntime(), Math.max(0, delay))
+  }
+
+  function scheduleInFlightRefresh(delay = IN_FLIGHT_REFRESH_INTERVAL_MS) {
+    clearTimeout(inFlightPollTimer)
+    if (!authenticated || !inFlightModalOpen || document.visibilityState === 'hidden') return
+    inFlightPollTimer = setTimeout(refreshInFlight, Math.max(0, delay))
+  }
+
+  async function refreshInFlight() {
+    if (!authenticated || !inFlightModalOpen || refreshingInFlight) return
+    refreshingInFlight = true
+    try {
+      const next = await api('/api/in-flight')
+      if (!authenticated || !inFlightModalOpen) return
+      inFlightRequests = next
+    } catch (error) {
+      if (error.status === 401) {
+        logout()
+        return
+      }
+    } finally {
+      refreshingInFlight = false
+      scheduleInFlightRefresh()
+    }
   }
 
   function handleVisibilityChange() {
     clearTimeout(pollTimer)
+    clearTimeout(inFlightPollTimer)
     if (!authenticated || document.visibilityState === 'hidden') return
     refreshRuntimeIfDue()
+    if (inFlightModalOpen) refreshInFlight()
   }
 
   function handlePageActivation() {
     if (!authenticated || document.visibilityState === 'hidden') return
     clearTimeout(pollTimer)
     refreshRuntimeIfDue()
+    if (inFlightModalOpen) scheduleInFlightRefresh(0)
   }
 
   function refreshRuntimeIfDue() {
@@ -251,42 +355,60 @@
     else scheduleRuntimeRefresh(RUNTIME_REFRESH_INTERVAL_MS - elapsed)
   }
 
-  function refreshRuntime() {
+  function refreshRuntime({ includeHistory = activeTab === 'requests', includeLogs = activeTab === 'logs' } = {}) {
     if (!authenticated) return Promise.resolve()
-    if (refreshRuntimePromise) return refreshRuntimePromise
+    if (refreshRuntimePromise) {
+      const needsFollowUp = (includeHistory && !activeRefreshScope.history) || (includeLogs && !activeRefreshScope.logs)
+      return needsFollowUp
+        ? refreshRuntimePromise.then(() => refreshRuntime({ includeHistory, includeLogs }))
+        : refreshRuntimePromise
+    }
+    activeRefreshScope = { history: includeHistory, logs: includeLogs }
     refreshRuntimePromise = (async () => {
       try {
-        const [nextStats, historyDelta, logDelta, nextInFlight] = await Promise.all([
+        const [nextStats, historyDelta, logDelta] = await Promise.all([
           api('/api/stats'),
-          api(`/api/history/incremental?after_cursor=${historyCursor}`),
-          api(`/api/logs/incremental?after_cursor=${logCursor}`),
-          inFlightModalOpen ? api('/api/in-flight') : Promise.resolve(null)
+          includeHistory ? api(`/api/history/incremental?after_cursor=${historyCursor}`) : Promise.resolve(null),
+          includeLogs ? api(`/api/logs/incremental?after_cursor=${logCursor}`) : Promise.resolve(null)
         ])
+        if (!authenticated) return
         stats = nextStats
-        if (nextInFlight) inFlightRequests = nextInFlight
-        const debugCaptureIds = new Set(historyDelta.debug_capture_ids)
-        const historyDeltaIds = new Set(historyDelta.items.map((record) => record.id))
-        const nextHistory = historyDelta.reset
-          ? historyDelta.items
-          : [...historyDelta.items, ...history.filter((record) => !historyDeltaIds.has(record.id))]
-        const logDeltaIds = new Set(logDelta.items.map((entry) => entry.cursor))
-        const nextLogs = logDelta.reset
-          ? logDelta.items
-          : [...logDelta.items, ...logs.filter((entry) => !logDeltaIds.has(entry.cursor))]
-        history = nextHistory
-          .slice(0, settings.history_limit)
-          .map((record) => ({
-            ...record,
-            debug_capture_available: debugCaptureIds.has(record.id)
-          }))
-        logs = nextLogs.slice(0, settings.log_limit)
-        historyCursor = historyDelta.latest_cursor
-        logCursor = logDelta.latest_cursor
+        if (historyDelta) {
+          const debugCaptureIds = new Set(historyDelta.debug_capture_ids)
+          const hasDelta = historyDelta.reset || historyDelta.items.length > 0 || !historyLoaded
+          const debugChanged = !hasDelta && history.some((record) => Boolean(record.debug_capture_available) !== debugCaptureIds.has(record.id))
+          if (hasDelta || debugChanged) {
+            const historyDeltaIds = new Set(historyDelta.items.map((record) => record.id))
+            const nextHistory = historyDelta.reset
+              ? historyDelta.items
+              : [...historyDelta.items, ...history.filter((record) => !historyDeltaIds.has(record.id))]
+            history = nextHistory
+              .slice(0, settings.history_limit)
+              .map((record) => ({
+                ...record,
+                debug_capture_available: debugCaptureIds.has(record.id)
+              }))
+          }
+          historyCursor = historyDelta.latest_cursor
+          historyLoaded = true
+        }
+        if (logDelta) {
+          if (logDelta.reset || logDelta.items.length > 0 || !logsLoaded) {
+            const logDeltaIds = new Set(logDelta.items.map((entry) => entry.cursor))
+            const nextLogs = logDelta.reset
+              ? logDelta.items
+              : [...logDelta.items, ...logs.filter((entry) => !logDeltaIds.has(entry.cursor))]
+            logs = nextLogs.slice(0, settings.log_limit)
+          }
+          logCursor = logDelta.latest_cursor
+          logsLoaded = true
+        }
         lastRuntimeRefreshAt = Date.now()
       } catch (error) {
-        if (error.message.includes('管理密钥')) logout()
+        if (error.status === 401) logout()
       } finally {
         refreshRuntimePromise = null
+        activeRefreshScope = { history: false, logs: false }
         scheduleRuntimeRefresh()
       }
     })()
@@ -406,25 +528,26 @@
   }
 
   async function saveDrawer() {
-    draft.models.excluded = excludedText.split('\n').map((value) => value.trim()).filter(Boolean)
+    const candidate = structuredClone(draft)
+    candidate.models.excluded = excludedText.split('\n').map((value) => value.trim()).filter(Boolean)
     const nextProviders = [...config.providers]
-    if (editingIndex < 0) nextProviders.push(structuredClone(draft))
-    else nextProviders[editingIndex] = structuredClone(draft)
-    config = { ...config, providers: nextProviders }
+    if (editingIndex < 0) nextProviders.push(candidate)
+    else nextProviders[editingIndex] = candidate
     try {
-      await saveConfig('提供商已保存')
+      await saveConfig('提供商已保存', { providers: nextProviders })
       drawerOpen = false
     } catch {}
   }
 
-  async function saveConfig(message = '配置已保存') {
+  async function saveConfig(message = '配置已保存', overrides = {}) {
+    const nextProviders = overrides.providers ?? config.providers
     try {
       const next = await api('/api/config', {
         method: 'PUT',
         body: JSON.stringify({
-          extractors: config.extractors,
-          rules: config.rules,
-          providers: config.providers.map((provider) => ({
+          extractors: overrides.extractors ?? config.extractors,
+          rules: overrides.rules ?? config.rules,
+          providers: nextProviders.map((provider) => ({
             ...provider,
             api_key: provider.api_key || undefined,
             api_key_set: undefined
@@ -438,23 +561,25 @@
       toast.success(message)
       await refreshRuntime()
     } catch (error) {
+      if (error.status === 401) logout()
       toast.error(error.message)
       throw error
     }
   }
 
   async function toggleProvider(index) {
-    config.providers[index].enabled = !config.providers[index].enabled
-    config = { ...config }
-    try { await saveConfig(config.providers[index].enabled ? '提供商已启用' : '提供商已禁用') } catch {}
+    const nextEnabled = !config.providers[index].enabled
+    const nextProviders = config.providers.map((provider, itemIndex) =>
+      itemIndex === index ? { ...provider, enabled: nextEnabled } : provider
+    )
+    try { await saveConfig(nextEnabled ? '提供商已启用' : '提供商已禁用', { providers: nextProviders }) } catch {}
   }
 
   async function removeProvider() {
     if (!confirm(`删除提供商 ${providerLabel(draft)}？`)) return
-    config.providers.splice(editingIndex, 1)
-    config = { ...config, providers: [...config.providers] }
+    const nextProviders = config.providers.filter((_, itemIndex) => itemIndex !== editingIndex)
     try {
-      await saveConfig('提供商已删除')
+      await saveConfig('提供商已删除', { providers: nextProviders })
       drawerOpen = false
     } catch {}
   }
@@ -515,16 +640,20 @@
     }
   }
 
-  function downloadProviderJson() {
-    const blob = new Blob([providerJsonText.endsWith('\n') ? providerJsonText : `${providerJsonText}\n`], { type: 'application/json' })
+  function downloadJsonFile(filename, text) {
+    const blob = new Blob([text.endsWith('\n') ? text : `${text}\n`], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
-    link.download = providerJsonFilename || 'provider.json'
+    link.download = filename
     document.body.appendChild(link)
     link.click()
     link.remove()
     setTimeout(() => URL.revokeObjectURL(url), 0)
+  }
+
+  function downloadProviderJson() {
+    downloadJsonFile(providerJsonFilename || 'provider.json', providerJsonText)
   }
 
   async function refreshAllProviders() {
@@ -793,21 +922,7 @@
         managementKey = nextManagementKey
         sessionStorage.setItem('myproxy_management_key', managementKey)
       }
-      settings = {
-        ...next,
-        extractor_builtins: next.extractor_builtins || [],
-        management_key: '',
-        debug: {
-          capture_messages: next.debug?.capture_messages ?? false,
-          message_limit: next.debug?.message_limit ?? 20,
-          max_bytes_per_request: next.debug?.max_bytes_per_request ?? 33554432
-        },
-        advanced_priority: {
-          enabled: next.advanced_priority?.enabled ?? false,
-          formula: next.advanced_priority?.formula || 'provider.priority + 1 / (extractor.result?.keyMultiplier || Infinity)'
-        },
-        api_keys: next.api_keys.map((entry) => ({ value: entry.value || '' }))
-      }
+      settings = normalizeSettings(next)
       config = { ...config, extractors: next.extractors }
       if (refreshRuntimePromise) await refreshRuntimePromise
       try {
@@ -988,15 +1103,23 @@
     expandedRequestId = expandedRequestId === requestId ? null : requestId
   }
 
+  function closeInFlightModal() {
+    inFlightModalOpen = false
+    clearTimeout(inFlightPollTimer)
+    inFlightPollTimer = undefined
+  }
+
   async function openInFlightModal() {
     inFlightModalOpen = true
     loadingInFlight = true
     try {
       inFlightRequests = await api('/api/in-flight')
     } catch (error) {
+      if (error.status === 401) logout()
       toast.error(error.message)
     } finally {
       loadingInFlight = false
+      scheduleInFlightRefresh()
     }
   }
 
@@ -1058,7 +1181,7 @@
   async function openProviderExtractorDebug(provider) {
     loadingExtractorDebugProvider = provider.id
     try {
-      showDebugCapture(await api(`/api/providers/${provider.id}/extractor-debug`))
+      showDebugCapture(await api(`/api/providers/${encodeURIComponent(provider.id)}/extractor-debug`))
     } catch (error) {
       toast.error(error.message)
       await refreshRuntime()
@@ -1104,17 +1227,14 @@
 
   function downloadDebugCapture() {
     if (!debugCapture) return
-    const blob = new Blob([`${JSON.stringify(debugCapture, null, 2)}\n`], { type: 'application/json' })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = debugCapture.transport === 'extractor'
+    const filename = debugCapture.transport === 'extractor'
       ? 'extractor-debug.json'
       : `request-${debugCapture.request_id}-messages.json`
-    link.click()
-    URL.revokeObjectURL(url)
+    downloadJsonFile(filename, JSON.stringify(debugCapture, null, 2))
   }
 </script>
+
+<svelte:window on:keydown={handleWindowKeydown} />
 
 <Toaster position="top-right" richColors closeButton />
 
@@ -1132,11 +1252,11 @@
   <header class="topbar">
     <div class="brand"><span class="brand-mark small">M</span><strong>MyProxyApi</strong></div>
     <nav>
-      <button class:active={activeTab === 'providers'} on:click={() => activeTab = 'providers'}>提供商</button>
-      <button class:active={activeTab === 'rules'} on:click={() => activeTab = 'rules'}>规则</button>
-      <button class:active={activeTab === 'requests'} on:click={() => activeTab = 'requests'}>请求</button>
-      <button class:active={activeTab === 'logs'} on:click={() => activeTab = 'logs'}>日志</button>
-      <button class:active={activeTab === 'settings'} on:click={openSettings}>设置</button>
+      <button class:active={activeTab === 'providers'} on:click={() => selectTab('providers')}>提供商</button>
+      <button class:active={activeTab === 'rules'} on:click={() => selectTab('rules')}>规则</button>
+      <button class:active={activeTab === 'requests'} on:click={() => selectTab('requests')}>请求</button>
+      <button class:active={activeTab === 'logs'} on:click={() => selectTab('logs')}>日志</button>
+      <button class:active={activeTab === 'settings'} on:click={() => selectTab('settings')}>设置</button>
     </nav>
     <button class="quiet" on:click={logout}>退出</button>
   </header>
@@ -1309,10 +1429,17 @@
     {:else if activeTab === 'logs'}
       <section class="section-head">
         <div><h2>内存日志</h2><p>不会写入磁盘，达到上限后自动淘汰最旧记录。</p></div>
-        <input class="search" bind:value={logSearch} placeholder="筛选日志" />
+        <div class="log-tools">
+          <input class="search" bind:value={logSearch} placeholder="筛选日志" />
+          <div class="history-pagination">
+            <span>{filteredLogs.length ? `${(logPage - 1) * LOG_PAGE_SIZE + 1}–${Math.min(logPage * LOG_PAGE_SIZE, filteredLogs.length)} / ${filteredLogs.length}` : '0 / 0'}</span>
+            <button class="quiet compact" disabled={logPage <= 1} on:click={() => logPage -= 1}>上一页</button>
+            <button class="quiet compact" disabled={logPage >= logPageCount} on:click={() => logPage += 1}>下一页</button>
+          </div>
+        </div>
       </section>
       <div class="log-list">
-        {#each filteredLogs as entry}
+        {#each visibleLogs as entry (entry.cursor)}
           <div class="log-row"><time>{formatTime(entry.timestamp)}</time><span class="log-level {entry.level.toLowerCase()}">{entry.level}</span><div><strong>{entry.message || entry.target}</strong><small>{entry.fields}</small></div></div>
         {:else}<div class="empty">暂无日志</div>{/each}
       </div>
@@ -1638,14 +1765,14 @@ extractor.errorAt</pre>
   {/if}
 
   {#if inFlightModalOpen}
-    <button class="modal-backdrop" aria-label="关闭进行中请求弹窗" on:click={() => inFlightModalOpen = false}></button>
+    <button class="modal-backdrop" aria-label="关闭进行中请求弹窗" on:click={closeInFlightModal}></button>
     <dialog open class="in-flight-modal" aria-labelledby="in-flight-title">
       <header class="json-modal-head">
         <div>
           <h2 id="in-flight-title">进行中请求</h2>
           <span>{inFlightRequests.length} 个活动请求</span>
         </div>
-        <button class="icon" aria-label="关闭进行中请求弹窗" on:click={() => inFlightModalOpen = false}><X size={20} /></button>
+        <button class="icon" aria-label="关闭进行中请求弹窗" on:click={closeInFlightModal}><X size={20} /></button>
       </header>
       <div class="in-flight-list">
         {#if loadingInFlight}
@@ -1675,7 +1802,7 @@ extractor.errorAt</pre>
         {/if}
       </div>
       <footer class="in-flight-modal-foot">
-        <button class="quiet modal-action" on:click={() => inFlightModalOpen = false}>关闭</button>
+        <button class="quiet modal-action" on:click={closeInFlightModal}>关闭</button>
       </footer>
     </dialog>
   {/if}

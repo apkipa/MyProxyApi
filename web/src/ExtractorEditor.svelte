@@ -79,7 +79,15 @@
   function isSecret(name) {
     return /(key|token|secret|password|credential)/i.test(name)
   }
+  function handleWindowKeydown(event) {
+    if (event.key === 'Escape' && helpOpen) {
+      event.preventDefault()
+      helpOpen = false
+    }
+  }
 </script>
+
+<svelte:window on:keydown|capture={handleWindowKeydown} />
 
 <section class="extractor-editor">
   <div class="subhead">
