@@ -29,6 +29,7 @@ cp "$ROOT_DIR/target/$RUST_TARGET/release/myproxyapi" "$PACKAGE_DIR/myproxyapi"
 cp -R "$ROOT_DIR/web/dist/." "$PACKAGE_DIR/web/dist/"
 cp "$ROOT_DIR/config.example.yml" "$PACKAGE_DIR/config.yml"
 cp "$ROOT_DIR/README.md" "$PACKAGE_DIR/README.md"
+cp "$ROOT_DIR/LICENSE" "$PACKAGE_DIR/LICENSE"
 cp "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$PACKAGE_DIR/THIRD_PARTY_NOTICES.md"
 
 echo "构建完成: $PACKAGE_DIR"

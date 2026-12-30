@@ -1,23 +1,24 @@
 # Third-party notices
 
-## yawc 0.3.3
+Exact dependency versions used in each build are recorded in `Cargo.lock`.
+
+## yawc
 
 MyProxyApi uses the unmodified `yawc` WebSocket library.
 
 - License: Mozilla Public License 2.0
 - Repository: https://github.com/infinitefield/yawc
-- Source archive: https://crates.io/api/v1/crates/yawc/0.3.3/download
-- Package: https://crates.io/crates/yawc/0.3.3
+- Package & source archives: https://crates.io/crates/yawc
 - License text: https://www.mozilla.org/MPL/2.0/
 
-No yawc source files are copied into or modified by MyProxyApi.
+No `yawc` source files are copied into or modified by MyProxyApi.
 
-## rquickjs 0.12.1 and QuickJS
+## rquickjs and QuickJS
 
 MyProxyApi embeds the unmodified `rquickjs` bindings and the bundled QuickJS engine used by `rquickjs-sys`.
 
 - License: MIT
 - rquickjs repository: https://github.com/DelSkayn/rquickjs
-- rquickjs package: https://crates.io/crates/rquickjs/0.12.1
+- rquickjs package: https://crates.io/crates/rquickjs
 - QuickJS repository: https://github.com/quickjs-ng/quickjs
 - QuickJS website: https://quickjs-ng.github.io/quickjs/
